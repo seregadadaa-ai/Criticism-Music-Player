@@ -553,6 +553,51 @@ class SpectrumWidget(QWidget):
         p.end()
 
 
+class ClickSeekSlider(QSlider):
+    """Слайдер с мгновенной перемоткой по клику в любое место полосы."""
+
+    seekRequested = pyqtSignal(int)
+
+    def __init__(self, orientation=Qt.Orientation.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self._dragging = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _value_from_x(self, x: float) -> int:
+        w = max(1, self.width())
+        ratio = max(0.0, min(1.0, x / w))
+        return int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            val = self._value_from_x(event.position().x())
+            self.setValue(val)
+            self.seekRequested.emit(val)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            val = self._value_from_x(event.position().x())
+            self.setValue(val)
+            self.seekRequested.emit(val)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            val = self._value_from_x(event.position().x())
+            self.setValue(val)
+            self.seekRequested.emit(val)
+            self._dragging = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class DopamineSpekWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -793,11 +838,11 @@ class DopamineSpekWindow(QMainWindow):
 
         main_layout.addWidget(self.stack, 1)
 
-        # Нижняя панель плеера (как в Dopamine)
-        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
+        # Нижняя панель плеера (перемотка по одному клику в любое место!)
+        self.seek_slider = ClickSeekSlider(Qt.Orientation.Horizontal)
         self.seek_slider.setRange(0, 1000)
-        self.seek_slider.setFixedHeight(12)
-        self.seek_slider.sliderMoved.connect(self._seek_to)
+        self.seek_slider.setFixedHeight(20)
+        self.seek_slider.seekRequested.connect(self._seek_to)
         main_layout.addWidget(self.seek_slider)
 
         bottom = QFrame()
@@ -851,11 +896,12 @@ class DopamineSpekWindow(QMainWindow):
 
         vol_icon = QLabel("🔊")
         bl.addWidget(vol_icon)
-        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider = ClickSeekSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(75)
-        self.vol_slider.setFixedWidth(96)
+        self.vol_slider.setFixedSize(100, 18)
         self.vol_slider.valueChanged.connect(lambda v: self.audio_output.setVolume(v / 100.0))
+        self.vol_slider.seekRequested.connect(lambda v: self.audio_output.setVolume(v / 100.0))
         bl.addWidget(self.vol_slider)
 
         main_layout.addWidget(bottom)
@@ -1234,7 +1280,7 @@ class DopamineSpekWindow(QMainWindow):
 
     def _on_pos_changed(self, pos: int) -> None:
         dur = self.player.duration()
-        if dur > 0:
+        if dur > 0 and not self.seek_slider._dragging:
             self.seek_slider.blockSignals(True)
             self.seek_slider.setValue(int((pos / dur) * 1000))
             self.seek_slider.blockSignals(False)
