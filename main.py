@@ -2,8 +2,10 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 import wave
@@ -42,6 +44,7 @@ from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -97,7 +100,15 @@ except ImportError:
 SUPPORTED_EXTS = {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".opus", ".wma"}
 MIME_TRACKS = "application/x-dopamine-track-paths"
 MIME_TAB = "application/x-dopamine-tab-key"
-USER_AGENT = "DopamineSpekPlayer/2.1 (https://github.com/seregadadaa-ai/Criticism-Music-Player)"
+USER_AGENT = "DopamineSpekPlayer/2.2 (https://github.com/seregadadaa-ai/Criticism-Music-Player)"
+
+
+def clean_search_part(raw: str) -> str:
+    txt = re.sub(r"\([^)]*(official|video|audio|lyrics|remaster|hd|hq|mv|feat|ft\.|bonus|live)[^)]*\)", " ", raw, flags=re.I)
+    txt = re.sub(r"\[[^\]]*\]", " ", txt)
+    txt = txt.replace("_", " ")
+    txt = re.sub(r"\b(320\s*kbps|256\s*kbps|192\s*kbps|128\s*kbps|flac|wav|mp3|lossless|hi-?res)\b", " ", txt, flags=re.I)
+    return re.sub(r"\s+", " ", txt).strip()
 
 
 def get_app_dir() -> Path:
@@ -469,159 +480,172 @@ def http_get_bytes(url: str, timeout: int = 15) -> bytes:
         return resp.read()
 
 
-class MusicBrainzSearchThread(QThread):
-    finished_ok = pyqtSignal(dict)
-    failed = pyqtSignal(str)
-
-    def __init__(self, title: str, artist: str, album: str = ""):
-        super().__init__()
-        self.title = title.strip()
-        self.artist = artist.strip()
-        self.album = album.strip()
-
-    def run(self) -> None:
-        try:
-            parts = []
-            if self.title:
-                parts.append(f'recording:"{self.title}"')
-            if self.artist and self.artist != "Неизвестный исполнитель":
-                parts.append(f'artist:"{self.artist}"')
-            if self.album and self.album != "Неизвестный альбом":
-                parts.append(f'release:"{self.album}"')
-            if not parts:
-                raise RuntimeError("Введите название или исполнителя для поиска")
-
-            query = urllib.parse.quote(" AND ".join(parts))
-            url = f"https://musicbrainz.org/ws/2/recording/?query={query}&fmt=json&limit=8"
-            data = http_get_json(url)
-            recs = data.get("recordings", [])
-            if not recs and self.album:
-                q2 = urllib.parse.quote(f'recording:"{self.title}" AND artist:"{self.artist}"')
-                data = http_get_json(f"https://musicbrainz.org/ws/2/recording/?query={q2}&fmt=json&limit=8")
-                recs = data.get("recordings", [])
-
-            if not recs:
-                raise RuntimeError("В MusicBrainz ничего не найдено")
-
-            best = recs[0]
-            out_title = best.get("title", self.title)
-            artist_credits = best.get("artist-credit", [])
-            out_artist = "".join(
-                (ac.get("name", "") if isinstance(ac, dict) else str(ac))
-                + (ac.get("joinphrase", "") if isinstance(ac, dict) else "")
-                for ac in artist_credits
-            ).strip() or self.artist
-
-            releases = best.get("releases", [])
-            out_album = self.album
-            out_year = ""
-            release_ids: List[Tuple[str, str]] = []
-            seen_rel = set()
-            for rel in releases:
-                rid = rel.get("id")
-                rtitle = rel.get("title", "")
-                rdate = rel.get("date", "")
-                if not out_album or out_album == "Неизвестный альбом":
-                    if rtitle:
-                        out_album = rtitle
-                if not out_year and rdate:
-                    out_year = rdate[:4]
-                if rid and rid not in seen_rel:
-                    seen_rel.add(rid)
-                    label = rtitle or "Release"
-                    if rdate:
-                        label = f"{label} ({rdate[:4]})"
-                    release_ids.append((rid, label))
-
-            if releases and releases[0].get("title"):
-                out_album = releases[0]["title"]
-
-            self.finished_ok.emit({
-                "title": out_title,
-                "artist": out_artist,
-                "album": out_album,
-                "album_artist": out_artist,
-                "year": out_year,
-                "release_ids": release_ids[:6],
-            })
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class CoverArchiveThread(QThread):
+class UnifiedSearchThread(QThread):
     item_ready = pyqtSignal(dict)
     finished_all = pyqtSignal(int)
     failed = pyqtSignal(str)
 
-    def __init__(self, release_ids: List[Tuple[str, str]], artist: str, album: str, title: str):
+    def __init__(self, title: str, artist: str, album: str = ""):
         super().__init__()
-        self.release_ids = release_ids
-        self.artist = artist.strip()
-        self.album = album.strip()
-        self.title = title.strip()
+        self.title = clean_search_part(title)
+        self.artist = "" if artist.strip() == "Неизвестный исполнитель" else clean_search_part(artist)
+        self.album = "" if album.strip() == "Неизвестный альбом" else clean_search_part(album)
         self._cancelled = False
 
     def cancel(self) -> None:
         self._cancelled = True
 
     def run(self) -> None:
-        count = 0
-        try:
-            rels = list(self.release_ids)
-            if not rels:
-                parts = []
-                if self.album and self.album != "Неизвестный альбом":
-                    parts.append(f'release:"{self.album}"')
-                elif self.title:
-                    parts.append(f'release:"{self.title}"')
-                if self.artist and self.artist != "Неизвестный исполнитель":
-                    parts.append(f'artist:"{self.artist}"')
-                if not parts:
-                    raise RuntimeError("Укажите исполнителя и альбом или трек")
-                q = urllib.parse.quote(" AND ".join(parts))
-                data = http_get_json(f"https://musicbrainz.org/ws/2/release/?query={q}&fmt=json&limit=8")
-                for rel in data.get("releases", []):
-                    rid = rel.get("id")
-                    if rid:
-                        rdate = rel.get("date", "")
-                        lbl = rel.get("title", "Release")
-                        if rdate:
-                            lbl = f"{lbl} ({rdate[:4]})"
-                        rels.append((rid, lbl))
+        term = " ".join(p for p in [self.artist, self.title] if p).strip() or self.album
+        if not term:
+            self.failed.emit("Введите название трека или исполнителя")
+            return
 
-            seen_urls = set()
-            for rid, label in rels[:8]:
-                if self._cancelled or count >= 12:
+        count = 0
+        seen = set()
+        errors: List[str] = []
+
+        # 1. iTunes Search API (быстрый, отдаёт теги + обложки 1200x1200)
+        try:
+            url = f"https://itunes.apple.com/search?term={urllib.parse.quote(term)}&media=music&entity=song&limit=12"
+            data = http_get_json(url, timeout=12)
+            for it in data.get("results", []):
+                if self._cancelled or count >= 15:
                     break
-                try:
-                    caa = http_get_json(f"https://coverartarchive.org/release/{rid}", timeout=10)
-                except Exception:
+                art = str(it.get("artworkUrl100") or "")
+                if not art:
                     continue
-                for img in caa.get("images", []):
-                    if self._cancelled or count >= 12:
+                t_name = str(it.get("trackName") or self.title)
+                a_name = str(it.get("artistName") or self.artist)
+                al_name = str(it.get("collectionName") or self.album)
+                key = f"{t_name.lower()}::{a_name.lower()}::{al_name.lower()}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                thumb_url = art.replace("100x100bb", "400x400bb")
+                full_url = art.replace("100x100bb", "1200x1200bb")
+                try:
+                    thumb_bytes = http_get_bytes(thumb_url, timeout=10)
+                except Exception:
+                    thumb_bytes = b""
+                self.item_ready.emit({
+                    "source": "iTunes",
+                    "title": t_name,
+                    "artist": a_name,
+                    "album": al_name,
+                    "album_artist": a_name,
+                    "year": str(it.get("releaseDate") or "")[:4],
+                    "genre": str(it.get("primaryGenreName") or ""),
+                    "track_number": str(it.get("trackNumber") or ""),
+                    "resolution": "1200×1200",
+                    "thumb": thumb_bytes,
+                    "url": full_url,
+                })
+                count += 1
+        except Exception as exc:
+            errors.append(str(exc))
+
+        # 2. Deezer API (без ключей, отличные обложки 1000x1000 + теги)
+        if count < 9 and not self._cancelled:
+            try:
+                dz_url = f"https://api.deezer.com/search?q={urllib.parse.quote(term)}&limit=8"
+                dz = http_get_json(dz_url, timeout=10)
+                for it in dz.get("data", []):
+                    if self._cancelled or count >= 15:
                         break
-                    thumbs = img.get("thumbnails") or {}
-                    thumb_url = thumbs.get("500") or thumbs.get("small") or thumbs.get("250") or img.get("image")
-                    full_url = thumbs.get("1200") or img.get("image") or thumb_url
-                    if not thumb_url or full_url in seen_urls:
+                    alb = it.get("album") or {}
+                    art_obj = it.get("artist") or {}
+                    t_name = str(it.get("title") or self.title)
+                    a_name = str(art_obj.get("name") or self.artist)
+                    al_name = str(alb.get("title") or self.album)
+                    key = f"{t_name.lower()}::{a_name.lower()}::{al_name.lower()}"
+                    if key in seen:
                         continue
-                    seen_urls.add(full_url)
+                    seen.add(key)
+                    thumb_url = str(alb.get("cover_medium") or alb.get("cover") or "")
+                    full_url = str(alb.get("cover_xl") or alb.get("cover_big") or thumb_url)
+                    if not thumb_url:
+                        continue
                     try:
-                        thumb_bytes = http_get_bytes(thumb_url, timeout=12)
+                        thumb_bytes = http_get_bytes(thumb_url, timeout=10)
                     except Exception:
-                        continue
-                    img_types = img.get("types") or ["Front"]
+                        thumb_bytes = b""
                     self.item_ready.emit({
-                        "url": full_url,
+                        "source": "Deezer",
+                        "title": t_name,
+                        "artist": a_name,
+                        "album": al_name,
+                        "album_artist": a_name,
+                        "year": "",
+                        "genre": "",
+                        "track_number": "",
+                        "resolution": "1000×1000",
                         "thumb": thumb_bytes,
-                        "type": " / ".join(img_types[:2]),
-                        "subtitle": label,
+                        "url": full_url,
                     })
                     count += 1
+            except Exception as exc:
+                errors.append(str(exc))
 
+        # 3. MusicBrainz + Cover Art Archive (запасной источник с мягким запросом)
+        if count < 6 and not self._cancelled:
+            try:
+                mb_url = f"https://musicbrainz.org/ws/2/recording/?query={urllib.parse.quote(term)}&fmt=json&limit=5"
+                mb = http_get_json(mb_url, timeout=12)
+                for rec in mb.get("recordings", [])[:5]:
+                    if self._cancelled or count >= 15:
+                        break
+                    r_title = str(rec.get("title") or self.title)
+                    credits = rec.get("artist-credit") or []
+                    r_artist = "".join(
+                        (ac.get("name", "") if isinstance(ac, dict) else str(ac))
+                        + (ac.get("joinphrase", "") if isinstance(ac, dict) else "")
+                        for ac in credits
+                    ).strip() or self.artist
+                    rels = rec.get("releases") or []
+                    first_rel = rels[0] if rels else {}
+                    r_album = str(first_rel.get("title") or self.album)
+                    r_year = str(first_rel.get("date") or "")[:4]
+                    key = f"{r_title.lower()}::{r_artist.lower()}::{r_album.lower()}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    thumb_bytes = b""
+                    full_url = ""
+                    rid = first_rel.get("id")
+                    if rid:
+                        try:
+                            caa = http_get_json(f"https://coverartarchive.org/release/{rid}", timeout=8)
+                            imgs = caa.get("images") or []
+                            if imgs:
+                                thumbs = imgs[0].get("thumbnails") or {}
+                                thumb_url = thumbs.get("500") or thumbs.get("small") or imgs[0].get("image") or ""
+                                full_url = thumbs.get("1200") or imgs[0].get("image") or thumb_url
+                                if thumb_url:
+                                    thumb_bytes = http_get_bytes(thumb_url, timeout=10)
+                        except Exception:
+                            pass
+                    self.item_ready.emit({
+                        "source": "MusicBrainz",
+                        "title": r_title,
+                        "artist": r_artist,
+                        "album": r_album,
+                        "album_artist": r_artist,
+                        "year": r_year,
+                        "genre": "",
+                        "track_number": "",
+                        "resolution": "Cover Art" if full_url else "Только теги",
+                        "thumb": thumb_bytes,
+                        "url": full_url,
+                    })
+                    count += 1
+            except Exception as exc:
+                errors.append(str(exc))
+
+        if count == 0 and errors:
+            self.failed.emit("Не удалось получить ответ от серверов. Попробуйте упростить запрос.")
+        else:
             self.finished_all.emit(count)
-        except Exception as exc:
-            self.failed.emit(str(exc))
 
 
 class CoverDownloadThread(QThread):
@@ -639,41 +663,56 @@ class CoverDownloadThread(QThread):
             self.failed.emit(str(exc))
 
 
-class CoverPickerDialog(QDialog):
-    def __init__(
-        self,
-        parent: QWidget,
-        release_ids: List[Tuple[str, str]],
-        artist: str,
-        album: str,
-        title: str,
-    ):
+class TagAndCoverPickerDialog(QDialog):
+    def __init__(self, parent: QWidget, artist: str, album: str, title: str, apply_tags_default: bool = True):
         super().__init__(parent)
-        self.setWindowTitle("Выберите обложку")
-        self.resize(700, 620)
+        self.setWindowTitle("Выберите обложку и теги")
+        self.resize(740, 660)
+        self.selected_item: Optional[dict] = None
         self.selected_bytes: Optional[bytes] = None
-        self.selected_url: Optional[str] = None
+        self.apply_tags: bool = apply_tags_default
         self.cards: List[Tuple[QPushButton, dict]] = []
         self._dl_thread: Optional[CoverDownloadThread] = None
+        self.worker: Optional[UnifiedSearchThread] = None
 
         self.setStyleSheet("""
             QDialog { background-color: #0e1116; color: #eef1f5; }
             QLabel { color: #eef1f5; }
+            QLineEdit {
+                background-color: #141820; border: 1px solid #262e3a;
+                border-radius: 6px; padding: 6px 10px; color: #eef1f5; font-size: 12px;
+            }
+            QLineEdit:focus { border: 1px solid #1692ff; }
+            QCheckBox { color: #dce3ed; font-size: 12px; spacing: 8px; }
         """)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(12)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(10)
 
         hdr = QHBoxLayout()
-        t_lbl = QLabel("Выберите обложку")
-        t_lbl.setStyleSheet("font-size: 20px; font-weight: 700;")
+        t_lbl = QLabel("Выберите обложку и теги")
+        t_lbl.setStyleSheet("font-size: 19px; font-weight: 700;")
         hdr.addWidget(t_lbl)
         hdr.addStretch()
-        self.status_lbl = QLabel("Поиск в MusicBrainz Cover Art Archive...")
+        self.status_lbl = QLabel("iTunes · Deezer · MusicBrainz")
         self.status_lbl.setStyleSheet("color: #9ba5b4; font-size: 12px;")
         hdr.addWidget(self.status_lbl)
         lay.addLayout(hdr)
+
+        qrow = QHBoxLayout()
+        qrow.setSpacing(8)
+        self.q_artist = QLineEdit("" if artist == "Неизвестный исполнитель" else artist)
+        self.q_artist.setPlaceholderText("Исполнитель")
+        self.q_title = QLineEdit(title)
+        self.q_title.setPlaceholderText("Название трека")
+        retry_btn = QPushButton("Найти")
+        retry_btn.setObjectName("DarkBtn")
+        retry_btn.clicked.connect(lambda: self._start_search(self.q_title.text(), self.q_artist.text(), ""))
+        qrow.addWidget(self.q_artist, 2)
+        qrow.addWidget(self.q_title, 3)
+        qrow.addWidget(retry_btn)
+        lay.addLayout(qrow)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -686,13 +725,18 @@ class CoverPickerDialog(QDialog):
         lay.addWidget(scroll, 1)
 
         footer = QHBoxLayout()
+        self.apply_tags_chk = QCheckBox("Подтянуть также все теги (название, альбом, год, жанр)")
+        self.apply_tags_chk.setChecked(apply_tags_default)
+        self.apply_tags_chk.toggled.connect(self._update_use_btn_text)
+        footer.addWidget(self.apply_tags_chk)
         footer.addStretch()
+
         cancel_btn = QPushButton("Отмена")
         cancel_btn.setObjectName("DarkBtn")
         cancel_btn.setMinimumHeight(36)
         cancel_btn.clicked.connect(self.reject)
 
-        self.use_btn = QPushButton("✓  Использовать обложку")
+        self.use_btn = QPushButton("✓  Использовать обложку и теги")
         self.use_btn.setObjectName("BlueBtn")
         self.use_btn.setMinimumHeight(36)
         self.use_btn.setEnabled(False)
@@ -701,73 +745,106 @@ class CoverPickerDialog(QDialog):
         footer.addWidget(cancel_btn)
         footer.addWidget(self.use_btn)
         lay.addLayout(footer)
+        self._update_use_btn_text(apply_tags_default)
 
-        self.worker = CoverArchiveThread(release_ids, artist, album, title)
-        self.worker.item_ready.connect(self._add_cover_card)
-        self.worker.finished_all.connect(self._on_search_done)
-        self.worker.failed.connect(lambda e: self.status_lbl.setText(f"Ошибка: {e}"))
+        self._start_search(title, artist, album)
+
+    def _update_use_btn_text(self, checked: bool) -> None:
+        self.apply_tags = checked
+        self.use_btn.setText("✓  Использовать обложку и теги" if checked else "✓  Использовать обложку")
+
+    def _start_search(self, title: str, artist: str, album: str) -> None:
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.worker.wait(250)
+        while self.grid_layout.count():
+            it = self.grid_layout.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.deleteLater()
+        self.cards.clear()
+        self.selected_item = None
+        self.selected_bytes = None
+        self.use_btn.setEnabled(False)
+        self.status_lbl.setText("Поиск в iTunes / Deezer / MusicBrainz...")
+
+        self.worker = UnifiedSearchThread(title, artist, album)
+        self.worker.item_ready.connect(self._add_card)
+        self.worker.finished_all.connect(self._on_done)
+        self.worker.failed.connect(lambda e: self.status_lbl.setText(e))
         self.worker.start()
 
-    def _add_cover_card(self, item: dict) -> None:
+    def _add_card(self, item: dict) -> None:
         idx = len(self.cards)
         row, col = divmod(idx, 3)
 
         card = QPushButton()
-        card.setFixedSize(200, 238)
+        card.setFixedSize(214, 258)
         card.setCursor(Qt.CursorShape.PointingHandCursor)
         card.setStyleSheet(self._card_style(False))
 
         cl = QVBoxLayout(card)
         cl.setContentsMargins(8, 8, 8, 8)
-        cl.setSpacing(6)
+        cl.setSpacing(4)
 
         img_lbl = QLabel()
-        img_lbl.setFixedSize(184, 174)
+        img_lbl.setFixedSize(198, 174)
         img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         img_lbl.setStyleSheet("background: #171c24; border-radius: 6px;")
-        pix = QPixmap()
-        if pix.loadFromData(item["thumb"]):
-            scaled = pix.scaled(
-                184,
-                174,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            img_lbl.setPixmap(scaled)
+        if item.get("thumb"):
+            pix = QPixmap()
+            if pix.loadFromData(item["thumb"]):
+                img_lbl.setPixmap(
+                    pix.scaled(198, 174, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+                )
+        else:
+            img_lbl.setText("♪")
+            img_lbl.setStyleSheet("background: #171c24; border-radius: 6px; color: #5c6678; font-size: 32px;")
         cl.addWidget(img_lbl)
 
-        title_l = QLabel(item["type"])
+        title_l = QLabel(item["title"])
         title_l.setStyleSheet("font-size: 12px; font-weight: 600; color: #eef1f5; background: transparent;")
         cl.addWidget(title_l)
 
-        sub_l = QLabel(item["subtitle"])
-        sub_l.setStyleSheet("font-size: 11px; color: #8b95a5; background: transparent;")
+        sub_l = QLabel(f"{item['artist']} · {item['resolution']}")
+        sub_l.setStyleSheet("font-size: 11px; color: #9ba5b4; background: transparent;")
         cl.addWidget(sub_l)
+
+        meta_str = " · ".join(x for x in [item["source"], item.get("album", ""), item.get("year", "")] if x)
+        meta_l = QLabel(meta_str)
+        meta_l.setStyleSheet("font-size: 10px; color: #6d7b91; background: transparent;")
+        cl.addWidget(meta_l)
 
         card.clicked.connect(lambda _, c=card, it=item: self._select_card(c, it))
         self.grid_layout.addWidget(card, row, col)
         self.cards.append((card, item))
+        if idx == 0:
+            self._select_card(card, item)
         self.status_lbl.setText(f"Найдено вариантов: {len(self.cards)}")
 
     @staticmethod
     def _card_style(selected: bool) -> str:
         border = "2px solid #1692ff" if selected else "1px solid #232a35"
         bg = "#142030" if selected else "#141820"
-        return f"QPushButton {{ background-color: {bg}; border: {border}; border-radius: 8px; text-align: left; }}"
+        return f"QPushButton {{ background-color: {bg}; border: {border}; border-radius: 9px; text-align: left; }}"
 
     def _select_card(self, target_card: QPushButton, item: dict) -> None:
         for c, _ in self.cards:
             c.setStyleSheet(self._card_style(c is target_card))
-        self.selected_url = item["url"]
-        self.selected_bytes = item["thumb"]
+        self.selected_item = item
+        self.selected_bytes = item.get("thumb") or None
         self.use_btn.setEnabled(True)
 
     def _accept_selected(self) -> None:
-        if not self.selected_url:
+        if not self.selected_item:
+            return
+        url = self.selected_item.get("url") or ""
+        if not url:
+            self.accept()
             return
         self.use_btn.setEnabled(False)
         self.status_lbl.setText("Скачиваю обложку в полном качестве...")
-        self._dl_thread = CoverDownloadThread(self.selected_url)
+        self._dl_thread = CoverDownloadThread(url)
         self._dl_thread.finished_ok.connect(self._on_dl_ok)
         self._dl_thread.failed.connect(lambda _: self.accept())
         self._dl_thread.start()
@@ -777,15 +854,16 @@ class CoverPickerDialog(QDialog):
         self.accept()
 
     def closeEvent(self, event) -> None:
-        self.worker.cancel()
-        self.worker.wait(300)
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.worker.wait(300)
         super().closeEvent(event)
 
-    def _on_search_done(self, count: int) -> None:
+    def _on_done(self, count: int) -> None:
         if count == 0:
-            self.status_lbl.setText("Обложки не найдены")
+            self.status_lbl.setText("Ничего не найдено — попробуйте упростить запрос")
         else:
-            self.status_lbl.setText(f"{count} вариантов · Cover Art Archive")
+            self.status_lbl.setText(f"{count} вариантов · iTunes / Deezer / MusicBrainz")
 
 
 class TagEditorDialog(QDialog):
@@ -796,8 +874,6 @@ class TagEditorDialog(QDialog):
         self.meta = meta
         self.pending_cover_bytes: Optional[bytes] = None
         self.remove_cover = False
-        self.release_ids: List[Tuple[str, str]] = []
-        self._mb_thread: Optional[MusicBrainzSearchThread] = None
 
         self.setStyleSheet("""
             QDialog { background-color: #0e1116; color: #eef1f5; }
@@ -842,7 +918,7 @@ class TagEditorDialog(QDialog):
 
         find_cover_btn = QPushButton("☁  Выбрать обложку")
         find_cover_btn.setObjectName("DarkBtn")
-        find_cover_btn.clicked.connect(self._open_cover_picker)
+        find_cover_btn.clicked.connect(lambda: self._open_picker(False))
 
         del_cover_btn = QPushButton("Удалить")
         del_cover_btn.setObjectName("DarkBtn")
@@ -854,16 +930,15 @@ class TagEditorDialog(QDialog):
         cw_lay.addLayout(cover_btns)
         lay.addWidget(cover_wrap)
 
-        self.fetch_btn = QPushButton("☁  Загрузить теги (MusicBrainz)")
+        self.fetch_btn = QPushButton("☁  Загрузить теги и обложки")
         self.fetch_btn.setMinimumHeight(40)
         self.fetch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fetch_btn.setStyleSheet(
             "QPushButton { background-color: #0d8df0; color: white; border: none; border-radius: 8px; "
             "font-size: 13px; font-weight: 600; } "
-            "QPushButton:hover { background-color: #219bf7; } "
-            "QPushButton:disabled { background-color: #243040; color: #8b95a5; }"
+            "QPushButton:hover { background-color: #219bf7; }"
         )
-        self.fetch_btn.clicked.connect(self._fetch_tags)
+        self.fetch_btn.clicked.connect(lambda: self._open_picker(True))
         lay.addWidget(self.fetch_btn)
 
         self.info_lbl = QLabel("Метаданные трека")
@@ -942,50 +1017,38 @@ class TagEditorDialog(QDialog):
         self.remove_cover = True
         self.cover_lbl.setPixmap(make_cover_pixmap(None, 230))
 
-    def _fetch_tags(self) -> None:
-        self.fetch_btn.setEnabled(False)
-        self.info_lbl.setText("Ищу теги в MusicBrainz...")
-        self._mb_thread = MusicBrainzSearchThread(
-            self.ed_title.text(),
-            self.ed_artist.text(),
-            self.ed_album.text(),
-        )
-        self._mb_thread.finished_ok.connect(self._on_mb_ok)
-        self._mb_thread.failed.connect(self._on_mb_fail)
-        self._mb_thread.start()
-
-    def _on_mb_ok(self, res: dict) -> None:
-        self.fetch_btn.setEnabled(True)
-        if res.get("title"):
-            self.ed_title.setText(res["title"])
-        if res.get("artist"):
-            self.ed_artist.setText(res["artist"])
-        if res.get("album"):
-            self.ed_album.setText(res["album"])
-        if res.get("album_artist"):
-            self.ed_album_artist.setText(res["album_artist"])
-        if res.get("year"):
-            self.ed_year.setText(res["year"])
-        self.release_ids = res.get("release_ids", [])
-        self.info_lbl.setText("Теги найдены — теперь можно выбрать обложку и нажать «Сохранить теги»")
-
-    def _on_mb_fail(self, err: str) -> None:
-        self.fetch_btn.setEnabled(True)
-        self.info_lbl.setText(f"Поиск не дал результата: {err}")
-
-    def _open_cover_picker(self) -> None:
-        dlg = CoverPickerDialog(
+    def _open_picker(self, apply_tags_default: bool) -> None:
+        dlg = TagAndCoverPickerDialog(
             self,
-            self.release_ids,
             self.ed_artist.text(),
             self.ed_album.text(),
             self.ed_title.text(),
+            apply_tags_default=apply_tags_default,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_bytes:
-            self.pending_cover_bytes = dlg.selected_bytes
-            self.remove_cover = False
-            self.cover_lbl.setPixmap(make_cover_pixmap(dlg.selected_bytes, 230))
-            self.info_lbl.setText("Обложка выбрана — нажмите «Сохранить теги»")
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_item:
+            it = dlg.selected_item
+            if dlg.selected_bytes:
+                self.pending_cover_bytes = dlg.selected_bytes
+                self.remove_cover = False
+                self.cover_lbl.setPixmap(make_cover_pixmap(dlg.selected_bytes, 230))
+            if dlg.apply_tags:
+                if it.get("title"):
+                    self.ed_title.setText(it["title"])
+                if it.get("artist"):
+                    self.ed_artist.setText(it["artist"])
+                if it.get("album"):
+                    self.ed_album.setText(it["album"])
+                if it.get("album_artist"):
+                    self.ed_album_artist.setText(it["album_artist"])
+                if it.get("year"):
+                    self.ed_year.setText(it["year"])
+                if it.get("genre"):
+                    self.ed_genre.setText(it["genre"])
+                if it.get("track_number"):
+                    self.ed_track.setText(it["track_number"])
+                self.info_lbl.setText(f"Теги и обложка подтянуты ({it['source']}) — нажмите «Сохранить теги»")
+            else:
+                self.info_lbl.setText(f"Обложка выбрана ({it['source']}) — нажмите «Сохранить теги»")
 
     def get_fields(self) -> Dict[str, str]:
         return {
@@ -1174,7 +1237,9 @@ class SpectrumWidget(QWidget):
 
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self._tick)
-        self.anim_timer.start(60)
+        self.anim_timer.start(16)
+        self._frame_cursor = 0.0
+        self._last_tick = time.perf_counter()
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
@@ -1182,6 +1247,7 @@ class SpectrumWidget(QWidget):
 
     def set_playing(self, playing: bool) -> None:
         self.is_playing = playing
+        self._last_tick = time.perf_counter()
 
     def set_loading(self, title: str) -> None:
         self.data = None
@@ -1197,19 +1263,32 @@ class SpectrumWidget(QWidget):
         self.data = payload
         self.current_curve = payload["avg_db"].copy().astype(np.float32)
         self.anim_step = 0
+        self._frame_cursor = 0.0
+        self._norm_xs = (np.log10(payload["freqs"]) - math.log10(20.0)) / (math.log10(20000.0) - math.log10(20.0))
+        self._interp_frames = [
+            np.clip(np.interp(payload["freqs"], payload["raw_freqs"], fr), -96.0, 0.0).astype(np.float32)
+            for fr in payload["frames"]
+        ]
         self.update()
 
     def _tick(self) -> None:
         if self.mode != "spectrum" or self.data is None:
             return
-        if self.is_playing:
-            frames = self.data["frames"]
-            idx = self.anim_step % len(frames)
-            target = np.clip(np.interp(self.data["freqs"], self.data["raw_freqs"], frames[idx]), -96.0, 0.0)
-            self.anim_step += 1
-            self.current_curve = self.current_curve * 0.68 + target * 0.32
+        now = time.perf_counter()
+        dt = min(0.05, max(0.004, now - self._last_tick))
+        self._last_tick = now
+        if self.is_playing and getattr(self, "_interp_frames", None):
+            frames = self._interp_frames
+            self._frame_cursor = (self._frame_cursor + dt * 16.0) % len(frames)
+            i0 = int(self._frame_cursor)
+            i1 = (i0 + 1) % len(frames)
+            frac = self._frame_cursor - i0
+            target = frames[i0] * (1.0 - frac) + frames[i1] * frac
+            alpha = 1.0 - math.exp(-22.0 * dt)
+            self.current_curve = self.current_curve + (target - self.current_curve) * alpha
         else:
-            self.current_curve = self.current_curve * 0.78 + self.data["avg_db"] * 0.22
+            alpha = 1.0 - math.exp(-10.0 * dt)
+            self.current_curve = self.current_curve + (self.data["avg_db"] - self.current_curve) * alpha
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -1267,10 +1346,13 @@ class SpectrumWidget(QWidget):
             p.end()
             return
 
-        freqs = self.data["freqs"]
-        xs = [left + ((math.log10(float(f)) - log_min) / (log_max - log_min)) * plot_w for f in freqs]
+        norm_xs = getattr(self, "_norm_xs", None)
+        if norm_xs is None:
+            freqs = self.data["freqs"]
+            norm_xs = (np.log10(freqs) - log_min) / (log_max - log_min)
+        xs = left + norm_xs * plot_w
         smooth = np.convolve(np.pad(self.current_curve, 2, mode="edge"), [0.12, 0.22, 0.32, 0.22, 0.12], mode="valid")
-        pts = [(xs[i], top + ((0.0 - float(smooth[i])) / 96.0) * plot_h) for i in range(len(smooth))]
+        pts = [(float(xs[i]), top + ((0.0 - float(smooth[i])) / 96.0) * plot_h) for i in range(len(smooth))]
 
         wave_path = QPainterPath()
         wave_path.moveTo(pts[0][0], pts[0][1])
@@ -1327,7 +1409,6 @@ class MinimalSeekSlider(QSlider):
             self._dragging = True
             val = self._value_from_x(event.position().x())
             self.setValue(val)
-            self.seekRequested.emit(val)
             self.update()
             event.accept()
             return
@@ -1337,7 +1418,6 @@ class MinimalSeekSlider(QSlider):
         if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
             val = self._value_from_x(event.position().x())
             self.setValue(val)
-            self.seekRequested.emit(val)
             self.update()
             event.accept()
             return
@@ -1347,8 +1427,8 @@ class MinimalSeekSlider(QSlider):
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             val = self._value_from_x(event.position().x())
             self.setValue(val)
-            self.seekRequested.emit(val)
             self._dragging = False
+            self.seekRequested.emit(val)
             self.update()
             event.accept()
             return
@@ -1634,14 +1714,27 @@ class DraggableNavBar(QWidget):
             return
 
         drop_x = event.position().x()
-        new_order = [k for k in self.order if k != src_key]
-        insert_idx = len(new_order)
-        for i, key in enumerate(new_order):
-            btn = self.buttons.get(key)
-            if btn and drop_x < btn.geometry().center().x():
-                insert_idx = i
+        target_key: Optional[str] = None
+        for key, btn in self.buttons.items():
+            if btn.geometry().contains(int(drop_x), btn.geometry().center().y()):
+                target_key = key
                 break
-        new_order.insert(insert_idx, src_key)
+
+        if target_key and target_key != src_key:
+            # Прямой обмен (swap) позиций вкладок при наложении друг на друга
+            new_order = list(self.order)
+            i_src = new_order.index(src_key)
+            i_dst = new_order.index(target_key)
+            new_order[i_src], new_order[i_dst] = new_order[i_dst], new_order[i_src]
+        else:
+            new_order = [k for k in self.order if k != src_key]
+            insert_idx = len(new_order)
+            for i, key in enumerate(new_order):
+                btn = self.buttons.get(key)
+                if btn and drop_x < btn.geometry().center().x():
+                    insert_idx = i
+                    break
+            new_order.insert(insert_idx, src_key)
 
         if new_order != self.order:
             self.order = new_order
@@ -1650,11 +1743,15 @@ class DraggableNavBar(QWidget):
 
 
 class TrackTableWidget(QTableWidget):
+    rowReordered = pyqtSignal(str, str)
+
     def __init__(self, get_paths_for_rows, parent=None):
         super().__init__(parent)
         self._get_paths_for_rows = get_paths_for_rows
+        self.allow_internal_reorder = False
         self.setDragEnabled(True)
-        self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -1670,7 +1767,34 @@ class TrackTableWidget(QTableWidget):
         mime.setData(MIME_TRACKS, json.dumps(paths, ensure_ascii=False).encode("utf-8"))
         mime.setText("\n".join(paths))
         drag.setMimeData(mime)
-        drag.exec(Qt.DropAction.CopyAction)
+        drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction)
+
+    def dragEnterEvent(self, event) -> None:
+        if self.allow_internal_reorder and event.source() is self and event.mimeData().hasFormat(MIME_TRACKS):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if self.allow_internal_reorder and event.source() is self and event.mimeData().hasFormat(MIME_TRACKS):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        if not (self.allow_internal_reorder and event.source() is self and event.mimeData().hasFormat(MIME_TRACKS)):
+            event.ignore()
+            return
+        try:
+            paths = json.loads(bytes(event.mimeData().data(MIME_TRACKS)).decode("utf-8"))
+        except Exception:
+            paths = []
+        target_row = self.indexAt(event.position().toPoint()).row()
+        if paths and target_row >= 0:
+            target_paths = self._get_paths_for_rows([target_row])
+            if target_paths and paths[0] != target_paths[0]:
+                self.rowReordered.emit(paths[0], target_paths[0])
+        event.acceptProposedAction()
 
 
 class PlaylistQueueWidget(QListWidget):
@@ -1790,7 +1914,11 @@ class DopamineSpekWindow(QMainWindow):
         self.tracks: List[TrackMeta] = []
         self.filtered_tracks: List[TrackMeta] = []
         self.queue: List[TrackMeta] = []
-        self.playlists: Dict[str, List[str]] = {}
+        self.queue_repeat_counts: Dict[str, int] = {}
+        self.play_source: str = "library"
+        self.playing_repeat_step: int = 1
+        self.custom_orders: Dict[str, List[str]] = {}
+        self.playlists: Dict[str, dict] = {}
         self.custom_sections: List[Dict[str, str]] = []
         self.tab_order: List[str] = ["tracks", "spek", "playlists", "settings"]
         self.active_tab: str = "tracks"
@@ -1802,6 +1930,7 @@ class DopamineSpekWindow(QMainWindow):
         self.repeat_enabled = False
         self.is_muted = False
         self.last_volume = 75
+        self._seek_lock_until = 0.0
         self.analyze_thread: Optional[SpekAnalyzeThread] = None
 
         self.audio_output = QAudioOutput()
@@ -2173,7 +2302,8 @@ class DopamineSpekWindow(QMainWindow):
             toolbar.addWidget(b)
 
         self.sort_combo = QComboBox()
-        self.sort_combo.addItems(["По названию (А–Я)", "По исполнителю", "По качеству", "По размеру"])
+        self.sort_combo.addItems(["Своя сортировка", "По названию (А–Я)", "По исполнителю", "По качеству", "По размеру"])
+        self.sort_combo.setCurrentIndex(1)
         self.sort_combo.setStyleSheet("background: #161a20; border: 1px solid #262c36; padding: 5px 10px;")
         self.sort_combo.currentIndexChanged.connect(self._refresh_table)
         toolbar.addWidget(self.sort_combo)
@@ -2191,6 +2321,7 @@ class DopamineSpekWindow(QMainWindow):
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.table.cellDoubleClicked.connect(self._on_row_double_click)
         self.table.cellClicked.connect(self._on_row_click)
+        self.table.rowReordered.connect(self._on_track_row_reordered)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
         ll.addWidget(self.table, 1)
@@ -2219,9 +2350,11 @@ class DopamineSpekWindow(QMainWindow):
         sl.addWidget(p_title)
 
         self.queue_list = PlaylistQueueWidget()
-        self.queue_list.itemDoubleClicked.connect(self._play_queue_item)
+        self.queue_list.itemClicked.connect(self._play_queue_item)
         self.queue_list.tracksDropped.connect(self._on_tracks_dropped_to_queue)
         self.queue_list.queueReordered.connect(self._sync_queue_from_widget)
+        self.queue_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.queue_list.customContextMenuRequested.connect(self._on_queue_context_menu)
         sl.addWidget(self.queue_list, 1)
 
         btn_row = QHBoxLayout()
@@ -2440,18 +2573,24 @@ class DopamineSpekWindow(QMainWindow):
             if not q or q in t.title.lower() or q in t.artist.lower() or q in t.album.lower()
         ]
         sort_idx = self.sort_combo.currentIndex()
+        self.table.allow_internal_reorder = (sort_idx == 0)
         if sort_idx == 0:
-            items.sort(key=lambda x: x.title.lower())
+            order = self.custom_orders.get(self.active_tab, [])
+            if order:
+                idx_map = {p: i for i, p in enumerate(order)}
+                items.sort(key=lambda x: idx_map.get(x.path, 10**9))
         elif sort_idx == 1:
-            items.sort(key=lambda x: x.artist.lower())
+            items.sort(key=lambda x: x.title.lower())
         elif sort_idx == 2:
-            items.sort(key=lambda x: x.bitrate_kbps, reverse=True)
+            items.sort(key=lambda x: x.artist.lower())
         elif sort_idx == 3:
+            items.sort(key=lambda x: x.bitrate_kbps, reverse=True)
+        elif sort_idx == 4:
             items.sort(key=lambda x: x.size_bytes, reverse=True)
 
         self.filtered_tracks = items
-        row_h = {"small": 34, "medium": 50, "large": 66}[self.scale_mode]
-        icon_sz = {"small": 24, "medium": 40, "large": 56}[self.scale_mode]
+        row_h = {"small": 40, "medium": 62, "large": 86}[self.scale_mode]
+        icon_sz = {"small": 28, "medium": 48, "large": 72}[self.scale_mode]
 
         self.table.setRowCount(len(items))
         self.table.setIconSize(QSize(icon_sz, icon_sz))
@@ -2464,7 +2603,7 @@ class DopamineSpekWindow(QMainWindow):
             total_sec += t.duration_sec
 
             if t.path not in self.cover_cache:
-                self.cover_cache[t.path] = extract_cover_pixmap(t.path, 56)
+                self.cover_cache[t.path] = extract_cover_pixmap(t.path, 76)
             title_item = QTableWidgetItem(f"  {t.title}")
             title_item.setIcon(QIcon(self.cover_cache[t.path]))
 
@@ -2584,24 +2723,43 @@ class DopamineSpekWindow(QMainWindow):
     def _on_row_double_click(self, row: int, _col: int) -> None:
         if 0 <= row < len(self.filtered_tracks):
             self.current_index = row
+            self.play_source = "library"
             t = self.filtered_tracks[row]
-            self._play_track(t)
-            self._add_tracks_to_queue([t.path], -1)
+            self._play_track(t, "library")
+
+    def _on_track_row_reordered(self, from_path: str, to_path: str) -> None:
+        cur_paths = [t.path for t in self.filtered_tracks]
+        if from_path not in cur_paths or to_path not in cur_paths:
+            return
+        fi = cur_paths.index(from_path)
+        ti = cur_paths.index(to_path)
+        moved = cur_paths.pop(fi)
+        cur_paths.insert(ti, moved)
+        full = cur_paths + [t.path for t in self.tracks if t.path not in cur_paths]
+        self.custom_orders[self.active_tab] = full
+        if self.sort_combo.currentIndex() != 0:
+            self.sort_combo.setCurrentIndex(0)
+        self._save_state()
+        self._refresh_table()
 
     def _add_tracks_to_queue(self, paths: List[str], insert_row: int) -> None:
         by_path = {t.path: t for t in self.tracks}
-        added_any = False
         idx = insert_row if 0 <= insert_row <= len(self.queue) else len(self.queue)
+        changed = False
         for p in paths:
             meta = by_path.get(p)
             if not meta:
                 continue
             if any(q.path == p for q in self.queue):
+                # Не дублируем трек в Playlist — увеличиваем счётчик «Репит»
+                self.queue_repeat_counts[p] = self.queue_repeat_counts.get(p, 1) + 1
+                changed = True
                 continue
             self.queue.insert(idx, meta)
+            self.queue_repeat_counts.setdefault(p, 1)
             idx += 1
-            added_any = True
-        if added_any:
+            changed = True
+        if changed:
             self._refresh_queue_widget()
 
     def _on_tracks_dropped_to_queue(self, paths: List[str], insert_row: int) -> None:
@@ -2609,10 +2767,51 @@ class DopamineSpekWindow(QMainWindow):
 
     def _refresh_queue_widget(self) -> None:
         self.queue_list.clear()
-        for t in self.queue:
-            it = QListWidgetItem(f"{t.title} — {t.artist}")
+        for idx, t in enumerate(self.queue):
+            cnt = self.queue_repeat_counts.get(t.path, 1)
+            if cnt > 1:
+                if self.play_source == "queue" and self.current_playing_path == t.path:
+                    rep_lbl = f"  [Репит {self.playing_repeat_step}/{cnt}]"
+                else:
+                    rep_lbl = f"  [Репит {cnt}×]"
+            else:
+                rep_lbl = ""
+            it = QListWidgetItem(f"{idx + 1}. {t.title} — {t.artist}{rep_lbl}")
             it.setData(Qt.ItemDataRole.UserRole, t.path)
             self.queue_list.addItem(it)
+
+    def _on_queue_context_menu(self, pos: QPoint) -> None:
+        item = self.queue_list.itemAt(pos)
+        if item is None:
+            return
+        path = item.data(Qt.ItemDataRole.UserRole)
+        menu = QMenu(self)
+        act_inc = QAction("Репит +1", self)
+        act_dec = QAction("Репит -1", self)
+        act_set = QAction("Указать число репитов...", self)
+        act_rm = QAction("Убрать из Playlist", self)
+        menu.addAction(act_inc)
+        menu.addAction(act_dec)
+        menu.addAction(act_set)
+        menu.addSeparator()
+        menu.addAction(act_rm)
+        chosen = menu.exec(self.queue_list.viewport().mapToGlobal(pos))
+        if chosen is act_inc:
+            self.queue_repeat_counts[path] = self.queue_repeat_counts.get(path, 1) + 1
+            self._refresh_queue_widget()
+        elif chosen is act_dec:
+            self.queue_repeat_counts[path] = max(1, self.queue_repeat_counts.get(path, 1) - 1)
+            self._refresh_queue_widget()
+        elif chosen is act_set:
+            cur = self.queue_repeat_counts.get(path, 1)
+            val, ok = QInputDialog.getInt(self, "Количество репитов", "Сколько раз подряд играть трек:", cur, 1, 999)
+            if ok:
+                self.queue_repeat_counts[path] = val
+                self._refresh_queue_widget()
+        elif chosen is act_rm:
+            self.queue = [t for t in self.queue if t.path != path]
+            self.queue_repeat_counts.pop(path, None)
+            self._refresh_queue_widget()
 
     def _sync_queue_from_widget(self) -> None:
         by_path = {t.path: t for t in self.queue}
@@ -2622,8 +2821,12 @@ class DopamineSpekWindow(QMainWindow):
             if p in by_path:
                 new_q.append(by_path[p])
         self.queue = new_q
+        self._refresh_queue_widget()
 
-    def _play_track(self, meta: TrackMeta) -> None:
+    def _play_track(self, meta: TrackMeta, source: str = "library") -> None:
+        self.play_source = source
+        if source == "queue":
+            self.playing_repeat_step = 1
         self.current_playing_path = meta.path
         self.player.setSource(QUrl.fromLocalFile(meta.path))
         self.player.play()
@@ -2633,6 +2836,7 @@ class DopamineSpekWindow(QMainWindow):
         self.now_cover.setPixmap(
             pix.scaled(46, 46, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
         )
+        self._refresh_queue_widget()
         self._start_spek_analysis(meta)
 
     def _start_spek_analysis(self, meta: TrackMeta) -> None:
@@ -2673,13 +2877,38 @@ class DopamineSpekWindow(QMainWindow):
             self._play_track(self.filtered_tracks[0])
 
     def _prev_track(self) -> None:
+        if self.play_source == "queue" and self.queue:
+            idx = next((i for i, q in enumerate(self.queue) if q.path == self.current_playing_path), 0)
+            prev_idx = (idx - 1) % len(self.queue)
+            self._play_track(self.queue[prev_idx], "queue")
+            return
         if not self.filtered_tracks:
             return
         self.current_index = (self.current_index - 1) % len(self.filtered_tracks)
         self.table.selectRow(self.current_index)
-        self._play_track(self.filtered_tracks[self.current_index])
+        self._play_track(self.filtered_tracks[self.current_index], "library")
 
-    def _next_track(self) -> None:
+    def _next_track(self, from_ended: bool = False) -> None:
+        if self.play_source == "queue" and self.queue:
+            idx = next((i for i, q in enumerate(self.queue) if q.path == self.current_playing_path), -1)
+            if from_ended and 0 <= idx < len(self.queue):
+                cur = self.queue[idx]
+                target_rep = self.queue_repeat_counts.get(cur.path, 1)
+                if self.playing_repeat_step < target_rep:
+                    self.playing_repeat_step += 1
+                    self._seek_lock_until = time.perf_counter() + 0.22
+                    self.player.setPosition(0)
+                    self.player.play()
+                    self._refresh_queue_widget()
+                    return
+            if self.shuffle_enabled and len(self.queue) > 1:
+                next_idx = random.randrange(len(self.queue))
+            else:
+                next_idx = 0 if idx < 0 else (idx + 1) % len(self.queue)
+            # Строго порядок пользователя в Playlist (track_number из MP3 не учитывается)
+            self._play_track(self.queue[next_idx], "queue")
+            return
+
         if not self.filtered_tracks:
             return
         if self.shuffle_enabled and len(self.filtered_tracks) > 1:
@@ -2687,7 +2916,7 @@ class DopamineSpekWindow(QMainWindow):
         else:
             self.current_index = (self.current_index + 1) % len(self.filtered_tracks)
         self.table.selectRow(self.current_index)
-        self._play_track(self.filtered_tracks[self.current_index])
+        self._play_track(self.filtered_tracks[self.current_index], "library")
 
     def _toggle_repeat(self) -> None:
         self.repeat_enabled = not self.repeat_enabled
@@ -2724,9 +2953,12 @@ class DopamineSpekWindow(QMainWindow):
     def _seek_to(self, val: int) -> None:
         dur = self.player.duration()
         if dur > 0:
+            self._seek_lock_until = time.perf_counter() + 0.22
             self.player.setPosition(int((val / 1000.0) * dur))
 
     def _on_pos_changed(self, pos: int) -> None:
+        if time.perf_counter() < self._seek_lock_until:
+            return
         dur = self.player.duration()
         if dur > 0 and not self.seek_slider._dragging:
             self.seek_slider.blockSignals(True)
@@ -2740,10 +2972,12 @@ class DopamineSpekWindow(QMainWindow):
 
     def _on_media_status(self, status) -> None:
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
-            if self.repeat_enabled and 0 <= self.current_index < len(self.filtered_tracks):
-                self._play_track(self.filtered_tracks[self.current_index])
+            if self.repeat_enabled:
+                self._seek_lock_until = time.perf_counter() + 0.22
+                self.player.setPosition(0)
+                self.player.play()
             else:
-                self._next_track()
+                self._next_track(from_ended=True)
 
     def _on_state_changed(self, state) -> None:
         playing = state == QMediaPlayer.PlaybackState.PlayingState
@@ -2753,36 +2987,48 @@ class DopamineSpekWindow(QMainWindow):
     def _play_queue_item(self, item: QListWidgetItem) -> None:
         idx = self.queue_list.row(item)
         if 0 <= idx < len(self.queue):
-            self._play_track(self.queue[idx])
+            self._play_track(self.queue[idx], "queue")
 
     def _save_playlist(self) -> None:
         if not self.queue:
             return
         name, ok = QInputDialog.getText(self, "Сохранить плейлист", "Название плейлиста:")
         if ok and name.strip():
-            self.playlists[name.strip()] = [t.path for t in self.queue]
+            self.playlists[name.strip()] = {
+                "paths": [t.path for t in self.queue],
+                "repeats": {t.path: self.queue_repeat_counts.get(t.path, 1) for t in self.queue if self.queue_repeat_counts.get(t.path, 1) > 1},
+            }
             self._save_state()
 
     def _clear_queue(self) -> None:
         self.queue.clear()
+        self.queue_repeat_counts.clear()
         self.queue_list.clear()
 
     def _refresh_saved_playlists(self) -> None:
         self.saved_playlists_list.clear()
-        for name, paths in self.playlists.items():
+        for name, entry in self.playlists.items():
+            paths = entry["paths"] if isinstance(entry, dict) else entry
             self.saved_playlists_list.addItem(f"{name} ({len(paths)} треков)")
 
     def _load_saved_playlist(self, item: QListWidgetItem) -> None:
         idx = self.saved_playlists_list.row(item)
         name = list(self.playlists.keys())[idx]
-        path_set = set(self.playlists[name])
-        self.queue = [t for t in self.tracks if t.path in path_set]
+        entry = self.playlists[name]
+        paths = entry["paths"] if isinstance(entry, dict) else entry
+        repeats = entry.get("repeats", {}) if isinstance(entry, dict) else {}
+        by_path = {t.path: t for t in self.tracks}
+        # Строго в сохранённом порядке пользователя
+        self.queue = [by_path[p] for p in paths if p in by_path]
+        self.queue_repeat_counts = {p: max(1, int(repeats.get(p, 1))) for p in paths if p in by_path}
+        self.play_source = "queue"
         self._refresh_queue_widget()
         self._switch_view("tracks")
 
     def _clear_library(self) -> None:
         self.tracks.clear()
         self.queue.clear()
+        self.queue_repeat_counts.clear()
         self._refresh_queue_widget()
         self._save_state()
         self._refresh_table()
@@ -2792,6 +3038,7 @@ class DopamineSpekWindow(QMainWindow):
             "tracks": [t.path for t in self.tracks],
             "playlists": self.playlists,
             "custom_sections": self.custom_sections,
+            "custom_orders": self.custom_orders,
             "tab_order": self.tab_order,
         }
         try:
@@ -2809,6 +3056,7 @@ class DopamineSpekWindow(QMainWindow):
                     self.tracks.append(read_track_meta(p))
             self.playlists = raw.get("playlists", {})
             self.custom_sections = raw.get("custom_sections", [])
+            self.custom_orders = raw.get("custom_orders", {})
             saved_order = raw.get("tab_order")
             if isinstance(saved_order, list) and saved_order:
                 self.tab_order = [k for k in saved_order if k != "split"]
