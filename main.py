@@ -2857,12 +2857,19 @@ class TransportIconButton(QPushButton):
         cx, cy = w * 0.5, h * 0.5
 
         if self._kind in {"play", "pause"}:
-            border_c = QColor("#1e9cff") if self._hovered else QColor(235, 240, 246, 200)
-            p.setPen(QPen(border_c, 1.4))
-            p.setBrush(QColor(30, 156, 255, 22) if self._hovered else Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QPointF(cx, cy), min(w, h) * 0.5 - 2.0, min(w, h) * 0.5 - 2.0)
+            is_playing = self._kind == "pause"
+            if is_playing:
+                bg_c = QColor("#2979FF") if self._hovered else QColor("#1E88E5")
+                border_c = QColor("#60B8FF") if self._hovered else QColor("#2979FF")
+                fg = QColor("#FFFFFF")
+            else:
+                bg_c = QColor("#5B6575") if self._hovered else QColor("#4B5563")
+                border_c = QColor("#6B7687") if self._hovered else QColor("#4B5563")
+                fg = QColor("#F1F5F9")
+            p.setPen(QPen(border_c, 1.0))
+            p.setBrush(bg_c)
+            p.drawEllipse(QPointF(cx, cy), min(w, h) * 0.5 - 1.5, min(w, h) * 0.5 - 1.5)
 
-            fg = QColor("#1e9cff") if self._hovered else QColor("#eef2f6")
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fg)
             if self._kind == "play":
@@ -3678,7 +3685,7 @@ class MiniPlayerWindow(QDialog):
 
 
 class PiPCoverWindow(QDialog):
-    """Floating draggable, resizable, always-on-top square cover PiP mini-player opened on OS minimize."""
+    """Apple Music style 3-mode always-on-top Mini Player (Bar / Cover / Expanded Queue)."""
 
     def __init__(self, host: "DopamineSpekWindow"):
         super().__init__(None)
@@ -3689,86 +3696,250 @@ class PiPCoverWindow(QDialog):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-        self.setStyleSheet("QDialog { background-color: #090b0e; border: 1px solid #2a3444; }")
-        self.setMinimumSize(170, 170)
-        self.resize(220, 220)
+        self.setStyleSheet(
+            "QDialog { background-color: #121214; border: 1px solid rgba(255,255,255,0.1); border-radius: 14px; }"
+        )
+        self._mode = "cover"  # "bar" | "cover" | "queue"
         self._drag_offset: Optional[QPoint] = None
         self._cover_pm: Optional[QPixmap] = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(400)
+        self._timer.timeout.connect(self._tick_progress)
+        self._timer.start()
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
+        self.root = QVBoxLayout(self)
+        self.root.setContentsMargins(0, 0, 0, 0)
+        self.root.setSpacing(0)
 
-        self.cover_lbl = QLabel(self)
+        # Cover canvas (used in "cover" mode)
+        self.cover_frame = QFrame(self)
+        self.cover_frame.setStyleSheet("background: #121214; border: none;")
+        cf_lay = QVBoxLayout(self.cover_frame)
+        cf_lay.setContentsMargins(0, 0, 0, 0)
+        cf_lay.setSpacing(0)
+        self.cover_lbl = QLabel(self.cover_frame)
         self.cover_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_lbl.setStyleSheet("background: #11151d; color: #5b697e; font-size: 36px;")
-        lay.addWidget(self.cover_lbl, 1)
+        self.cover_lbl.setStyleSheet("background: #181a20; color: #5b697e; font-size: 40px;")
+        cf_lay.addWidget(self.cover_lbl, 1)
 
-        # Hover overlay with compact controls
-        self.overlay = QFrame(self)
-        self.overlay.setStyleSheet(
-            "QFrame { background: rgba(9, 11, 16, 196); border: none; }"
+        # Top-right floating window buttons over cover
+        self.top_bar = QFrame(self.cover_frame)
+        self.top_bar.setStyleSheet("background: transparent; border: none;")
+        tb = QHBoxLayout(self.top_bar)
+        tb.setContentsMargins(8, 8, 8, 0)
+        tb.setSpacing(4)
+        tb.addStretch(1)
+        self.collapse_btn = QPushButton("—")
+        self.collapse_btn.setFixedSize(24, 24)
+        self.collapse_btn.setToolTip("Свернуть в полоску")
+        self.collapse_btn.setStyleSheet(
+            "QPushButton { background: rgba(18,18,20,185); color: #e2e8f0; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; font-size: 11px; }"
+            "QPushButton:hover { background: #1E88E5; color: white; }"
         )
-        ol = QVBoxLayout(self.overlay)
-        ol.setContentsMargins(8, 8, 8, 8)
-        ol.setSpacing(4)
-
-        top_row = QHBoxLayout()
-        self.title_lbl = QLabel("—")
-        self.title_lbl.setStyleSheet("color: #ffffff; font-size: 11px; font-weight: 600; background: transparent;")
-        top_row.addWidget(self.title_lbl, 1)
+        self.collapse_btn.clicked.connect(lambda: self.set_mode("bar"))
         self.expand_btn = QPushButton("⤢")
         self.expand_btn.setFixedSize(24, 24)
         self.expand_btn.setToolTip("Развернуть плеер")
         self.expand_btn.setStyleSheet(
-            "QPushButton { background: rgba(255,255,255,0.12); color: #ffffff; border: none; border-radius: 4px; font-size: 12px; }"
-            "QPushButton:hover { background: #0d8df0; }"
+            "QPushButton { background: rgba(18,18,20,185); color: #e2e8f0; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; font-size: 12px; }"
+            "QPushButton:hover { background: #1E88E5; color: white; }"
         )
         self.expand_btn.clicked.connect(self._restore_main)
-        top_row.addWidget(self.expand_btn)
-        ol.addLayout(top_row)
-        ol.addStretch(1)
+        tb.addWidget(self.collapse_btn)
+        tb.addWidget(self.expand_btn)
+        self.root.addWidget(self.cover_frame, 1)
 
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(6)
-        ctrl_row.addStretch(1)
-        self.prev_btn = TransportIconButton("prev", 28)
-        self.play_btn = TransportIconButton("play", 34)
-        self.next_btn = TransportIconButton("next", 28)
+        # Expanded queue panel (used in "queue" mode)
+        self.queue_panel = QFrame(self)
+        self.queue_panel.setStyleSheet("background: #121214; border-bottom: 1px solid rgba(255,255,255,0.08);")
+        ql = QVBoxLayout(self.queue_panel)
+        ql.setContentsMargins(10, 8, 10, 8)
+        ql.setSpacing(6)
+        qh = QHBoxLayout()
+        q_lbl = QLabel("Очередь воспроизведения")
+        q_lbl.setStyleSheet("color: #e2e8f0; font-size: 12px; font-weight: 600; background: transparent;")
+        qh.addWidget(q_lbl, 1)
+        q_close = QPushButton("×")
+        q_close.setFixedSize(22, 22)
+        q_close.setStyleSheet("QPushButton { background: transparent; color: #94a3b8; border: none; font-size: 14px; } QPushButton:hover { color: #ffffff; }")
+        q_close.clicked.connect(lambda: self.set_mode("bar"))
+        qh.addWidget(q_close)
+        ql.addLayout(qh)
+        self.mini_queue_list = QListWidget()
+        self.mini_queue_list.setStyleSheet(
+            "QListWidget { background: #0c0d10; border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; color: #e2e8f0; font-size: 11.5px; }"
+            "QListWidget::item { padding: 5px 8px; border-radius: 6px; }"
+            "QListWidget::item:hover { background: rgba(255,255,255,0.07); }"
+        )
+        self.mini_queue_list.itemDoubleClicked.connect(self._on_queue_item_play)
+        ql.addWidget(self.mini_queue_list, 1)
+        self.queue_panel.hide()
+        self.root.addWidget(self.queue_panel, 1)
+
+        # Compact control bar (always visible at bottom)
+        self.ctrl_bar = QFrame(self)
+        self.ctrl_bar.setStyleSheet(
+            "QFrame { background: rgba(18, 18, 20, 232); border-top: 1px solid rgba(255,255,255,0.08); }"
+        )
+        cl = QVBoxLayout(self.ctrl_bar)
+        cl.setContentsMargins(10, 8, 10, 8)
+        cl.setSpacing(5)
+
+        info_row = QHBoxLayout()
+        info_row.setSpacing(8)
+        self.mini_thumb = QLabel()
+        self.mini_thumb.setFixedSize(40, 40)
+        self.mini_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.mini_thumb.setStyleSheet("background: #1b1d24; color: #64748b; border-radius: 6px; font-size: 16px;")
+        info_row.addWidget(self.mini_thumb)
+
+        txt_col = QVBoxLayout()
+        txt_col.setSpacing(1)
+        self.title_lbl = QLabel("—")
+        self.title_lbl.setStyleSheet("color: #f8fafc; font-size: 12px; font-weight: 600; background: transparent;")
+        self.sub_lbl = QLabel("")
+        self.sub_lbl.setStyleSheet("color: #94a3b8; font-size: 10.5px; background: transparent;")
+        txt_col.addWidget(self.title_lbl)
+        txt_col.addWidget(self.sub_lbl)
+        info_row.addLayout(txt_col, 1)
+
+        self.rating_btn = RatingButton(0, "", 32, 22)
+        self.rating_btn.ratingChanged.connect(host._on_current_rating_changed)
+        info_row.addWidget(self.rating_btn)
+
+        self.bar_restore_btn = QPushButton("⤢")
+        self.bar_restore_btn.setFixedSize(24, 24)
+        self.bar_restore_btn.setToolTip("Развернуть плеер")
+        self.bar_restore_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); color: #cbd5e1; border: none; border-radius: 6px; font-size: 11px; }"
+            "QPushButton:hover { background: #1E88E5; color: white; }"
+        )
+        self.bar_restore_btn.clicked.connect(self._restore_main)
+        info_row.addWidget(self.bar_restore_btn)
+        cl.addLayout(info_row)
+
+        # Progress bar + elapsed / remaining
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(6)
+        self.elapsed_lbl = QLabel("0:00")
+        self.elapsed_lbl.setStyleSheet("color: #94a3b8; font-family: Consolas, monospace; font-size: 10px; background: transparent;")
+        self.prog_slider = MinimalSeekSlider(Qt.Orientation.Horizontal)
+        self.prog_slider.setRange(0, 1000)
+        self.prog_slider.setFixedHeight(8)
+        self.prog_slider.seekRequested.connect(self._on_seek)
+        self.remain_lbl = QLabel("-0:00")
+        self.remain_lbl.setStyleSheet("color: #94a3b8; font-family: Consolas, monospace; font-size: 10px; background: transparent;")
+        prog_row.addWidget(self.elapsed_lbl)
+        prog_row.addWidget(self.prog_slider, 1)
+        prog_row.addWidget(self.remain_lbl)
+        cl.addLayout(prog_row)
+
+        # Transport & mode row
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(4)
+        self.mode_cover_btn = QPushButton("▣")
+        self.mode_cover_btn.setFixedSize(24, 24)
+        self.mode_cover_btn.setToolTip("Режим обложки")
+        self.mode_cover_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #94a3b8; border: none; border-radius: 5px; font-size: 12px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.1); color: #ffffff; }"
+        )
+        self.mode_cover_btn.clicked.connect(lambda: self.set_mode("bar" if self._mode == "cover" else "cover"))
+        btn_row.addWidget(self.mode_cover_btn)
+        btn_row.addStretch(1)
+
+        self.prev_btn = TransportIconButton("prev", 26)
+        self.play_btn = TransportIconButton("play", 32)
+        self.next_btn = TransportIconButton("next", 26)
         self.prev_btn.clicked.connect(host._prev_track)
         self.play_btn.clicked.connect(host._toggle_play)
         self.next_btn.clicked.connect(lambda: host._next_track(False))
-        ctrl_row.addWidget(self.prev_btn)
-        ctrl_row.addWidget(self.play_btn)
-        ctrl_row.addWidget(self.next_btn)
-        ctrl_row.addStretch(1)
-        ol.addLayout(ctrl_row)
+        btn_row.addWidget(self.prev_btn)
+        btn_row.addWidget(self.play_btn)
+        btn_row.addWidget(self.next_btn)
 
-        bot_row = QHBoxLayout()
-        self.rating_btn = RatingButton(0, "", 36, 22)
-        self.rating_btn.ratingChanged.connect(host._on_current_rating_changed)
-        bot_row.addWidget(self.rating_btn)
-        bot_row.addStretch(1)
-        self.grip = QSizeGrip(self)
-        self.grip.setFixedSize(14, 14)
-        bot_row.addWidget(self.grip)
-        ol.addLayout(bot_row)
+        btn_row.addStretch(1)
+        self.mode_queue_btn = QPushButton("≡")
+        self.mode_queue_btn.setFixedSize(24, 24)
+        self.mode_queue_btn.setToolTip("Очередь / Плейлист")
+        self.mode_queue_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #94a3b8; border: none; border-radius: 5px; font-size: 14px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.1); color: #ffffff; }"
+        )
+        self.mode_queue_btn.clicked.connect(lambda: self.set_mode("bar" if self._mode == "queue" else "queue"))
+        btn_row.addWidget(self.mode_queue_btn)
+        cl.addLayout(btn_row)
 
-        self.overlay.hide()
+        self.root.addWidget(self.ctrl_bar, 0)
+        self.set_mode("cover")
+
+    def set_mode(self, mode: str) -> None:
+        self._mode = mode
+        if mode == "bar":
+            self.cover_frame.hide()
+            self.queue_panel.hide()
+            self.mini_thumb.show()
+            self.bar_restore_btn.show()
+            self.setFixedSize(360, 114)
+        elif mode == "queue":
+            self.cover_frame.hide()
+            self.queue_panel.show()
+            self.mini_thumb.show()
+            self.bar_restore_btn.show()
+            self.setFixedSize(360, 390)
+            self._rebuild_queue()
+        else:
+            self.queue_panel.hide()
+            self.cover_frame.show()
+            self.mini_thumb.hide()
+            self.bar_restore_btn.hide()
+            self.setFixedSize(268, 300)
+            self.top_bar.setGeometry(0, 0, self.width(), 36)
+            self.top_bar.raise_()
+        self._update_cover_pixmap()
+
+    def _on_seek(self, val: int) -> None:
+        dur = self.host.player.duration()
+        if dur > 0:
+            self.host.player.setPosition(int(dur * val / 1000))
+
+    def _tick_progress(self) -> None:
+        if not self.isVisible():
+            return
+        pos = max(0, self.host.player.position())
+        dur = max(0, self.host.player.duration())
+        if dur > 0:
+            self.prog_slider.blockSignals(True)
+            self.prog_slider.setValue(int(min(1000, pos * 1000 / dur)))
+            self.prog_slider.blockSignals(False)
+            rem = max(0, dur - pos)
+            self.elapsed_lbl.setText(f"{pos // 60000}:{(pos // 1000) % 60:02d}")
+            self.remain_lbl.setText(f"-{rem // 60000}:{(rem // 1000) % 60:02d}")
+
+    def _rebuild_queue(self) -> None:
+        self.mini_queue_list.clear()
+        for t in self.host.queue:
+            reps = self.host.queue_repeat_counts.get(t.path, 0)
+            rep_txt = f"  [Репит {reps}]" if reps > 0 else ""
+            it = QListWidgetItem(f"{t.title} — {t.artist}{rep_txt}")
+            it.setData(Qt.ItemDataRole.UserRole, t.path)
+            self.mini_queue_list.addItem(it)
+
+    def _on_queue_item_play(self, item: QListWidgetItem) -> None:
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if not path:
+            return
+        for t in self.host.queue:
+            if t.path == path:
+                self.host._play_track(t, "queue")
+                break
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.overlay.setGeometry(0, 0, self.width(), self.height())
+        if self._mode == "cover":
+            self.top_bar.setGeometry(0, 0, self.width(), 36)
+            self.top_bar.raise_()
         self._update_cover_pixmap()
-
-    def enterEvent(self, event) -> None:
-        self.overlay.show()
-        self.overlay.raise_()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        self.overlay.hide()
-        super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -3794,7 +3965,7 @@ class PiPCoverWindow(QDialog):
 
     def _update_cover_pixmap(self) -> None:
         if self._cover_pm and not self._cover_pm.isNull():
-            sz = max(120, min(self.width(), self.height()))
+            sz = max(140, min(self.cover_frame.width() or self.width(), self.cover_frame.height() or 200))
             self.cover_lbl.setPixmap(
                 self._cover_pm.scaled(
                     sz, sz,
@@ -3803,19 +3974,33 @@ class PiPCoverWindow(QDialog):
                 )
             )
             self.cover_lbl.setText("")
+            self.mini_thumb.setPixmap(
+                self._cover_pm.scaled(
+                    40, 40,
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            self.mini_thumb.setText("")
         else:
             self.cover_lbl.setPixmap(QPixmap())
             self.cover_lbl.setText("♪")
+            self.mini_thumb.setPixmap(QPixmap())
+            self.mini_thumb.setText("♪")
 
     def sync_from_host(self) -> None:
         h = self.host
         self.title_lbl.setText(h.now_title.text())
+        self.sub_lbl.setText(h.now_artist.text())
         self._cover_pm = h.cover_cache.get(h.current_playing_path) if h.current_playing_path else None
         self._update_cover_pixmap()
         playing = h.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         self.play_btn.set_kind("pause" if playing else "play")
         cur_score = h.track_ratings.get(h.current_playing_path, 0) if h.current_playing_path else 0
         self.rating_btn.set_score(cur_score)
+        if self._mode == "queue":
+            self._rebuild_queue()
+
 
 
 class DopamineSpekWindow(QMainWindow):

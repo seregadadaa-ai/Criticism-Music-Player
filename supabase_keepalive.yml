@@ -1,0 +1,28 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # Запускается автоматически каждые 5 дней в 09:00 UTC,
+    # чтобы бесплатный проект Supabase не переходил в спящий режим.
+    - cron: '0 9 */5 * *'
+  workflow_dispatch:
+
+jobs:
+  ping-supabase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase REST endpoint
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "Добавьте секреты SUPABASE_URL и SUPABASE_ANON_KEY в Settings -> Secrets and variables -> Actions"
+            exit 1
+          fi
+          curl --fail --silent --show-error \
+            "${SUPABASE_URL}/rest/v1/dopamine_keepalive?select=id,last_ping&limit=1" \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}"
+          echo ""
+          echo "Keep-alive ping successful"
