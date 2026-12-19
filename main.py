@@ -3,8 +3,10 @@ import math
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -31,14 +33,17 @@ from PyQt6.QtGui import (
     QColor,
     QDrag,
     QFont,
+    QFontMetrics,
     QIcon,
     QImage,
+    QKeySequence,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
+    QShortcut,
 )
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import (
@@ -47,6 +52,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -63,6 +69,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QTableWidget,
@@ -1463,11 +1470,1061 @@ class MinimalSeekSlider(QSlider):
         p.end()
 
 
+# ==============================================================================
+# Lossless MP3 Cutter & Auto Silence Removal (mp3DirectCut Engine)
+# ==============================================================================
+
+_MP3_BITRATES_V1_L1 = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0]
+_MP3_BITRATES_V1_L2 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0]
+_MP3_BITRATES_V1_L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+_MP3_BITRATES_V2_L1 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0]
+_MP3_BITRATES_V2_L23 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+
+_MP3_SAMPLERATES = {
+    3: [44100, 48000, 32000, 0],  # MPEG 1
+    2: [22050, 24000, 16000, 0],  # MPEG 2
+    0: [11025, 12000, 8000, 0],   # MPEG 2.5
+}
+
+
+def _mp3_id3v2_end(data: bytes) -> int:
+    if len(data) < 10 or data[:3] != b"ID3":
+        return 0
+    flags = data[5]
+    size = (
+        ((data[6] & 0x7F) << 21)
+        | ((data[7] & 0x7F) << 14)
+        | ((data[8] & 0x7F) << 7)
+        | (data[9] & 0x7F)
+    )
+    end = 10 + size + (10 if (flags & 0x10) else 0)
+    return min(len(data), end)
+
+
+def _mp3_id3v1_start(data: bytes) -> int:
+    if len(data) >= 128 and data[-128:-125] == b"TAG":
+        return len(data) - 128
+    return len(data)
+
+
+def _parse_mp3_frame_header(data: bytes, pos: int) -> Optional[Tuple[int, float]]:
+    if pos + 4 > len(data):
+        return None
+    b0, b1, b2 = data[pos], data[pos + 1], data[pos + 2]
+    if b0 != 0xFF or (b1 & 0xE0) != 0xE0:
+        return None
+    ver_id = (b1 >> 3) & 0x03
+    layer_id = (b1 >> 1) & 0x03
+    br_idx = (b2 >> 4) & 0x0F
+    sr_idx = (b2 >> 2) & 0x03
+    pad = (b2 >> 1) & 0x01
+    if ver_id == 1 or layer_id == 0 or br_idx in (0, 15) or sr_idx == 3:
+        return None
+    sr = _MP3_SAMPLERATES[ver_id][sr_idx]
+    if sr <= 0:
+        return None
+    if ver_id == 3:  # MPEG 1
+        if layer_id == 3:
+            br = _MP3_BITRATES_V1_L1[br_idx] * 1000
+            samples = 384
+            flen = int((12 * br // sr + pad) * 4)
+        elif layer_id == 2:
+            br = _MP3_BITRATES_V1_L2[br_idx] * 1000
+            samples = 1152
+            flen = int(144 * br // sr + pad)
+        else:
+            br = _MP3_BITRATES_V1_L3[br_idx] * 1000
+            samples = 1152
+            flen = int(144 * br // sr + pad)
+    else:  # MPEG 2 / 2.5
+        if layer_id == 3:
+            br = _MP3_BITRATES_V2_L1[br_idx] * 1000
+            samples = 384
+            flen = int((12 * br // sr + pad) * 4)
+        elif layer_id == 2:
+            br = _MP3_BITRATES_V2_L23[br_idx] * 1000
+            samples = 1152
+            flen = int(144 * br // sr + pad)
+        else:
+            br = _MP3_BITRATES_V2_L23[br_idx] * 1000
+            samples = 576
+            flen = int(72 * br // sr + pad)
+    if flen < 24 or pos + flen > len(data):
+        return None
+    return flen, samples / float(sr)
+
+
+def _is_xing_or_vbri_frame(frame: bytes) -> bool:
+    head = frame[:80]
+    return b"Xing" in head or b"Info" in head or b"VBRI" in head
+
+
+def parse_mp3_frames(data: bytes) -> Tuple[bytes, List[Tuple[int, int, float, float]], bytes]:
+    start = _mp3_id3v2_end(data)
+    end = _mp3_id3v1_start(data)
+    id3v2 = data[:start]
+    id3v1 = data[end:]
+
+    pos = start
+    frames: List[Tuple[int, int, float, float]] = []
+    t = 0.0
+    first_audio_checked = False
+    while pos + 4 <= end:
+        parsed = _parse_mp3_frame_header(data, pos)
+        if parsed is None:
+            nxt = data.find(b"\xFF", pos + 1, end)
+            if nxt == -1:
+                break
+            pos = nxt
+            continue
+        flen, dur = parsed
+        if pos + flen > end:
+            break
+        if not frames and not first_audio_checked:
+            first_audio_checked = True
+            if _is_xing_or_vbri_frame(data[pos:pos + flen]):
+                pos += flen
+                continue
+        # Confirm sync with next frame when starting out to dodge false ID3/garbage sync bytes
+        if not frames and pos + flen + 4 <= end:
+            if _parse_mp3_frame_header(data, pos + flen) is None:
+                nxt = data.find(b"\xFF", pos + 1, end)
+                if nxt == -1:
+                    break
+                pos = nxt
+                continue
+        frames.append((pos, flen, t, t + dur))
+        t += dur
+        pos += flen
+    return id3v2, frames, id3v1
+
+
+def merge_ranges(ranges: List[Tuple[float, float]], eps: float = 0.002) -> List[Tuple[float, float]]:
+    clean = sorted([(max(0.0, a), max(0.0, b)) for a, b in ranges if b - a > eps])
+    if not clean:
+        return []
+    out = [clean[0]]
+    for a, b in clean[1:]:
+        pa, pb = out[-1]
+        if a <= pb + eps:
+            out[-1] = (pa, max(pb, b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def invert_cut_ranges(total_sec: float, cut_ranges: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    cuts = merge_ranges([(max(0.0, a), min(total_sec, b)) for a, b in cut_ranges])
+    if not cuts:
+        return [(0.0, total_sec)]
+    keep: List[Tuple[float, float]] = []
+    cur = 0.0
+    for a, b in cuts:
+        if a - cur > 0.005:
+            keep.append((cur, a))
+        cur = max(cur, b)
+    if total_sec - cur > 0.005:
+        keep.append((cur, total_sec))
+    return keep
+
+
+def slice_mp3_lossless(src_path: str, keep_ranges: List[Tuple[float, float]], out_path: str) -> int:
+    data = Path(src_path).read_bytes()
+    id3v2, frames, id3v1 = parse_mp3_frames(data)
+    if not frames:
+        raise RuntimeError("Не удалось разобрать MPEG-фреймы MP3-файла.")
+    keeps = merge_ranges(keep_ranges)
+    if not keeps:
+        raise RuntimeError("После обрезки не осталось аудиоданных.")
+    kept_chunks: List[bytes] = []
+    frame_count = 0
+    k_idx = 0
+    for off, flen, fs, fe in frames:
+        mid = 0.5 * (fs + fe)
+        while k_idx < len(keeps) and keeps[k_idx][1] < mid:
+            k_idx += 1
+        if k_idx < len(keeps) and keeps[k_idx][0] <= mid <= keeps[k_idx][1]:
+            kept_chunks.append(data[off:off + flen])
+            frame_count += 1
+    if frame_count == 0:
+        raise RuntimeError("Выбранный участок пуст.")
+    with open(out_path, "wb") as f:
+        if id3v2:
+            f.write(id3v2)
+        for chunk in kept_chunks:
+            f.write(chunk)
+        if id3v1:
+            f.write(id3v1)
+    return frame_count
+
+
+def copy_tags_and_cover(src_path: str, dst_path: str) -> None:
+    if mutagen is None:
+        return
+    try:
+        meta = read_track_meta(src_path)
+        cover = extract_cover_bytes(src_path)
+        fields = {
+            "title": meta.title,
+            "artist": meta.artist,
+            "album": meta.album,
+            "album_artist": meta.album_artist,
+            "genre": meta.genre,
+            "year": meta.year,
+            "track_number": meta.track_number,
+            "comment": meta.comment,
+        }
+        write_track_tags(dst_path, fields, cover, False)
+    except Exception:
+        pass
+
+
+def snap_declick_sec(samples: np.ndarray, sr: int, target_sec: float, window_ms: float = 15.0) -> float:
+    if samples.size == 0 or sr <= 0:
+        return max(0.0, target_sec)
+    total = samples.size / float(sr)
+    t = max(0.0, min(total, target_sec))
+    center = int(round(t * sr))
+    rad = max(16, int(sr * window_ms / 1000.0))
+    lo = max(1, center - rad)
+    hi = min(samples.size - 1, center + rad)
+    if hi <= lo:
+        return t
+    seg = samples[lo:hi]
+    prev = samples[lo - 1:hi - 1]
+    zc_mask = ((prev <= 0.0) & (seg >= 0.0)) | ((prev >= 0.0) & (seg <= 0.0))
+    zc_indices = np.nonzero(zc_mask)[0]
+    if zc_indices.size > 0:
+        # Pick the zero-crossing with smallest local energy
+        best_i = int(zc_indices[0])
+        best_score = float("inf")
+        for idx in zc_indices[::max(1, zc_indices.size // 64)]:
+            g = lo + int(idx)
+            s0 = max(0, g - 8)
+            s1 = min(samples.size, g + 8)
+            energy = float(np.mean(np.abs(samples[s0:s1])))
+            if energy < best_score:
+                best_score = energy
+                best_i = int(idx)
+        return (lo + best_i) / float(sr)
+    min_i = int(np.argmin(np.abs(seg)))
+    return (lo + min_i) / float(sr)
+
+
+def detect_silence_ranges(
+    samples: np.ndarray,
+    sr: int,
+    threshold_db: float = -40.0,
+    min_silence_ms: int = 260,
+    keep_pad_ms: int = 38,
+) -> List[Tuple[float, float]]:
+    if samples.size == 0 or sr <= 0:
+        return []
+    total_sec = samples.size / float(sr)
+    hop = max(64, int(sr * 0.01))
+    win = max(hop, int(sr * 0.02))
+    thr = 10.0 ** (threshold_db / 20.0)
+    n_hops = max(1, (samples.size - win) // hop + 1)
+    silent = np.zeros(n_hops, dtype=bool)
+    for i in range(n_hops):
+        s = i * hop
+        seg = samples[s:s + win]
+        rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+        silent[i] = rms < thr
+
+    raw_cuts: List[Tuple[float, float]] = []
+    min_sec = min_silence_ms / 1000.0
+    pad_sec = keep_pad_ms / 1000.0
+    in_run = False
+    run_start = 0
+    for i in range(n_hops):
+        if silent[i] and not in_run:
+            in_run = True
+            run_start = i
+        elif not silent[i] and in_run:
+            in_run = False
+            t0 = run_start * hop / float(sr)
+            t1 = i * hop / float(sr)
+            if t1 - t0 >= min_sec:
+                c0 = 0.0 if run_start == 0 else t0 + pad_sec
+                c1 = max(c0, t1 - pad_sec)
+                if c1 - c0 > 0.03:
+                    raw_cuts.append((c0, c1))
+    if in_run:
+        t0 = run_start * hop / float(sr)
+        t1 = total_sec
+        if t1 - t0 >= min_sec:
+            c0 = 0.0 if run_start == 0 else t0 + pad_sec
+            if total_sec - c0 > 0.03:
+                raw_cuts.append((c0, total_sec))
+
+    snapped: List[Tuple[float, float]] = []
+    for a, b in raw_cuts:
+        sa = 0.0 if a <= 0.005 else snap_declick_sec(samples, sr, a, 14.0)
+        sb = total_sec if b >= total_sec - 0.005 else snap_declick_sec(samples, sr, b, 14.0)
+        if sb - sa > 0.02:
+            snapped.append((sa, sb))
+    return merge_ranges(snapped)
+
+
+def _export_wav_with_declick(src_path: str, keep_ranges: List[Tuple[float, float]], out_path: str) -> None:
+    with wave.open(src_path, "rb") as w:
+        params = w.getparams()
+        raw = w.readframes(params.nframes)
+    sr = params.framerate
+    nch = params.nchannels
+    sw = params.sampwidth
+    if sw not in (2, 1):
+        raise RuntimeError("Поддерживается только PCM WAV 8/16-бит.")
+    dtype = np.int16 if sw == 2 else np.uint8
+    arr = np.frombuffer(raw, dtype=dtype).reshape(-1, nch).astype(np.float32)
+    fade_n = max(8, int(sr * 0.008))  # 8ms cosine declick
+    chunks = []
+    for a, b in merge_ranges(keep_ranges):
+        i0 = max(0, min(arr.shape[0], int(round(a * sr))))
+        i1 = max(i0, min(arr.shape[0], int(round(b * sr))))
+        if i1 <= i0:
+            continue
+        seg = arr[i0:i1].copy()
+        fn = min(fade_n, seg.shape[0] // 2)
+        if fn > 1:
+            ramp = (0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32))).reshape(-1, 1)
+            if sw == 2:
+                seg[:fn] *= ramp
+                seg[-fn:] *= ramp[::-1]
+            else:
+                seg[:fn] = 128.0 + (seg[:fn] - 128.0) * ramp
+                seg[-fn:] = 128.0 + (seg[-fn:] - 128.0) * ramp[::-1]
+        chunks.append(seg)
+    if not chunks:
+        raise RuntimeError("После обрезки не осталось аудиоданных.")
+    merged = np.concatenate(chunks, axis=0)
+    out_arr = np.clip(merged, -32768, 32767).astype(np.int16) if sw == 2 else np.clip(merged, 0, 255).astype(np.uint8)
+    with wave.open(out_path, "wb") as wo:
+        wo.setparams(params)
+        wo.writeframes(out_arr.tobytes())
+
+
+def export_cut_audio(src_path: str, keep_ranges: List[Tuple[float, float]], out_path: str) -> None:
+    ext = Path(src_path).suffix.lower()
+    if ext == ".mp3":
+        slice_mp3_lossless(src_path, keep_ranges, out_path)
+        return
+    if ext == ".wav":
+        _export_wav_with_declick(src_path, keep_ranges, out_path)
+        return
+    if imageio_ffmpeg is None:
+        raise RuntimeError("Для этого формата нужен imageio-ffmpeg. MP3 обрезается напрямую без перекодирования.")
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    keeps = merge_ranges(keep_ranges)
+    if not keeps:
+        raise RuntimeError("После обрезки не осталось аудиоданных.")
+    tmp_dir = tempfile.mkdtemp(prefix="dcut_")
+    try:
+        parts: List[str] = []
+        for idx, (a, b) in enumerate(keeps):
+            part = os.path.join(tmp_dir, f"part_{idx:03d}{ext}")
+            cmd = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{a:.4f}", "-to", f"{b:.4f}",
+                "-i", src_path, "-c", "copy", part,
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if res.returncode != 0 or not os.path.exists(part):
+                raise RuntimeError(res.stderr.decode("utf-8", errors="ignore") or "Ошибка ffmpeg -c copy")
+            parts.append(part)
+        if len(parts) == 1:
+            shutil.copy2(parts[0], out_path)
+        else:
+            list_txt = os.path.join(tmp_dir, "concat.txt")
+            with open(list_txt, "w", encoding="utf-8") as f:
+                for p in parts:
+                    esc = p.replace("'", "'\\''")
+                    f.write(f"file '{esc}'\n")
+            cmd = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", list_txt, "-c", "copy", out_path,
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if res.returncode != 0:
+                raise RuntimeError(res.stderr.decode("utf-8", errors="ignore") or "Ошибка склейки ffmpeg")
+        copy_tags_and_cover(src_path, out_path)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _compute_waveform_peaks(samples: np.ndarray, bins: int = 2400) -> np.ndarray:
+    if samples.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    n = samples.size
+    b = max(64, min(bins, n))
+    stride = n / float(b)
+    peaks = np.zeros(b, dtype=np.float32)
+    for i in range(b):
+        s0 = int(i * stride)
+        s1 = max(s0 + 1, min(n, int((i + 1) * stride)))
+        peaks[i] = float(np.max(np.abs(samples[s0:s1])))
+    mx = float(np.max(peaks)) if peaks.size else 1.0
+    if mx > 1e-6:
+        peaks = np.clip(peaks / mx, 0.0, 1.0)
+    return peaks
+
+
+class DirectCutLoadThread(QThread):
+    loaded = pyqtSignal(str, object, int, object, float)
+    failed = pyqtSignal(str, str)
+
+    def __init__(self, path: str):
+        super().__init__()
+        self.path = path
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            # Decode full track mono at 11025 Hz for fast waveform + accurate silence/zero-crossing detection
+            samples, sr = decode_audio_mono(self.path, target_sr=11025, max_seconds=1800)
+            if self._cancelled:
+                return
+            peaks = _compute_waveform_peaks(samples, bins=2600)
+            dur = samples.size / float(sr) if sr > 0 else 0.0
+            self.loaded.emit(self.path, samples, sr, peaks, dur)
+        except Exception as exc:
+            if not self._cancelled:
+                self.failed.emit(self.path, str(exc))
+
+
+class DirectCutWaveformWidget(QWidget):
+    selectionChanged = pyqtSignal(float, float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(240)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setCursor(Qt.CursorShape.IBeamCursor)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        self.peaks: np.ndarray = np.zeros(0, dtype=np.float32)
+        self.total_dur: float = 0.0
+        self.keep_ranges: List[Tuple[float, float]] = []
+        self.sel_start: float = 0.0
+        self.sel_end: float = 0.0
+        self.zoom: float = 1.0
+        self.scroll_frac: float = 0.0
+        self.playhead_sec: float = -1.0
+        self.status_message: str = ""
+        self._dragging = False
+        self._drag_anchor = 0.0
+
+    def visible_duration(self) -> float:
+        return self.total_dur / max(1.0, self.zoom)
+
+    def effective_duration(self) -> float:
+        if not self.keep_ranges:
+            return 0.0
+        return sum(max(0.0, b - a) for a, b in self.keep_ranges)
+
+    def _map_edited_to_source(self, ed_t: float) -> float:
+        acc = 0.0
+        for a, b in self.keep_ranges:
+            seg = max(0.0, b - a)
+            if ed_t <= acc + seg:
+                return a + (ed_t - acc)
+            acc += seg
+        return self.keep_ranges[-1][1] if self.keep_ranges else 0.0
+
+    def _view_span(self) -> Tuple[float, float]:
+        eff = self.effective_duration()
+        if eff <= 0:
+            return 0.0, 1.0
+        vis = eff / max(1.0, self.zoom)
+        max_start = max(0.0, eff - vis)
+        start = max(0.0, min(max_start, self.scroll_frac * max_start))
+        return start, start + vis
+
+    def _x_to_sec(self, x: float) -> float:
+        v0, v1 = self._view_span()
+        frac = max(0.0, min(1.0, x / max(1.0, float(self.width()))))
+        return v0 + frac * (v1 - v0)
+
+    def _sec_to_x(self, sec: float) -> float:
+        v0, v1 = self._view_span()
+        span = max(1e-6, v1 - v0)
+        return ((sec - v0) / span) * float(self.width())
+
+    def set_data(self, peaks: np.ndarray, total_dur: float, keep_ranges: List[Tuple[float, float]]) -> None:
+        self.peaks = peaks
+        self.total_dur = total_dur
+        self.keep_ranges = list(keep_ranges)
+        eff = self.effective_duration()
+        self.sel_start = 0.0
+        self.sel_end = eff
+        self.status_message = ""
+        self.update()
+
+    def set_keep_ranges(self, keep_ranges: List[Tuple[float, float]], clamp_sel: bool = True) -> None:
+        self.keep_ranges = list(keep_ranges)
+        eff = self.effective_duration()
+        if clamp_sel:
+            self.sel_start = max(0.0, min(eff, self.sel_start))
+            self.sel_end = max(self.sel_start, min(eff, self.sel_end))
+            if self.sel_end - self.sel_start < 0.01:
+                self.sel_start = 0.0
+                self.sel_end = eff
+        self.update()
+
+    def set_selection(self, s: float, e: float) -> None:
+        eff = self.effective_duration()
+        a, b = min(s, e), max(s, e)
+        self.sel_start = max(0.0, min(eff, a))
+        self.sel_end = max(self.sel_start, min(eff, b))
+        self.update()
+
+    def set_zoom(self, zoom: float) -> None:
+        self.zoom = max(1.0, min(32.0, zoom))
+        if self.zoom <= 1.001:
+            self.scroll_frac = 0.0
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.effective_duration() > 0:
+            self._dragging = True
+            self._drag_anchor = self._x_to_sec(event.position().x())
+            self.sel_start = self._drag_anchor
+            self.sel_end = self._drag_anchor
+            self.selectionChanged.emit(self.sel_start, self.sel_end)
+            self.setFocus()
+            self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging and self.effective_duration() > 0:
+            cur = self._x_to_sec(event.position().x())
+            self.sel_start = min(self._drag_anchor, cur)
+            self.sel_end = max(self._drag_anchor, cur)
+            self.selectionChanged.emit(self.sel_start, self.sel_end)
+            self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.update()
+
+    def wheelEvent(self, event) -> None:
+        if self.zoom > 1.01:
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            step = -0.08 if delta > 0 else 0.08
+            self.scroll_frac = max(0.0, min(1.0, self.scroll_frac + step))
+            self.update()
+        else:
+            super().wheelEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor("#090e1a"))
+
+        if self.peaks.size == 0 or self.effective_duration() <= 0:
+            p.setPen(QColor("#6e829f"))
+            msg = self.status_message or "Выберите трек или нажмите правой кнопкой → «Обрезать / убрать тишину...»"
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, msg)
+            p.end()
+            return
+
+        cy = h * 0.5
+        amp_h = h * 0.43
+
+        # Selection fill behind waveform
+        sx0 = self._sec_to_x(self.sel_start)
+        sx1 = self._sec_to_x(self.sel_end)
+        if sx1 > sx0 + 1.0:
+            p.fillRect(QRectF(sx0, 0, sx1 - sx0, h), QColor(30, 156, 255, 28))
+
+        # Crisp cyan vertical waveform bars mapped through keep_ranges
+        v0, v1 = self._view_span()
+        n_peaks = self.peaks.size
+        src_dur = max(1e-6, self.total_dur)
+        pen = QPen(QColor("#1eb4f2"), 1.0)
+        p.setPen(pen)
+
+        span = max(1e-6, v1 - v0)
+        for px in range(0, w, 1):
+            ed_t0 = v0 + (px / float(w)) * span
+            ed_t1 = v0 + ((px + 1) / float(w)) * span
+            src_t0 = self._map_edited_to_source(ed_t0)
+            src_t1 = self._map_edited_to_source(ed_t1)
+            i0 = max(0, min(n_peaks - 1, int((src_t0 / src_dur) * n_peaks)))
+            i1 = max(i0 + 1, min(n_peaks, int((src_t1 / src_dur) * n_peaks) + 1))
+            val = float(np.max(self.peaks[i0:i1]))
+            bh = max(1.0, val * amp_h)
+            p.drawLine(QPointF(px, cy - bh), QPointF(px, cy + bh))
+
+        # Center baseline subtle line
+        p.setPen(QPen(QColor(15, 70, 105, 110), 1.0))
+        p.drawLine(QPointF(0, cy), QPointF(w, cy))
+
+        # Red vertical selection markers (matching mp3DirectCut screenshot)
+        p.setPen(QPen(QColor("#ff2d4b"), 1.6))
+        if 0 <= sx0 <= w:
+            p.drawLine(QPointF(sx0, 0), QPointF(sx0, h))
+        if 0 <= sx1 <= w:
+            p.drawLine(QPointF(sx1, 0), QPointF(sx1, h))
+
+        # Playhead indicator while previewing
+        if self.playhead_sec >= 0:
+            phx = self._sec_to_x(self.playhead_sec)
+            if 0 <= phx <= w:
+                p.setPen(QPen(QColor("#ffffff"), 1.5))
+                p.drawLine(QPointF(phx, 0), QPointF(phx, h))
+
+        p.end()
+
+
+class DirectCutPanel(QWidget):
+    replaceOriginalRequested = pyqtSignal(str, str)  # (orig_path, temp_cut_path)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet("background-color: #090c14;")
+
+        self.current_meta: Optional[TrackMeta] = None
+        self.samples: np.ndarray = np.zeros(0, dtype=np.float32)
+        self.sr: int = 11025
+        self.total_dur: float = 0.0
+        self.keep_ranges: List[Tuple[float, float]] = []
+        self.undo_stack: List[List[Tuple[float, float]]] = []
+        self.load_thread: Optional[DirectCutLoadThread] = None
+        self._has_edits = False
+
+        # Dedicated preview player
+        self.preview_audio = QAudioOutput()
+        self.preview_audio.setVolume(0.75)
+        self.preview_player = QMediaPlayer()
+        self.preview_player.setAudioOutput(self.preview_audio)
+        self.preview_player.positionChanged.connect(self._on_preview_pos)
+        self._preview_end_ms = 0
+        self._preview_playing = False
+
+        self._build_ui()
+
+        # Keyboard shortcuts scoped to DirectCut panel
+        sc_del = QShortcut(QKeySequence(Qt.Key.Key_Delete), self)
+        sc_del.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        sc_del.activated.connect(self._delete_selection)
+
+        sc_undo = QShortcut(QKeySequence.StandardKey.Undo, self)
+        sc_undo.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        sc_undo.activated.connect(self._undo)
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(8)
+
+        # Top bar (matches screenshot 2)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+
+        self.header_lbl = QLabel("mp3DirectCut — выберите трек")
+        self.header_lbl.setStyleSheet("color: #1ea7ff; font-size: 13px; font-weight: 600;")
+        self.header_lbl.setMinimumWidth(220)
+        top.addWidget(self.header_lbl)
+
+        self.btn_cut_silence = QPushButton("Вырезать тишину")
+        self.btn_cut_silence.setObjectName("BlueBtn")
+        self.btn_cut_silence.setFixedHeight(30)
+        self.btn_cut_silence.clicked.connect(self._auto_cut_silence)
+
+        self.btn_declick = QPushButton("Убрать клик")
+        self.btn_declick.setObjectName("DarkBtn")
+        self.btn_declick.setFixedHeight(30)
+        self.btn_declick.clicked.connect(self._declick_edges)
+
+        self.btn_zoom_out = QPushButton("Зум -")
+        self.btn_zoom_out.setObjectName("DarkBtn")
+        self.btn_zoom_out.setFixedHeight(30)
+        self.btn_zoom_out.clicked.connect(lambda: self._adjust_zoom(0.66))
+
+        self.btn_zoom_in = QPushButton("Зум +")
+        self.btn_zoom_in.setObjectName("DarkBtn")
+        self.btn_zoom_in.setFixedHeight(30)
+        self.btn_zoom_in.clicked.connect(lambda: self._adjust_zoom(1.5))
+
+        self.btn_zoom_100 = QPushButton("100%")
+        self.btn_zoom_100.setObjectName("DarkBtn")
+        self.btn_zoom_100.setFixedHeight(30)
+        self.btn_zoom_100.clicked.connect(lambda: self.wave.set_zoom(1.0))
+
+        for btn in [self.btn_cut_silence, self.btn_declick, self.btn_zoom_out, self.btn_zoom_in, self.btn_zoom_100]:
+            top.addWidget(btn, 1)
+
+        lay.addLayout(top)
+
+        # Center waveform canvas
+        self.wave = DirectCutWaveformWidget()
+        self.wave.selectionChanged.connect(self._on_wave_selection_changed)
+        lay.addWidget(self.wave, 1)
+
+        # Bottom controls bar (matches screenshot 2)
+        bot = QHBoxLayout()
+        bot.setSpacing(8)
+
+        self.btn_set_begin = QPushButton("[ Set Begin")
+        self.btn_set_begin.setObjectName("DarkBtn")
+        self.btn_set_begin.setFixedHeight(30)
+        self.btn_set_begin.clicked.connect(self._set_begin_from_playhead)
+
+        self.btn_set_end = QPushButton("Set End ]")
+        self.btn_set_end.setObjectName("DarkBtn")
+        self.btn_set_end.setFixedHeight(30)
+        self.btn_set_end.clicked.connect(self._set_end_from_playhead)
+
+        self.spin_begin = QDoubleSpinBox()
+        self.spin_begin.setPrefix("Begin: ")
+        self.spin_begin.setSuffix(" s")
+        self.spin_begin.setDecimals(3)
+        self.spin_begin.setSingleStep(0.1)
+        self.spin_begin.setRange(0.0, 36000.0)
+        self.spin_begin.setFixedHeight(30)
+        self.spin_begin.setStyleSheet(
+            "QDoubleSpinBox { background: #141923; border: 1px solid #283140; border-radius: 4px; "
+            "color: #dce4ef; padding: 0 8px; }"
+        )
+        self.spin_begin.valueChanged.connect(self._on_spin_changed)
+
+        self.spin_end = QDoubleSpinBox()
+        self.spin_end.setPrefix("End: ")
+        self.spin_end.setSuffix(" s")
+        self.spin_end.setDecimals(3)
+        self.spin_end.setSingleStep(0.1)
+        self.spin_end.setRange(0.0, 36000.0)
+        self.spin_end.setFixedHeight(30)
+        self.spin_end.setStyleSheet(
+            "QDoubleSpinBox { background: #141923; border: 1px solid #283140; border-radius: 4px; "
+            "color: #dce4ef; padding: 0 8px; }"
+        )
+        self.spin_end.valueChanged.connect(self._on_spin_changed)
+
+        self.btn_play_sel = QPushButton("Play Selection")
+        self.btn_play_sel.setObjectName("DarkBtn")
+        self.btn_play_sel.setFixedHeight(30)
+        self.btn_play_sel.clicked.connect(self._toggle_play_selection)
+
+        self.btn_delete = QPushButton("Delete (Вырезать)")
+        self.btn_delete.setObjectName("DarkBtn")
+        self.btn_delete.setFixedHeight(30)
+        self.btn_delete.clicked.connect(self._delete_selection)
+
+        self.btn_save = QPushButton("Save Selection")
+        self.btn_save.setObjectName("BlueBtn")
+        self.btn_save.setFixedHeight(30)
+        self.btn_save.clicked.connect(lambda: self._prompt_save(save_edited=self._has_edits))
+
+        for w in [
+            self.btn_set_begin, self.btn_set_end,
+            self.spin_begin, self.spin_end,
+            self.btn_play_sel, self.btn_delete, self.btn_save,
+        ]:
+            bot.addWidget(w, 1)
+
+        lay.addLayout(bot)
+
+    def stop_preview(self) -> None:
+        self._preview_playing = False
+        self.preview_player.stop()
+        self.wave.playhead_sec = -1.0
+        self.btn_play_sel.setText("Play Selection")
+        self.wave.update()
+
+    def release_file(self) -> None:
+        self.stop_preview()
+        self.preview_player.setSource(QUrl())
+
+    def load_track(self, meta: TrackMeta, force: bool = False) -> None:
+        if not force and self.current_meta and self.current_meta.path == meta.path:
+            return
+        self.stop_preview()
+        self.current_meta = meta
+        self._has_edits = False
+        self.undo_stack.clear()
+        self.header_lbl.setText(f"mp3DirectCut — {meta.artist} - {meta.title}")
+        self.wave.status_message = "Загрузка аудиоволны..."
+        self.wave.peaks = np.zeros(0, dtype=np.float32)
+        self.wave.update()
+        if self.load_thread and self.load_thread.isRunning():
+            self.load_thread.cancel()
+            self.load_thread.wait(250)
+        self.load_thread = DirectCutLoadThread(meta.path)
+        self.load_thread.loaded.connect(self._on_loaded)
+        self.load_thread.failed.connect(self._on_failed)
+        self.load_thread.start()
+
+    def _on_loaded(self, path: str, samples: object, sr: int, peaks: object, dur: float) -> None:
+        if not self.current_meta or self.current_meta.path != path:
+            return
+        self.samples = samples  # type: ignore
+        self.sr = sr
+        self.total_dur = dur
+        self.keep_ranges = [(0.0, dur)]
+        self.undo_stack.clear()
+        self._has_edits = False
+        self.wave.set_data(peaks, dur, self.keep_ranges)  # type: ignore
+        self._sync_spins(0.0, dur)
+        self.header_lbl.setText(f"mp3DirectCut — {self.current_meta.artist} - {self.current_meta.title}")
+
+    def _on_failed(self, path: str, err: str) -> None:
+        if not self.current_meta or self.current_meta.path != path:
+            return
+        self.wave.status_message = f"Ошибка загрузки: {err}"
+        self.wave.update()
+
+    def _sync_spins(self, a: float, b: float) -> None:
+        self.spin_begin.blockSignals(True)
+        self.spin_end.blockSignals(True)
+        eff = max(0.0, self.wave.effective_duration())
+        self.spin_begin.setMaximum(eff)
+        self.spin_end.setMaximum(eff)
+        self.spin_begin.setValue(max(0.0, min(eff, a)))
+        self.spin_end.setValue(max(0.0, min(eff, b)))
+        self.spin_begin.blockSignals(False)
+        self.spin_end.blockSignals(False)
+
+    def _on_wave_selection_changed(self, a: float, b: float) -> None:
+        self._sync_spins(a, b)
+
+    def _on_spin_changed(self) -> None:
+        a = self.spin_begin.value()
+        b = self.spin_end.value()
+        if b < a:
+            a, b = b, a
+        self.wave.set_selection(a, b)
+
+    def _adjust_zoom(self, factor: float) -> None:
+        self.wave.set_zoom(self.wave.zoom * factor)
+
+    def _set_begin_from_playhead(self) -> None:
+        t = self.wave.playhead_sec if self.wave.playhead_sec >= 0 else 0.0
+        self.wave.set_selection(t, max(t, self.wave.sel_end))
+        self._sync_spins(self.wave.sel_start, self.wave.sel_end)
+
+    def _set_end_from_playhead(self) -> None:
+        eff = self.wave.effective_duration()
+        t = self.wave.playhead_sec if self.wave.playhead_sec >= 0 else eff
+        self.wave.set_selection(min(t, self.wave.sel_start), t)
+        self._sync_spins(self.wave.sel_start, self.wave.sel_end)
+
+    def _toggle_play_selection(self) -> None:
+        if not self.current_meta:
+            return
+        if self._preview_playing:
+            self.stop_preview()
+            return
+        src_a = self.wave._map_edited_to_source(self.wave.sel_start)
+        src_b = self.wave._map_edited_to_source(self.wave.sel_end)
+        if src_b - src_a < 0.05:
+            src_a = 0.0
+            src_b = self.total_dur
+        self._preview_end_ms = int(src_b * 1000)
+        self.preview_player.setSource(QUrl.fromLocalFile(self.current_meta.path))
+        self.preview_player.setPosition(int(src_a * 1000))
+        self.preview_player.play()
+        self._preview_playing = True
+        self.btn_play_sel.setText("Stop")
+
+    def _on_preview_pos(self, pos_ms: int) -> None:
+        if not self._preview_playing:
+            return
+        if pos_ms >= self._preview_end_ms and self._preview_end_ms > 0:
+            self.stop_preview()
+            return
+        src_t = pos_ms / 1000.0
+        acc = 0.0
+        ed_t = -1.0
+        for a, b in self.keep_ranges:
+            if a <= src_t <= b:
+                ed_t = acc + (src_t - a)
+                break
+            acc += (b - a)
+        self.wave.playhead_sec = ed_t
+        self.wave.update()
+
+    def _map_edited_range_to_source_cuts(self, ed_a: float, ed_b: float) -> List[Tuple[float, float]]:
+        cuts: List[Tuple[float, float]] = []
+        acc = 0.0
+        for a, b in self.keep_ranges:
+            seg = b - a
+            seg_e0, seg_e1 = acc, acc + seg
+            ov0 = max(ed_a, seg_e0)
+            ov1 = min(ed_b, seg_e1)
+            if ov1 - ov0 > 0.005:
+                sa = a + (ov0 - seg_e0)
+                sb = a + (ov1 - seg_e0)
+                sa = snap_declick_sec(self.samples, self.sr, sa, 12.0)
+                sb = snap_declick_sec(self.samples, self.sr, sb, 12.0)
+                if sb - sa > 0.005:
+                    cuts.append((sa, sb))
+            acc += seg
+        return cuts
+
+    def _subtract_cuts_from_keeps(self, cuts: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+        if not cuts:
+            return list(self.keep_ranges)
+        res = list(self.keep_ranges)
+        for ca, cb in merge_ranges(cuts):
+            nxt: List[Tuple[float, float]] = []
+            for ka, kb in res:
+                if cb <= ka or ca >= kb:
+                    nxt.append((ka, kb))
+                else:
+                    if ca - ka > 0.01:
+                        nxt.append((ka, ca))
+                    if kb - cb > 0.01:
+                        nxt.append((cb, kb))
+            res = nxt
+        return merge_ranges(res)
+
+    def _delete_selection(self) -> None:
+        if not self.current_meta or not self.keep_ranges:
+            return
+        a, b = self.wave.sel_start, self.wave.sel_end
+        if b - a < 0.03:
+            return
+        cuts = self._map_edited_range_to_source_cuts(a, b)
+        new_keeps = self._subtract_cuts_from_keeps(cuts)
+        if not new_keeps:
+            QMessageBox.information(self, "Нельзя вырезать всё", "Должен остаться хотя бы небольшой фрагмент трека.")
+            return
+        self.undo_stack.append(list(self.keep_ranges))
+        self.keep_ranges = new_keeps
+        self._has_edits = True
+        self.wave.set_keep_ranges(self.keep_ranges, clamp_sel=True)
+        self._sync_spins(self.wave.sel_start, self.wave.sel_end)
+        removed = sum(cb - ca for ca, cb in cuts)
+        self.header_lbl.setText(
+            f"mp3DirectCut — {self.current_meta.artist} - {self.current_meta.title}  (вырезано {removed:.2f} с · Ctrl+Z отмена)"
+        )
+
+    def _undo(self) -> None:
+        if not self.undo_stack or not self.current_meta:
+            return
+        self.keep_ranges = self.undo_stack.pop()
+        self._has_edits = len(self.undo_stack) > 0
+        self.wave.set_keep_ranges(self.keep_ranges, clamp_sel=True)
+        self._sync_spins(self.wave.sel_start, self.wave.sel_end)
+        self.header_lbl.setText(f"mp3DirectCut — {self.current_meta.artist} - {self.current_meta.title}")
+
+    def _declick_edges(self) -> None:
+        if not self.current_meta or self.samples.size == 0:
+            return
+        # Snap all internal keep_range boundaries and active selection to quietest zero-crossings
+        snapped_keeps: List[Tuple[float, float]] = []
+        for a, b in self.keep_ranges:
+            sa = 0.0 if a <= 0.01 else snap_declick_sec(self.samples, self.sr, a, 16.0)
+            sb = self.total_dur if b >= self.total_dur - 0.01 else snap_declick_sec(self.samples, self.sr, b, 16.0)
+            if sb - sa > 0.02:
+                snapped_keeps.append((sa, sb))
+        if snapped_keeps:
+            self.keep_ranges = merge_ranges(snapped_keeps)
+            self.wave.set_keep_ranges(self.keep_ranges, clamp_sel=False)
+        sa = snap_declick_sec(self.samples, self.sr, self.wave._map_edited_to_source(self.wave.sel_start), 16.0)
+        sb = snap_declick_sec(self.samples, self.sr, self.wave._map_edited_to_source(self.wave.sel_end), 16.0)
+        self.header_lbl.setText(
+            f"mp3DirectCut — {self.current_meta.artist} - {self.current_meta.title}  (границы выровнены по нулю: {sa:.3f}–{sb:.3f} с)"
+        )
+
+    def _auto_cut_silence(self) -> None:
+        if not self.current_meta or self.samples.size == 0:
+            return
+        cuts = detect_silence_ranges(self.samples, self.sr, threshold_db=-40.0, min_silence_ms=260, keep_pad_ms=38)
+        if not cuts:
+            QMessageBox.information(self, "Тишина не найдена", "В этом треке не обнаружено длинных пауз или тишины.")
+            return
+        new_keeps = invert_cut_ranges(self.total_dur, cuts)
+        if not new_keeps:
+            QMessageBox.warning(self, "Слишком тихий трек", "Автопоиск отметил весь трек как тишину. Отменено.")
+            return
+        self.undo_stack.append(list(self.keep_ranges))
+        self.keep_ranges = new_keeps
+        self._has_edits = True
+        self.wave.set_keep_ranges(self.keep_ranges, clamp_sel=True)
+        self._sync_spins(0.0, self.wave.effective_duration())
+        removed = sum(b - a for a, b in cuts)
+        self.header_lbl.setText(
+            f"mp3DirectCut — {self.current_meta.artist} - {self.current_meta.title}  (убрано пауз: {len(cuts)}, −{removed:.2f} с)"
+        )
+        # Immediately prompt where to save (with option to replace original)
+        self._prompt_save(save_edited=True, info_text=f"Найдено участков тишины: {len(cuts)} (всего −{removed:.2f} с).\nГраницы выровнены для удаления кликов. Теги и обложка сохранятся без потери качества.")
+
+    def _prompt_save(self, save_edited: bool = True, info_text: str = "") -> None:
+        if not self.current_meta:
+            return
+        if save_edited:
+            target_keeps = list(self.keep_ranges)
+        else:
+            src_a = self.wave._map_edited_to_source(self.wave.sel_start)
+            src_b = self.wave._map_edited_to_source(self.wave.sel_end)
+            if src_b - src_a < 0.05:
+                target_keeps = list(self.keep_ranges)
+            else:
+                target_keeps = [(src_a, src_b)]
+
+        src = self.current_meta.path
+        ext = Path(src).suffix.lower()
+        mode_note = "Без перекодирования (потеря качества 0%), теги и обложка сохраняются." if ext == ".mp3" else "С сохранением тегов и обложки."
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Куда сохранить файл?")
+        box.setIcon(QMessageBox.Icon.Question)
+        body = f"{info_text}\n\n" if info_text else ""
+        body += f"Файл: {Path(src).name}\n{mode_note}\n\nВыберите действие:"
+        box.setText(body)
+        btn_replace = box.addButton("Заменить оригинальный файл", QMessageBox.ButtonRole.AcceptRole)
+        btn_copy = box.addButton("Сохранить как копию...", QMessageBox.ButtonRole.ActionRole)
+        btn_cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_copy)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is btn_cancel or clicked is None:
+            return
+
+        if clicked is btn_copy:
+            default_out = str(Path(src).with_name(f"{Path(src).stem}_cut{ext}"))
+            out_path, _ = QFileDialog.getSaveFileName(self, "Сохранить копию", default_out, f"Audio (*{ext});;All (*.*)")
+            if not out_path:
+                return
+            try:
+                export_cut_audio(src, target_keeps, out_path)
+                QMessageBox.information(self, "Готово", f"Файл сохранён:\n{out_path}")
+            except Exception as exc:
+                QMessageBox.critical(self, "Ошибка сохранения", str(exc))
+            return
+
+        if clicked is btn_replace:
+            self.release_file()
+            tmp_path = str(Path(src).with_name(f".{Path(src).stem}.tmp_cut{ext}"))
+            try:
+                export_cut_audio(src, target_keeps, tmp_path)
+            except Exception as exc:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                QMessageBox.critical(self, "Ошибка обработки", str(exc))
+                return
+            self.replaceOriginalRequested.emit(src, tmp_path)
+
+
 class TransportIconButton(QPushButton):
     def __init__(self, icon_kind: str, size: int = 34, parent=None):
         super().__init__(parent)
         self._kind = icon_kind
         self._active = False
+        self._dimmed = False
+        self._badge = ""
         self._hovered = False
         self.setFixedSize(size, size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1480,6 +2537,14 @@ class TransportIconButton(QPushButton):
 
     def set_active(self, active: bool) -> None:
         self._active = active
+        self.update()
+
+    def set_dimmed(self, dimmed: bool) -> None:
+        self._dimmed = dimmed
+        self.update()
+
+    def set_badge(self, text: str) -> None:
+        self._badge = text
         self.update()
 
     def enterEvent(self, event) -> None:
@@ -1520,7 +2585,14 @@ class TransportIconButton(QPushButton):
             p.end()
             return
 
-        fg = QColor("#1e9cff") if self._active else (QColor("#ffffff") if self._hovered else QColor("#8f9aab"))
+        if self._active:
+            fg = QColor("#1e9cff")
+        elif self._hovered:
+            fg = QColor("#ffffff")
+        elif self._dimmed:
+            fg = QColor("#4a5464")
+        else:
+            fg = QColor("#8f9aab")
 
         if self._kind == "prev":
             p.setPen(Qt.PenStyle.NoPen)
@@ -1534,7 +2606,7 @@ class TransportIconButton(QPushButton):
             p.drawPolygon(QPolygonF([QPointF(cx - 5.8, cy - 5.2), QPointF(cx - 5.8, cy + 5.2), QPointF(cx + 3.5, cy)]))
             p.drawRoundedRect(QRectF(cx + 5.2, cy - 5.2, 1.6, 10.4), 0.5, 0.5)
 
-        elif self._kind == "repeat":
+        elif self._kind in {"repeat", "repeat_off"}:
             p.setPen(QPen(fg, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p1 = QPainterPath()
@@ -1553,7 +2625,22 @@ class TransportIconButton(QPushButton):
             p.drawPath(p2)
             p.drawLine(QPointF(cx - 3.3, cy + 2.0), QPointF(cx - 5.7, cy + 4.2))
             p.drawLine(QPointF(cx - 3.3, cy + 6.4), QPointF(cx - 5.7, cy + 4.2))
-            if self._active:
+
+            if self._kind == "repeat_off":
+                p.setPen(QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(cx - 7.0, cy - 6.8), QPointF(cx + 7.0, cy + 6.8))
+            elif self._badge:
+                badge_w = 13.0 if len(self._badge) <= 1 else 16.0
+                badge_rect = QRectF(w - badge_w - 1.0, 1.5, badge_w, 11.5)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#1e9cff") if self._active else QColor("#364050"))
+                p.drawRoundedRect(badge_rect, 5.0, 5.0)
+                p.setPen(QColor("#ffffff"))
+                bf = QFont("Segoe UI", 7)
+                bf.setBold(True)
+                p.setFont(bf)
+                p.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, self._badge)
+            elif self._active:
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(fg)
                 p.drawEllipse(QPointF(cx, cy + 9.0), 1.6, 1.6)
@@ -1797,9 +2884,96 @@ class TrackTableWidget(QTableWidget):
         event.acceptProposedAction()
 
 
+class QueueItemWidget(QWidget):
+    incRepeat = pyqtSignal(str)
+    decRepeat = pyqtSignal(str)
+    removeClicked = pyqtSignal(str)
+
+    def __init__(self, idx: int, meta: TrackMeta, repeat_cnt: int, is_playing: bool, repeat_step: int, parent=None):
+        super().__init__(parent)
+        self.path = meta.path
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bg = "rgba(30, 156, 255, 0.14)" if is_playing else "#141820"
+        bd = "rgba(30, 156, 255, 0.55)" if is_playing else "#1f2631"
+        self.setStyleSheet(
+            f"QueueItemWidget {{ background-color: {bg}; border: 1px solid {bd}; border-radius: 5px; }}"
+        )
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 6, 6, 6)
+        outer.setSpacing(2)
+
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(4)
+
+        title_lbl = QLabel()
+        title_lbl.setStyleSheet(
+            f"font-size: 12px; font-weight: 600; color: {'#4eb6ff' if is_playing else '#eef1f5'}; background: transparent; border: none;"
+        )
+        fm1 = QFontMetrics(title_lbl.font())
+        title_lbl.setText(fm1.elidedText(f"{idx + 1}. {meta.title}", Qt.TextElideMode.ElideRight, 178))
+        title_lbl.setToolTip(f"{meta.title} — {meta.artist}")
+        row1.addWidget(title_lbl, 1)
+
+        btn_x = QPushButton("×")
+        btn_x.setFixedSize(18, 18)
+        btn_x.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_x.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_x.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #7e8999; font-size: 13px; padding: 0; }"
+            "QPushButton:hover { color: #ff5c6c; }"
+        )
+        btn_x.clicked.connect(lambda: self.removeClicked.emit(self.path))
+        row1.addWidget(btn_x)
+        outer.addLayout(row1)
+
+        artist_lbl = QLabel()
+        artist_lbl.setStyleSheet("font-size: 11px; color: #8b95a5; background: transparent; border: none;")
+        fm2 = QFontMetrics(artist_lbl.font())
+        artist_lbl.setText(fm2.elidedText(meta.artist, Qt.TextElideMode.ElideRight, 200))
+        outer.addWidget(artist_lbl)
+
+        row3 = QHBoxLayout()
+        row3.setContentsMargins(0, 2, 0, 0)
+        row3.setSpacing(4)
+
+        rep_text = f"↻ Репит {repeat_step}/{repeat_cnt}" if (is_playing and repeat_cnt > 1) else f"↻ Репит {repeat_cnt}×"
+        rep_color = "#1e9cff" if repeat_cnt > 1 else "#8d98a8"
+        rep_lbl = QLabel(rep_text)
+        rep_lbl.setStyleSheet(
+            f"font-size: 11px; font-weight: {'600' if repeat_cnt > 1 else '400'}; color: {rep_color}; background: transparent; border: none;"
+        )
+        row3.addWidget(rep_lbl, 1)
+
+        btn_style = (
+            "QPushButton { background: #1e2430; border: 1px solid #2b3342; border-radius: 3px; "
+            "color: #cdd6e3; font-size: 11px; font-weight: 600; padding: 0; }"
+            "QPushButton:hover { background: #273142; border-color: #1e9cff; color: #ffffff; }"
+        )
+        btn_minus = QPushButton("−")
+        btn_minus.setFixedSize(20, 18)
+        btn_minus.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_minus.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_minus.setStyleSheet(btn_style)
+        btn_minus.clicked.connect(lambda: self.decRepeat.emit(self.path))
+
+        btn_plus = QPushButton("+")
+        btn_plus.setFixedSize(20, 18)
+        btn_plus.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_plus.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_plus.setStyleSheet(btn_style)
+        btn_plus.clicked.connect(lambda: self.incRepeat.emit(self.path))
+
+        row3.addWidget(btn_minus)
+        row3.addWidget(btn_plus)
+        outer.addLayout(row3)
+
+
 class PlaylistQueueWidget(QListWidget):
     tracksDropped = pyqtSignal(list, int)
     queueReordered = pyqtSignal()
+    deleteSelectedRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1808,6 +2982,45 @@ class PlaylistQueueWidget(QListWidget):
         self.setDropIndicatorShown(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSpacing(4)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setStyleSheet(
+            "QListWidget { background-color: #101318; border: none; outline: none; }"
+            "QListWidget::item { background: transparent; border: none; padding: 0px; }"
+            "QListWidget::item:selected { background: rgba(30, 156, 255, 0.10); border-radius: 5px; }"
+        )
+
+        self._empty_lbl = QLabel(
+            "Перетащите треки сюда.\nПовторный сброс того же трека\nувеличит счётчик «Репит».",
+            self.viewport(),
+        )
+        self._empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_lbl.setWordWrap(True)
+        self._empty_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._empty_lbl.setStyleSheet(
+            "color: #6f7a8b; font-size: 12px; background: transparent; padding: 14px;"
+        )
+        self.update_empty_hint()
+
+    def update_empty_hint(self) -> None:
+        self._empty_lbl.setVisible(self.count() == 0)
+        self._empty_lbl.setGeometry(self.viewport().rect().adjusted(8, 8, -8, -8))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._empty_lbl.setGeometry(self.viewport().rect().adjusted(8, 8, -8, -8))
+        vw = max(120, self.viewport().width() - 4)
+        for i in range(self.count()):
+            it = self.item(i)
+            it.setSizeHint(QSize(vw, 68))
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            self.deleteSelectedRequested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasFormat(MIME_TRACKS) or event.source() is self:
@@ -1920,17 +3133,19 @@ class DopamineSpekWindow(QMainWindow):
         self.custom_orders: Dict[str, List[str]] = {}
         self.playlists: Dict[str, dict] = {}
         self.custom_sections: List[Dict[str, str]] = []
-        self.tab_order: List[str] = ["tracks", "spek", "playlists", "settings"]
+        self.tab_order: List[str] = ["tracks", "spek", "directcut", "playlists", "settings"]
         self.active_tab: str = "tracks"
         self.cover_cache: Dict[str, QPixmap] = {}
         self.current_index = -1
         self.current_playing_path: Optional[str] = None
         self.scale_mode = "medium"
         self.shuffle_enabled = False
-        self.repeat_enabled = False
+        self.repeat_target = 0  # 0 = off, 1..99 = count, -1 = infinite (∞)
+        self.repeat_step = 0
         self.is_muted = False
         self.last_volume = 75
         self._seek_lock_until = 0.0
+        self._seek_gen = 0
         self.analyze_thread: Optional[SpekAnalyzeThread] = None
 
         self.audio_output = QAudioOutput()
@@ -2160,12 +3375,15 @@ class DopamineSpekWindow(QMainWindow):
         self.spek_panel = self._create_spek_panel()
         self.playlists_panel = self._create_playlists_panel()
         self.settings_panel = self._create_settings_panel()
+        self.directcut_panel = DirectCutPanel()
+        self.directcut_panel.replaceOriginalRequested.connect(self._replace_original_cut)
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self.tracks_panel)
         self.stack.addWidget(self.spek_panel)
         self.stack.addWidget(self.playlists_panel)
         self.stack.addWidget(self.settings_panel)
+        self.stack.addWidget(self.directcut_panel)
         main_layout.addWidget(self.stack, 1)
 
         self.seek_slider = MinimalSeekSlider(Qt.Orientation.Horizontal)
@@ -2197,20 +3415,25 @@ class DopamineSpekWindow(QMainWindow):
         bl.addLayout(title_col, 1)
 
         ctrl = QHBoxLayout()
-        ctrl.setSpacing(8)
+        ctrl.setSpacing(6)
+        self.repeat_off_btn = TransportIconButton("repeat_off", 32)
+        self.repeat_off_btn.setToolTip("Отключить повтор")
         self.repeat_btn = TransportIconButton("repeat", 32)
+        self.repeat_btn.setToolTip("Повтор трека (на 10-е нажатие — ввод числа, 100+ = ∞)")
         self.prev_btn = TransportIconButton("prev", 32)
         self.play_btn = TransportIconButton("play", 38)
         self.next_btn = TransportIconButton("next", 32)
         self.shuffle_btn = TransportIconButton("shuffle", 32)
-        self.repeat_btn.clicked.connect(self._toggle_repeat)
+        self.repeat_off_btn.clicked.connect(self._disable_repeat)
+        self.repeat_btn.clicked.connect(self._bump_repeat)
         self.prev_btn.clicked.connect(self._prev_track)
         self.play_btn.clicked.connect(self._toggle_play)
         self.next_btn.clicked.connect(self._next_track)
         self.shuffle_btn.clicked.connect(self._toggle_shuffle)
-        for b in [self.repeat_btn, self.prev_btn, self.play_btn, self.next_btn, self.shuffle_btn]:
+        for b in [self.repeat_off_btn, self.repeat_btn, self.prev_btn, self.play_btn, self.next_btn, self.shuffle_btn]:
             ctrl.addWidget(b)
         bl.addLayout(ctrl)
+        self._update_repeat_buttons()
 
         bl.addStretch(1)
 
@@ -2353,6 +3576,7 @@ class DopamineSpekWindow(QMainWindow):
         self.queue_list.itemClicked.connect(self._play_queue_item)
         self.queue_list.tracksDropped.connect(self._on_tracks_dropped_to_queue)
         self.queue_list.queueReordered.connect(self._sync_queue_from_widget)
+        self.queue_list.deleteSelectedRequested.connect(self._delete_selected_queue_item)
         self.queue_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.queue_list.customContextMenuRequested.connect(self._on_queue_context_menu)
         sl.addWidget(self.queue_list, 1)
@@ -2414,6 +3638,7 @@ class DopamineSpekWindow(QMainWindow):
         labels = {
             "tracks": "ТРЕКИ",
             "spek": "SPEK",
+            "directcut": "DIRECTCUT",
             "playlists": "ПЛЕЙЛИСТЫ",
             "settings": "НАСТРОЙКИ",
         }
@@ -2487,11 +3712,22 @@ class DopamineSpekWindow(QMainWindow):
         self.active_tab = key
         self.nav_bar.set_active(key)
 
+        if key != "directcut":
+            self.directcut_panel.stop_preview()
+
         if key == "tracks" or self._find_custom_section(key) is not None:
             self.stack.setCurrentIndex(0)
             self._refresh_table()
         elif key == "spek":
             self.stack.setCurrentIndex(1)
+        elif key == "directcut":
+            self.stack.setCurrentIndex(4)
+            if not self.directcut_panel.current_meta:
+                cur_meta = next((t for t in self.tracks if t.path == self.current_playing_path), None)
+                if cur_meta:
+                    self.directcut_panel.load_track(cur_meta)
+                elif self.filtered_tracks:
+                    self.directcut_panel.load_track(self.filtered_tracks[0])
         elif key == "playlists":
             self._refresh_saved_playlists()
             self.stack.setCurrentIndex(2)
@@ -2636,12 +3872,14 @@ class DopamineSpekWindow(QMainWindow):
         menu = QMenu(self)
         act_edit = QAction("Редактор тегов и обложки...", self)
         act_spek = QAction("Открыть спектр в SPEK", self)
+        act_cut = QAction("Обрезать / убрать тишину...", self)
         act_queue = QAction("Добавить в Playlist", self)
         act_show = QAction("Показать файл в папке", self)
         act_remove = QAction("Удалить из списка", self)
 
         menu.addAction(act_edit)
         menu.addAction(act_spek)
+        menu.addAction(act_cut)
         menu.addAction(act_queue)
         menu.addSeparator()
         menu.addAction(act_show)
@@ -2653,6 +3891,9 @@ class DopamineSpekWindow(QMainWindow):
         elif chosen is act_spek:
             self._switch_view("spek")
             self._start_spek_analysis(meta)
+        elif chosen is act_cut:
+            self.directcut_panel.load_track(meta, force=True)
+            self._switch_view("directcut")
         elif chosen is act_queue:
             self._add_tracks_to_queue([meta.path], -1)
         elif chosen is act_show:
@@ -2767,18 +4008,41 @@ class DopamineSpekWindow(QMainWindow):
 
     def _refresh_queue_widget(self) -> None:
         self.queue_list.clear()
+        vw = max(120, self.queue_list.viewport().width() - 4)
         for idx, t in enumerate(self.queue):
             cnt = self.queue_repeat_counts.get(t.path, 1)
-            if cnt > 1:
-                if self.play_source == "queue" and self.current_playing_path == t.path:
-                    rep_lbl = f"  [Репит {self.playing_repeat_step}/{cnt}]"
-                else:
-                    rep_lbl = f"  [Репит {cnt}×]"
-            else:
-                rep_lbl = ""
-            it = QListWidgetItem(f"{idx + 1}. {t.title} — {t.artist}{rep_lbl}")
+            is_playing = self.play_source == "queue" and self.current_playing_path == t.path
+            it = QListWidgetItem()
             it.setData(Qt.ItemDataRole.UserRole, t.path)
+            it.setSizeHint(QSize(vw, 68))
+            card = QueueItemWidget(idx, t, cnt, is_playing, self.playing_repeat_step)
+            card.incRepeat.connect(self._inc_queue_repeat)
+            card.decRepeat.connect(self._dec_queue_repeat)
+            card.removeClicked.connect(self._remove_from_queue)
             self.queue_list.addItem(it)
+            self.queue_list.setItemWidget(it, card)
+        self.queue_list.update_empty_hint()
+
+    def _inc_queue_repeat(self, path: str) -> None:
+        self.queue_repeat_counts[path] = self.queue_repeat_counts.get(path, 1) + 1
+        self._refresh_queue_widget()
+
+    def _dec_queue_repeat(self, path: str) -> None:
+        self.queue_repeat_counts[path] = max(1, self.queue_repeat_counts.get(path, 1) - 1)
+        self._refresh_queue_widget()
+
+    def _remove_from_queue(self, path: str) -> None:
+        self.queue = [t for t in self.queue if t.path != path]
+        self.queue_repeat_counts.pop(path, None)
+        self._refresh_queue_widget()
+
+    def _delete_selected_queue_item(self) -> None:
+        item = self.queue_list.currentItem()
+        if item is None:
+            return
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if path:
+            self._remove_from_queue(path)
 
     def _on_queue_context_menu(self, pos: QPoint) -> None:
         item = self.queue_list.itemAt(pos)
@@ -2824,7 +4088,9 @@ class DopamineSpekWindow(QMainWindow):
         self._refresh_queue_widget()
 
     def _play_track(self, meta: TrackMeta, source: str = "library") -> None:
+        self.directcut_panel.stop_preview()
         self.play_source = source
+        self.repeat_step = 0
         if source == "queue":
             self.playing_repeat_step = 1
         self.current_playing_path = meta.path
@@ -2918,9 +4184,89 @@ class DopamineSpekWindow(QMainWindow):
         self.table.selectRow(self.current_index)
         self._play_track(self.filtered_tracks[self.current_index], "library")
 
-    def _toggle_repeat(self) -> None:
-        self.repeat_enabled = not self.repeat_enabled
-        self.repeat_btn.set_active(self.repeat_enabled)
+    def _replace_original_cut(self, orig_path: str, tmp_path: str) -> None:
+        was_playing_this = (
+            self.current_playing_path
+            and os.path.normcase(os.path.abspath(self.current_playing_path))
+            == os.path.normcase(os.path.abspath(orig_path))
+        )
+        was_state_playing = False
+        if was_playing_this:
+            was_state_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            self.player.stop()
+            self.player.setSource(QUrl())
+        self.directcut_panel.release_file()
+
+        try:
+            os.replace(tmp_path, orig_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Не удалось заменить файл", f"Файл занят системой или нет прав:\n{exc}")
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if was_playing_this:
+                self.player.setSource(QUrl.fromLocalFile(orig_path))
+            return
+
+        self.cover_cache.pop(orig_path, None)
+        updated = read_track_meta(orig_path)
+        for i, t in enumerate(self.tracks):
+            if t.path == orig_path:
+                self.tracks[i] = updated
+        for i, t in enumerate(self.queue):
+            if t.path == orig_path:
+                self.queue[i] = updated
+        self._refresh_table()
+        self._refresh_queue_widget()
+        if was_playing_this:
+            self.now_title.setText(updated.title)
+            self.now_artist.setText(updated.artist)
+            self.player.setSource(QUrl.fromLocalFile(updated.path))
+            self.player.setPosition(0)
+            if was_state_playing:
+                self.player.play()
+        self.directcut_panel.load_track(updated, force=True)
+        QMessageBox.information(self, "Готово", "Оригинальный файл обновлён.\nКачество сохранено без перекодирования, теги и обложка на месте.")
+
+    def _update_repeat_buttons(self) -> None:
+        is_on = self.repeat_target != 0
+        self.repeat_off_btn.set_active(not is_on)
+        self.repeat_off_btn.set_dimmed(is_on)
+        self.repeat_btn.set_active(is_on)
+        self.repeat_btn.set_dimmed(not is_on)
+        if self.repeat_target == -1:
+            self.repeat_btn.set_badge("∞")
+        elif self.repeat_target > 0:
+            self.repeat_btn.set_badge(str(self.repeat_target))
+        else:
+            self.repeat_btn.set_badge("")
+
+    def _disable_repeat(self) -> None:
+        self.repeat_target = 0
+        self.repeat_step = 0
+        self._update_repeat_buttons()
+
+    def _bump_repeat(self) -> None:
+        # 1..9 increments; 10th click (or clicking while ∞) opens custom dialog (100+ = ∞)
+        if self.repeat_target == 9 or self.repeat_target == -1:
+            cur = 100 if self.repeat_target == -1 else 10
+            val, ok = QInputDialog.getInt(
+                self,
+                "Количество повторов",
+                "Введите число повторов (при 100 и выше — бесконечно ∞):",
+                cur,
+                1,
+                999,
+            )
+            if not ok:
+                return
+            self.repeat_target = -1 if val >= 100 else val
+            self.repeat_step = 0
+        elif self.repeat_target < 9:
+            self.repeat_target += 1
+        self._update_repeat_buttons()
 
     def _toggle_shuffle(self) -> None:
         self.shuffle_enabled = not self.shuffle_enabled
@@ -2952,9 +4298,38 @@ class DopamineSpekWindow(QMainWindow):
 
     def _seek_to(self, val: int) -> None:
         dur = self.player.duration()
-        if dur > 0:
-            self._seek_lock_until = time.perf_counter() + 0.22
-            self.player.setPosition(int((val / 1000.0) * dur))
+        if dur <= 0:
+            return
+        target_ms = int((val / 1000.0) * dur)
+        self._seek_lock_until = time.perf_counter() + 0.24
+        if self.is_muted or self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            self.player.setPosition(target_ms)
+            return
+
+        # Subtle micro-ramp down -> seek -> gentle ramp back up (eliminates harsh cut/pop)
+        self._seek_gen += 1
+        gen = self._seek_gen
+        base_vol = max(0.0, min(1.0, self.vol_slider.value() / 100.0))
+        self.audio_output.setVolume(base_vol * 0.16)
+
+        def do_seek() -> None:
+            if gen != self._seek_gen:
+                return
+            self.player.setPosition(target_ms)
+            if not self.is_muted:
+                self.audio_output.setVolume(base_vol * 0.35)
+
+        def step2() -> None:
+            if gen == self._seek_gen and not self.is_muted:
+                self.audio_output.setVolume(base_vol * 0.72)
+
+        def step3() -> None:
+            if gen == self._seek_gen and not self.is_muted:
+                self.audio_output.setVolume(base_vol)
+
+        QTimer.singleShot(16, do_seek)
+        QTimer.singleShot(32, step2)
+        QTimer.singleShot(48, step3)
 
     def _on_pos_changed(self, pos: int) -> None:
         if time.perf_counter() < self._seek_lock_until:
@@ -2972,11 +4347,17 @@ class DopamineSpekWindow(QMainWindow):
 
     def _on_media_status(self, status) -> None:
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
-            if self.repeat_enabled:
+            if self.repeat_target == -1:
+                self._seek_lock_until = time.perf_counter() + 0.22
+                self.player.setPosition(0)
+                self.player.play()
+            elif self.repeat_target > 0 and self.repeat_step < self.repeat_target:
+                self.repeat_step += 1
                 self._seek_lock_until = time.perf_counter() + 0.22
                 self.player.setPosition(0)
                 self.player.play()
             else:
+                self.repeat_step = 0
                 self._next_track(from_ended=True)
 
     def _on_state_changed(self, state) -> None:
@@ -3004,6 +4385,7 @@ class DopamineSpekWindow(QMainWindow):
         self.queue.clear()
         self.queue_repeat_counts.clear()
         self.queue_list.clear()
+        self.queue_list.update_empty_hint()
 
     def _refresh_saved_playlists(self) -> None:
         self.saved_playlists_list.clear()
@@ -3060,6 +4442,11 @@ class DopamineSpekWindow(QMainWindow):
             saved_order = raw.get("tab_order")
             if isinstance(saved_order, list) and saved_order:
                 self.tab_order = [k for k in saved_order if k != "split"]
+                if "directcut" not in self.tab_order:
+                    if "spek" in self.tab_order:
+                        self.tab_order.insert(self.tab_order.index("spek") + 1, "directcut")
+                    else:
+                        self.tab_order.append("directcut")
         except Exception:
             pass
 
