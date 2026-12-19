@@ -79,6 +79,7 @@ from PyQt6.QtWidgets import (
     QSizeGrip,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QStackedWidget,
     QTabWidget,
     QTableWidget,
@@ -1156,9 +1157,11 @@ class SpekAnalyzeThread(QThread):
     finished_ok = pyqtSignal(str, object)
     failed = pyqtSignal(str, str)
 
-    def __init__(self, meta: TrackMeta):
+    def __init__(self, meta: TrackMeta, n_fft: int = 2048, max_seconds: int = 60):
         super().__init__()
         self.meta = meta
+        self.n_fft = 4096 if int(n_fft) == 4096 else 2048
+        self.max_seconds = max(15, min(180, int(max_seconds)))
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -1167,11 +1170,11 @@ class SpekAnalyzeThread(QThread):
     def run(self) -> None:
         try:
             target_sr = 44100 if self.meta.sample_rate <= 44100 else 48000
-            samples, sr = decode_audio_mono(self.meta.path, target_sr=target_sr, max_seconds=60)
+            samples, sr = decode_audio_mono(self.meta.path, target_sr=target_sr, max_seconds=self.max_seconds)
             if self._cancelled:
                 return
 
-            n_fft = 2048
+            n_fft = self.n_fft
             hop = max(512, len(samples) // 320)
             window = np.hanning(n_fft).astype(np.float32)
 
@@ -1356,10 +1359,11 @@ class SpectrumWidget(QWidget):
             img: QImage = self.data["image"]
             scaled = img.scaled(int(plot_w), int(plot_h), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
             p.drawImage(int(left), int(top), scaled)
-            cutoff_hz = max(20.0, min(20000.0, self.data["cutoff_khz"] * 1000.0))
-            cutoff_y = top + (1.0 - (cutoff_hz / 22050.0)) * plot_h
-            p.setPen(QPen(QColor(255, 255, 255, 210), 1.2, Qt.PenStyle.DashLine))
-            p.drawLine(QPointF(left, cutoff_y), QPointF(left + plot_w, cutoff_y))
+            if getattr(self, "show_cutoff", True):
+                cutoff_hz = max(20.0, min(20000.0, self.data["cutoff_khz"] * 1000.0))
+                cutoff_y = top + (1.0 - (cutoff_hz / 22050.0)) * plot_h
+                p.setPen(QPen(QColor(255, 255, 255, 210), 1.2, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(left, cutoff_y), QPointF(left + plot_w, cutoff_y))
             p.end()
             return
 
@@ -2423,7 +2427,17 @@ class DirectCutPanel(QWidget):
         self.btn_clear_marks.setFixedHeight(30)
         self.btn_clear_marks.clicked.connect(lambda: self.wave.clear_selections())
 
-        for btn in [self.btn_cut_silence, self.btn_zoom_out, self.btn_zoom_in, self.btn_zoom_100, self.btn_clear_marks]:
+        self.btn_ringtone = QPushButton("Рингтон 30 с")
+        self.btn_ringtone.setFixedHeight(32)
+        self.btn_ringtone.setStyleSheet(
+            "QPushButton { background-color: #291f0d; color: #fbbf24; border: 1px solid rgba(245,158,11,0.5); "
+            "border-radius: 7px; font-weight: 600; padding: 0 12px; }"
+            "QPushButton:hover { background-color: #3a2c12; }"
+        )
+        self.btn_ringtone.setToolTip("Найти самый яркий 30-секундный фрагмент и сохранить отдельным файлом")
+        self.btn_ringtone.clicked.connect(self._create_auto_ringtone)
+
+        for btn in [self.btn_cut_silence, self.btn_ringtone, self.btn_zoom_out, self.btn_zoom_in, self.btn_zoom_100, self.btn_clear_marks]:
             top.addWidget(btn, 1)
 
         lay.addLayout(top)
@@ -2741,6 +2755,47 @@ class DirectCutPanel(QWidget):
             ),
         )
 
+    def _create_auto_ringtone(self) -> None:
+        if not self.current_meta or self.samples.size == 0 or self.sr <= 0:
+            QMessageBox.information(self, "Рингтон", "Сначала загрузите трек в DirectCut.")
+            return
+        dur = self.total_dur
+        ring_len = min(30.0, dur)
+        if dur <= 30.5:
+            QMessageBox.information(self, "Рингтон", "Трек уже короче 30 секунд.")
+            return
+        win = int(self.sr * ring_len)
+        step = max(1, int(self.sr * 0.5))
+        stride = max(1, win // 2000)
+        best_start = 0.0
+        best_energy = -1.0
+        arr = self.samples.mean(axis=1) if self.samples.ndim > 1 else self.samples
+        for s in range(0, len(arr) - win + 1, step):
+            seg = arr[s : s + win : stride]
+            en = float(np.dot(seg, seg))
+            if en > best_energy:
+                best_energy = en
+                best_start = s / float(self.sr)
+        s0 = snap_declick_sec(arr, self.sr, best_start, 15.0)
+        s1 = snap_declick_sec(arr, self.sr, min(dur, s0 + ring_len), 15.0)
+        self.wave.clear_selections()
+        self.wave.selections = [[s0, s1]]
+        self.wave.active_sel_idx = 0
+        self.wave.selectionsChanged.emit(1)
+        self.wave.update()
+        self._sync_spins(s0, s1)
+        src = self.current_meta.path
+        ext = Path(src).suffix.lower() or ".mp3"
+        default_out = str(Path(src).with_name(f"{Path(src).stem}_ringtone{ext}"))
+        out_path, _ = QFileDialog.getSaveFileName(self, "Сохранить рингтон 30 с", default_out, f"Audio (*{ext});;All (*.*)")
+        if not out_path:
+            return
+        try:
+            export_cut_audio(src, [(s0, s1)], out_path, samples=self.samples, sr=self.sr)
+            QMessageBox.information(self, "Рингтон готов", f"Сохранено ({s0:.1f}–{s1:.1f} с):\n{out_path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка сохранения рингтона", str(exc))
+
     def _prompt_save(self, save_edited: bool = True, info_text: str = "") -> None:
         if not self.current_meta:
             return
@@ -2948,14 +3003,15 @@ class TransportIconButton(QPushButton):
                 p.drawEllipse(QPointF(cx, cy + 9.0), 1.6, 1.6)
 
         elif self._kind == "sequential":
-            p.setPen(QPen(fg, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawLine(QPointF(cx - 5.8, cy - 4.2), QPointF(cx + 5.8, cy - 4.2))
-            p.drawLine(QPointF(cx - 5.8, cy), QPointF(cx + 5.8, cy))
-            p.drawLine(QPointF(cx - 5.8, cy + 4.2), QPointF(cx + 5.8, cy + 4.2))
+            # Crisp down arrow icon: play strictly top-to-bottom
+            p.setPen(QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawLine(QPointF(cx, cy - 6.0), QPointF(cx, cy + 5.6))
+            p.drawLine(QPointF(cx - 4.4, cy + 1.4), QPointF(cx, cy + 6.0))
+            p.drawLine(QPointF(cx + 4.4, cy + 1.4), QPointF(cx, cy + 6.0))
             if self._active:
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(fg)
-                p.drawEllipse(QPointF(cx, cy + 9.0), 1.6, 1.6)
+                p.drawEllipse(QPointF(cx, cy + 9.2), 1.5, 1.5)
 
         elif self._kind == "shuffle":
             p.setPen(QPen(fg, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
@@ -3688,8 +3744,170 @@ class MiniPlayerWindow(QDialog):
         self.queue_list.update_empty_hint()
 
 
+class _AppleMiniIconBtn(QPushButton):
+    """Crisp Apple Music Mini Player vector icon button (matches reference screenshot)."""
+
+    def __init__(self, kind: str, size: int = 26, parent=None):
+        super().__init__(parent)
+        self._kind = kind
+        self._active = False
+        self._hovered = False
+        self._badge = ""
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFlat(True)
+        self.setStyleSheet("QPushButton { background: transparent; border: none; padding: 0; }")
+
+    def set_kind(self, kind: str) -> None:
+        self._kind = kind
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        self._active = active
+        self.update()
+
+    def set_badge(self, text: str) -> None:
+        self._badge = text
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        cx, cy = w * 0.5, h * 0.5
+        if self._active and self._kind in {"lyrics", "queue"}:
+            p.setPen(QPen(QColor(255, 255, 255, 195), 1.2))
+            p.setBrush(QColor(255, 255, 255, 22))
+            p.drawRoundedRect(QRectF(1.5, 1.5, w - 3, h - 3), 6, 6)
+        elif self._hovered:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 22))
+            p.drawRoundedRect(QRectF(1.5, 1.5, w - 3, h - 3), 6, 6)
+
+        fg = QColor("#FFFFFF") if (self._active or self._hovered or self._kind in {"play", "pause", "prev", "next"}) else QColor("#B4B4BC")
+
+        if self._kind == "play":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawPolygon(QPolygonF([QPointF(cx - 4.5, cy - 7.5), QPointF(cx - 4.5, cy + 7.5), QPointF(cx + 6.5, cy)]))
+        elif self._kind == "pause":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawRoundedRect(QRectF(cx - 5.2, cy - 7.2, 3.6, 14.4), 1.0, 1.0)
+            p.drawRoundedRect(QRectF(cx + 1.6, cy - 7.2, 3.6, 14.4), 1.0, 1.0)
+        elif self._kind == "prev":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawPolygon(QPolygonF([QPointF(cx - 7.0, cy), QPointF(cx - 0.5, cy - 5.0), QPointF(cx - 0.5, cy + 5.0)]))
+            p.drawPolygon(QPolygonF([QPointF(cx - 0.5, cy), QPointF(cx + 6.2, cy - 5.0), QPointF(cx + 6.2, cy + 5.0)]))
+        elif self._kind == "next":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawPolygon(QPolygonF([QPointF(cx + 7.0, cy), QPointF(cx + 0.5, cy - 5.0), QPointF(cx + 0.5, cy + 5.0)]))
+            p.drawPolygon(QPolygonF([QPointF(cx + 0.5, cy), QPointF(cx - 6.2, cy - 5.0), QPointF(cx - 6.2, cy + 5.0)]))
+        elif self._kind == "shuffle":
+            p.setPen(QPen(fg, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p1 = QPainterPath()
+            p1.moveTo(cx - 5.8, cy - 3.6); p1.lineTo(cx - 1.8, cy - 3.6); p1.lineTo(cx + 2.0, cy + 3.6); p1.lineTo(cx + 5.6, cy + 3.6)
+            p.drawPath(p1)
+            p2 = QPainterPath()
+            p2.moveTo(cx - 5.8, cy + 3.6); p2.lineTo(cx - 1.8, cy + 3.6); p2.lineTo(cx + 2.0, cy - 3.6); p2.lineTo(cx + 5.6, cy - 3.6)
+            p.drawPath(p2)
+            p.drawLine(QPointF(cx + 3.8, cy - 5.4), QPointF(cx + 5.8, cy - 3.6))
+            p.drawLine(QPointF(cx + 3.8, cy - 1.8), QPointF(cx + 5.8, cy - 3.6))
+            p.drawLine(QPointF(cx + 3.8, cy + 1.8), QPointF(cx + 5.8, cy + 3.6))
+            p.drawLine(QPointF(cx + 3.8, cy + 5.4), QPointF(cx + 5.8, cy + 3.6))
+        elif self._kind == "repeat":
+            p.setPen(QPen(fg, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(cx - 5.8, cy - 4.0, 11.6, 8.0), 3.0, 3.0)
+            if self._badge:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#2979FF"))
+                p.drawEllipse(QPointF(w - 5, 5), 4.5, 4.5)
+        elif self._kind == "volume":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawPolygon(QPolygonF([QPointF(cx - 5.5, cy - 2.3), QPointF(cx - 2.6, cy - 2.3), QPointF(cx + 0.8, cy - 5.2), QPointF(cx + 0.8, cy + 5.2), QPointF(cx - 2.6, cy + 2.3), QPointF(cx - 5.5, cy + 2.3)]))
+            p.setPen(QPen(fg, 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawArc(QRectF(cx - 0.8, cy - 3.2, 4.4, 6.4), -60 * 16, 120 * 16)
+            p.drawArc(QRectF(cx - 1.5, cy - 5.6, 7.6, 11.2), -55 * 16, 110 * 16)
+        elif self._kind == "more":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            for dx in (-4.8, 0.0, 4.8):
+                p.drawEllipse(QPointF(cx + dx, cy), 1.4, 1.4)
+        elif self._kind == "lyrics":
+            p.setPen(QPen(fg, 1.3))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(cx - 6.0, cy - 5.2, 12.0, 9.2), 2.5, 2.5)
+            p.drawLine(QPointF(cx - 2.8, cy - 1.4), QPointF(cx - 1.0, cy - 1.4))
+            p.drawLine(QPointF(cx + 1.0, cy - 1.4), QPointF(cx + 2.8, cy - 1.4))
+        elif self._kind == "queue":
+            p.setPen(QPen(fg, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for dy in (-4.0, 0.0, 4.0):
+                p.drawLine(QPointF(cx - 5.5, cy + dy), QPointF(cx + 1.8, cy + dy))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#E11D48"))
+            p.drawRoundedRect(QRectF(cx + 2.8, cy - 4.4, 4.6, 8.8), 1.2, 1.2)
+        p.end()
+
+
+class _AppleMiniProgressBar(QWidget):
+    """Minimal Apple Music pill progress bar."""
+    seekRequested = pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._value = 0  # 0..1000
+        self.setFixedHeight(10)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def setValue(self, v: int) -> None:
+        self._value = max(0, min(1000, int(v)))
+        self.update()
+
+    def _emit_at(self, x: float) -> None:
+        ratio = max(0.0, min(1.0, x / max(1.0, float(self.width()))))
+        self.seekRequested.emit(int(round(ratio * 1000)))
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._emit_at(event.position().x())
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self._emit_at(event.position().x())
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        y = self.height() * 0.5 - 1.5
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 58))
+        p.drawRoundedRect(QRectF(0, y, self.width(), 3.0), 1.5, 1.5)
+        fw = (self._value / 1000.0) * self.width()
+        if fw > 0:
+            p.setBrush(QColor("#F8FAFC"))
+            p.drawRoundedRect(QRectF(0, y, fw, 3.0), 1.5, 1.5)
+        p.end()
+
+
 class PiPCoverWindow(QDialog):
-    """Apple Music style 3-mode always-on-top Mini Player (Bar / Cover / Expanded Queue)."""
+    """Exact Apple Music 3-mode always-on-top Mini Player matching reference screenshot."""
 
     def __init__(self, host: "DopamineSpekWindow"):
         super().__init__(None)
@@ -3699,208 +3917,324 @@ class PiPCoverWindow(QDialog):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-        self.setStyleSheet(
-            "QDialog { background-color: #121214; border: 1px solid rgba(255,255,255,0.1); border-radius: 14px; }"
-        )
-        self._mode = "cover"  # "bar" | "cover" | "queue"
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._mode = "cover"  # "bar" | "cover" | "lyrics" | "queue"
         self._drag_offset: Optional[QPoint] = None
         self._cover_pm: Optional[QPixmap] = None
         self._timer = QTimer(self)
-        self._timer.setInterval(400)
+        self._timer.setInterval(350)
         self._timer.timeout.connect(self._tick_progress)
         self._timer.start()
 
-        self.root = QVBoxLayout(self)
-        self.root.setContentsMargins(0, 0, 0, 0)
-        self.root.setSpacing(0)
+        # Inner rounded dark card
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.card = QFrame(self)
+        self.card.setObjectName("AppleMiniCard")
+        self.card.setStyleSheet(
+            "QFrame#AppleMiniCard { background-color: #121214; border: 1px solid rgba(255,255,255,0.11); border-radius: 14px; }"
+        )
+        outer.addWidget(self.card)
 
-        # Cover canvas (used in "cover" mode)
-        self.cover_frame = QFrame(self)
-        self.cover_frame.setStyleSheet("background: #121214; border: none;")
+        self.card_lay = QVBoxLayout(self.card)
+        self.card_lay.setContentsMargins(0, 0, 0, 0)
+        self.card_lay.setSpacing(0)
+
+        # ---- Expanded Top Panel: Lyrics OR Queue (Mode 3, left side of screenshot) ----
+        self.expanded_panel = QFrame(self.card)
+        self.expanded_panel.setStyleSheet("background: transparent; border: none;")
+        el = QVBoxLayout(self.expanded_panel)
+        el.setContentsMargins(18, 22, 18, 8)
+        el.setSpacing(10)
+
+        self.lyrics_scroll = QScrollArea()
+        self.lyrics_scroll.setWidgetResizable(True)
+        self.lyrics_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        self.lyrics_inner = QWidget()
+        self.lyrics_inner.setStyleSheet("background: transparent;")
+        self.lyrics_lines_lay = QVBoxLayout(self.lyrics_inner)
+        self.lyrics_lines_lay.setContentsMargins(0, 0, 0, 0)
+        self.lyrics_lines_lay.setSpacing(14)
+        self.lyrics_scroll.setWidget(self.lyrics_inner)
+        el.addWidget(self.lyrics_scroll, 1)
+
+        self.lyrics_edit_btn = QPushButton("Редактировать текст")
+        self.lyrics_edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lyrics_edit_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.06); color: #94a3b8; border: 1px solid rgba(255,255,255,0.08); "
+            "border-radius: 6px; padding: 4px 10px; font-size: 11px; }"
+            "QPushButton:hover { color: #ffffff; background: rgba(255,255,255,0.12); }"
+        )
+        self.lyrics_edit_btn.clicked.connect(self._edit_lyrics_offline)
+        el.addWidget(self.lyrics_edit_btn, 0, Qt.AlignmentFlag.AlignRight)
+
+        self.mini_queue_list = QListWidget()
+        self.mini_queue_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.mini_queue_list.setStyleSheet(
+            "QListWidget { background: transparent; border: none; color: #e2e8f0; font-size: 12.5px; }"
+            "QListWidget::item { padding: 7px 10px; border-radius: 8px; }"
+            "QListWidget::item:hover { background: rgba(255,255,255,0.08); }"
+        )
+        self.mini_queue_list.itemClicked.connect(self._on_queue_item_play)
+        el.addWidget(self.mini_queue_list, 1)
+        self.expanded_panel.hide()
+        self.card_lay.addWidget(self.expanded_panel, 1)
+
+        # ---- Full Square Cover Area (Mode 2, top-right of screenshot) ----
+        self.cover_frame = QFrame(self.card)
+        self.cover_frame.setStyleSheet("background: transparent; border: none;")
         cf_lay = QVBoxLayout(self.cover_frame)
         cf_lay.setContentsMargins(0, 0, 0, 0)
         cf_lay.setSpacing(0)
         self.cover_lbl = QLabel(self.cover_frame)
         self.cover_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_lbl.setStyleSheet("background: #181a20; color: #5b697e; font-size: 40px;")
+        self.cover_lbl.setStyleSheet("background: #18181b; color: #52525b; font-size: 46px; border-top-left-radius: 13px; border-top-right-radius: 13px;")
         cf_lay.addWidget(self.cover_lbl, 1)
 
-        # Top-right floating window buttons over cover
-        self.top_bar = QFrame(self.cover_frame)
-        self.top_bar.setStyleSheet("background: transparent; border: none;")
-        tb = QHBoxLayout(self.top_bar)
-        tb.setContentsMargins(8, 8, 8, 0)
-        tb.setSpacing(4)
-        tb.addStretch(1)
+        self.cover_top_bar = QFrame(self.cover_frame)
+        self.cover_top_bar.setStyleSheet("background: transparent; border: none;")
+        ctb = QHBoxLayout(self.cover_top_bar)
+        ctb.setContentsMargins(8, 8, 10, 0)
+        ctb.setSpacing(6)
+        ctb.addStretch(1)
         self.collapse_btn = QPushButton("—")
-        self.collapse_btn.setFixedSize(24, 24)
-        self.collapse_btn.setToolTip("Свернуть в полоску")
-        self.collapse_btn.setStyleSheet(
-            "QPushButton { background: rgba(18,18,20,185); color: #e2e8f0; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; font-size: 11px; }"
-            "QPushButton:hover { background: #1E88E5; color: white; }"
-        )
+        self.collapse_btn.setFixedSize(22, 22)
+        self.collapse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.collapse_btn.setStyleSheet("QPushButton { background: rgba(18,18,20,165); color: #e4e4e7; border: none; border-radius: 11px; font-size: 11px; font-weight: 700; } QPushButton:hover { background: rgba(255,255,255,0.22); }")
         self.collapse_btn.clicked.connect(lambda: self.set_mode("bar"))
-        self.expand_btn = QPushButton("⤢")
-        self.expand_btn.setFixedSize(24, 24)
-        self.expand_btn.setToolTip("Развернуть плеер")
-        self.expand_btn.setStyleSheet(
-            "QPushButton { background: rgba(18,18,20,185); color: #e2e8f0; border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; font-size: 12px; }"
-            "QPushButton:hover { background: #1E88E5; color: white; }"
-        )
-        self.expand_btn.clicked.connect(self._restore_main)
-        tb.addWidget(self.collapse_btn)
-        tb.addWidget(self.expand_btn)
-        self.root.addWidget(self.cover_frame, 1)
+        self.close_btn = QPushButton("×")
+        self.close_btn.setFixedSize(22, 22)
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.setStyleSheet("QPushButton { background: rgba(18,18,20,165); color: #e4e4e7; border: none; border-radius: 11px; font-size: 14px; } QPushButton:hover { background: rgba(255,255,255,0.22); }")
+        self.close_btn.clicked.connect(self._restore_main)
+        ctb.addWidget(self.collapse_btn)
+        ctb.addWidget(self.close_btn)
+        self.card_lay.addWidget(self.cover_frame, 1)
 
-        # Expanded queue panel (used in "queue" mode)
-        self.queue_panel = QFrame(self)
-        self.queue_panel.setStyleSheet("background: #121214; border-bottom: 1px solid rgba(255,255,255,0.08);")
-        ql = QVBoxLayout(self.queue_panel)
-        ql.setContentsMargins(10, 8, 10, 8)
-        ql.setSpacing(6)
-        qh = QHBoxLayout()
-        q_lbl = QLabel("Очередь воспроизведения")
-        q_lbl.setStyleSheet("color: #e2e8f0; font-size: 12px; font-weight: 600; background: transparent;")
-        qh.addWidget(q_lbl, 1)
-        q_close = QPushButton("×")
-        q_close.setFixedSize(22, 22)
-        q_close.setStyleSheet("QPushButton { background: transparent; color: #94a3b8; border: none; font-size: 14px; } QPushButton:hover { color: #ffffff; }")
-        q_close.clicked.connect(lambda: self.set_mode("bar"))
-        qh.addWidget(q_close)
-        ql.addLayout(qh)
-        self.mini_queue_list = QListWidget()
-        self.mini_queue_list.setStyleSheet(
-            "QListWidget { background: #0c0d10; border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; color: #e2e8f0; font-size: 11.5px; }"
-            "QListWidget::item { padding: 5px 8px; border-radius: 6px; }"
-            "QListWidget::item:hover { background: rgba(255,255,255,0.07); }"
-        )
-        self.mini_queue_list.itemDoubleClicked.connect(self._on_queue_item_play)
-        ql.addWidget(self.mini_queue_list, 1)
-        self.queue_panel.hide()
-        self.root.addWidget(self.queue_panel, 1)
-
-        # Compact control bar (always visible at bottom)
-        self.ctrl_bar = QFrame(self)
+        # ---- Bottom Frosted Control Strip (shared by ALL 3 modes) ----
+        self.ctrl_bar = QFrame(self.card)
         self.ctrl_bar.setStyleSheet(
-            "QFrame { background: rgba(18, 18, 20, 232); border-top: 1px solid rgba(255,255,255,0.08); }"
+            "QFrame { background: rgba(22, 22, 25, 232); border: none; border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }"
         )
         cl = QVBoxLayout(self.ctrl_bar)
-        cl.setContentsMargins(10, 8, 10, 8)
-        cl.setSpacing(5)
+        cl.setContentsMargins(14, 10, 14, 10)
+        cl.setSpacing(7)
 
         info_row = QHBoxLayout()
-        info_row.setSpacing(8)
+        info_row.setSpacing(10)
         self.mini_thumb = QLabel()
-        self.mini_thumb.setFixedSize(40, 40)
+        self.mini_thumb.setFixedSize(44, 44)
         self.mini_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.mini_thumb.setStyleSheet("background: #1b1d24; color: #64748b; border-radius: 6px; font-size: 16px;")
+        self.mini_thumb.setStyleSheet("background: #202024; color: #71717a; border-radius: 6px; font-size: 18px;")
         info_row.addWidget(self.mini_thumb)
 
-        txt_col = QVBoxLayout()
-        txt_col.setSpacing(1)
+        self.txt_col = QVBoxLayout()
+        self.txt_col.setSpacing(1)
         self.title_lbl = QLabel("—")
-        self.title_lbl.setStyleSheet("color: #f8fafc; font-size: 12px; font-weight: 600; background: transparent;")
+        self.title_lbl.setStyleSheet("color: #ffffff; font-size: 13px; font-weight: 700; background: transparent;")
         self.sub_lbl = QLabel("")
-        self.sub_lbl.setStyleSheet("color: #94a3b8; font-size: 10.5px; background: transparent;")
-        txt_col.addWidget(self.title_lbl)
-        txt_col.addWidget(self.sub_lbl)
-        info_row.addLayout(txt_col, 1)
+        self.sub_lbl.setStyleSheet("color: #a1a1aa; font-size: 11px; background: transparent;")
+        self.txt_col.addWidget(self.title_lbl)
+        self.txt_col.addWidget(self.sub_lbl)
+        info_row.addLayout(self.txt_col, 1)
 
-        self.rating_btn = RatingButton(0, "", 32, 22)
-        self.rating_btn.ratingChanged.connect(host._on_current_rating_changed)
-        info_row.addWidget(self.rating_btn)
-
-        self.bar_restore_btn = QPushButton("⤢")
-        self.bar_restore_btn.setFixedSize(24, 24)
-        self.bar_restore_btn.setToolTip("Развернуть плеер")
-        self.bar_restore_btn.setStyleSheet(
-            "QPushButton { background: rgba(255,255,255,0.08); color: #cbd5e1; border: none; border-radius: 6px; font-size: 11px; }"
-            "QPushButton:hover { background: #1E88E5; color: white; }"
-        )
-        self.bar_restore_btn.clicked.connect(self._restore_main)
-        info_row.addWidget(self.bar_restore_btn)
+        self.restore_btn = QPushButton("⤢")
+        self.restore_btn.setFixedSize(22, 22)
+        self.restore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.restore_btn.setToolTip("Развернуть плеер")
+        self.restore_btn.setStyleSheet("QPushButton { background: transparent; color: #d4d4d8; border: none; border-radius: 6px; font-size: 13px; } QPushButton:hover { color: #ffffff; background: rgba(255,255,255,0.14); }")
+        self.restore_btn.clicked.connect(self._restore_main)
+        info_row.addWidget(self.restore_btn)
         cl.addLayout(info_row)
 
-        # Progress bar + elapsed / remaining
+        # Hidden rating button hook kept synced with host
+        self.rating_btn = RatingButton(0, "", 32, 22)
+        self.rating_btn.ratingChanged.connect(host._on_current_rating_changed)
+        self.rating_btn.hide()
+
+        # Thin progress row: elapsed  ━━━━─────  -remaining
         prog_row = QHBoxLayout()
-        prog_row.setSpacing(6)
+        prog_row.setSpacing(8)
         self.elapsed_lbl = QLabel("0:00")
-        self.elapsed_lbl.setStyleSheet("color: #94a3b8; font-family: Consolas, monospace; font-size: 10px; background: transparent;")
-        self.prog_slider = MinimalSeekSlider(Qt.Orientation.Horizontal)
-        self.prog_slider.setRange(0, 1000)
-        self.prog_slider.setFixedHeight(8)
+        self.elapsed_lbl.setStyleSheet("color: #a1a1aa; font-family: Consolas, monospace; font-size: 10px; background: transparent;")
+        self.prog_slider = _AppleMiniProgressBar()
         self.prog_slider.seekRequested.connect(self._on_seek)
         self.remain_lbl = QLabel("-0:00")
-        self.remain_lbl.setStyleSheet("color: #94a3b8; font-family: Consolas, monospace; font-size: 10px; background: transparent;")
+        self.remain_lbl.setStyleSheet("color: #a1a1aa; font-family: Consolas, monospace; font-size: 10px; background: transparent;")
         prog_row.addWidget(self.elapsed_lbl)
         prog_row.addWidget(self.prog_slider, 1)
         prog_row.addWidget(self.remain_lbl)
         cl.addLayout(prog_row)
 
-        # Transport & mode row
+        # EXACT 9-icon row from screenshot: Vol · ••• · Shuffle · Prev · Play/Pause · Next · Repeat · Lyrics · Queue
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(4)
-        self.mode_cover_btn = QPushButton("▣")
-        self.mode_cover_btn.setFixedSize(24, 24)
-        self.mode_cover_btn.setToolTip("Режим обложки")
-        self.mode_cover_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #94a3b8; border: none; border-radius: 5px; font-size: 12px; }"
-            "QPushButton:hover { background: rgba(255,255,255,0.1); color: #ffffff; }"
-        )
-        self.mode_cover_btn.clicked.connect(lambda: self.set_mode("bar" if self._mode == "cover" else "cover"))
-        btn_row.addWidget(self.mode_cover_btn)
-        btn_row.addStretch(1)
-
-        self.prev_btn = TransportIconButton("prev", 26)
-        self.play_btn = TransportIconButton("play", 32)
-        self.next_btn = TransportIconButton("next", 26)
+        btn_row.setSpacing(2)
+        self.vol_btn = _AppleMiniIconBtn("volume", 26)
+        self.vol_btn.clicked.connect(self._open_volume_popup)
+        self.more_btn = _AppleMiniIconBtn("more", 26)
+        self.more_btn.clicked.connect(self._open_more_menu)
+        self.shuf_btn = _AppleMiniIconBtn("shuffle", 26)
+        self.shuf_btn.clicked.connect(host._toggle_shuffle)
+        self.prev_btn = _AppleMiniIconBtn("prev", 28)
         self.prev_btn.clicked.connect(host._prev_track)
+        self.play_btn = _AppleMiniIconBtn("play", 30)
         self.play_btn.clicked.connect(host._toggle_play)
+        self.next_btn = _AppleMiniIconBtn("next", 28)
         self.next_btn.clicked.connect(lambda: host._next_track(False))
-        btn_row.addWidget(self.prev_btn)
-        btn_row.addWidget(self.play_btn)
-        btn_row.addWidget(self.next_btn)
+        self.rep_btn = _AppleMiniIconBtn("repeat", 26)
+        self.rep_btn.clicked.connect(host._bump_repeat)
+        self.lyr_btn = _AppleMiniIconBtn("lyrics", 26)
+        self.lyr_btn.clicked.connect(lambda: self.set_mode("bar" if self._mode == "lyrics" else "lyrics"))
+        self.que_btn = _AppleMiniIconBtn("queue", 26)
+        self.que_btn.clicked.connect(lambda: self.set_mode("bar" if self._mode == "queue" else "queue"))
 
+        for w_btn in (self.vol_btn, self.more_btn):
+            btn_row.addWidget(w_btn)
         btn_row.addStretch(1)
-        self.mode_queue_btn = QPushButton("≡")
-        self.mode_queue_btn.setFixedSize(24, 24)
-        self.mode_queue_btn.setToolTip("Очередь / Плейлист")
-        self.mode_queue_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #94a3b8; border: none; border-radius: 5px; font-size: 14px; }"
-            "QPushButton:hover { background: rgba(255,255,255,0.1); color: #ffffff; }"
-        )
-        self.mode_queue_btn.clicked.connect(lambda: self.set_mode("bar" if self._mode == "queue" else "queue"))
-        btn_row.addWidget(self.mode_queue_btn)
+        for w_btn in (self.shuf_btn, self.prev_btn, self.play_btn, self.next_btn, self.rep_btn):
+            btn_row.addWidget(w_btn)
+        btn_row.addStretch(1)
+        for w_btn in (self.lyr_btn, self.que_btn):
+            btn_row.addWidget(w_btn)
         cl.addLayout(btn_row)
 
-        self.root.addWidget(self.ctrl_bar, 0)
+        self.card_lay.addWidget(self.ctrl_bar, 0)
         self.set_mode("cover")
 
     def set_mode(self, mode: str) -> None:
         self._mode = mode
+        self.lyr_btn.set_active(mode == "lyrics")
+        self.que_btn.set_active(mode == "queue")
         if mode == "bar":
+            self.expanded_panel.hide()
             self.cover_frame.hide()
-            self.queue_panel.hide()
             self.mini_thumb.show()
-            self.bar_restore_btn.show()
-            self.setFixedSize(360, 114)
+            self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            self.restore_btn.show()
+            self.ctrl_bar.setStyleSheet("QFrame { background: #121214; border: none; border-radius: 13px; }")
+            self.setFixedSize(348, 122)
+        elif mode == "lyrics":
+            self.cover_frame.hide()
+            self.expanded_panel.show()
+            self.lyrics_scroll.show()
+            self.lyrics_edit_btn.show()
+            self.mini_queue_list.hide()
+            self.mini_thumb.show()
+            self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            self.restore_btn.show()
+            self.ctrl_bar.setStyleSheet("QFrame { background: rgba(18,18,20,248); border-top: 1px solid rgba(255,255,255,0.08); border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }")
+            self.setFixedSize(312, 520)
+            self._rebuild_lyrics()
         elif mode == "queue":
             self.cover_frame.hide()
-            self.queue_panel.show()
+            self.expanded_panel.show()
+            self.lyrics_scroll.hide()
+            self.lyrics_edit_btn.hide()
+            self.mini_queue_list.show()
             self.mini_thumb.show()
-            self.bar_restore_btn.show()
-            self.setFixedSize(360, 390)
+            self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            self.restore_btn.show()
+            self.ctrl_bar.setStyleSheet("QFrame { background: rgba(18,18,20,248); border-top: 1px solid rgba(255,255,255,0.08); border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }")
+            self.setFixedSize(312, 460)
             self._rebuild_queue()
-        else:
-            self.queue_panel.hide()
+        else:  # "cover"
+            self.expanded_panel.hide()
             self.cover_frame.show()
             self.mini_thumb.hide()
-            self.bar_restore_btn.hide()
-            self.setFixedSize(268, 300)
-            self.top_bar.setGeometry(0, 0, self.width(), 36)
-            self.top_bar.raise_()
+            self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.restore_btn.show()
+            self.ctrl_bar.setStyleSheet(
+                "QFrame { background: rgba(24, 24, 28, 224); border-top-left-radius: 14px; border-top-right-radius: 14px; border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }"
+            )
+            self.setFixedSize(296, 296)
+            self.cover_top_bar.setGeometry(0, 0, self.width(), 34)
+            self.cover_top_bar.raise_()
         self._update_cover_pixmap()
+
+    def _open_volume_popup(self) -> None:
+        dlg = QDialog(self, Qt.WindowType.Popup)
+        dlg.setStyleSheet("QDialog { background: #18181b; border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; }")
+        lay = QHBoxLayout(dlg)
+        lay.setContentsMargins(10, 8, 10, 8)
+        sl = QSlider(Qt.Orientation.Horizontal)
+        sl.setRange(0, 100)
+        sl.setValue(self.host.vol_slider.value())
+        sl.setFixedWidth(120)
+        sl.valueChanged.connect(self.host.vol_slider.setValue)
+        lay.addWidget(sl)
+        dlg.adjustSize()
+        dlg.move(self.vol_btn.mapToGlobal(QPoint(0, -dlg.height() - 6)))
+        dlg.exec()
+
+    def _open_more_menu(self) -> None:
+        h = self.host
+        menu = QMenu(self)
+        act_open = QAction("Развернуть плеер", self)
+        menu.addAction(act_open)
+        rate_sub = menu.addMenu("Оценка трека (1–10)")
+        rate_acts = {}
+        for n in range(1, 11):
+            a = QAction(f"★ {n}", self)
+            rate_sub.addAction(a)
+            rate_acts[a] = n
+        act_pl = QAction("Добавить в Playlist", self)
+        act_lyr = QAction("Редактировать текст трека...", self)
+        menu.addAction(act_pl)
+        menu.addAction(act_lyr)
+        chosen = menu.exec(self.more_btn.mapToGlobal(QPoint(0, -10)))
+        if chosen is act_open:
+            self._restore_main()
+        elif chosen in rate_acts and h.current_playing_path:
+            h._on_current_rating_changed(rate_acts[chosen])
+        elif chosen is act_pl and h.current_playing_path:
+            h._add_tracks_to_queue([h.current_playing_path], -1)
+        elif chosen is act_lyr:
+            self._edit_lyrics_offline()
+
+    def _edit_lyrics_offline(self) -> None:
+        h = self.host
+        if not h.current_playing_path:
+            return
+        cur = h.lyrics_map.get(h.current_playing_path, "")
+        txt, ok = QInputDialog.getMultiLineText(self, "Текст трека (офлайн)", "Текст:", cur)
+        if ok:
+            h.lyrics_map[h.current_playing_path] = txt
+            h._save_state()
+            self._rebuild_lyrics()
+
+    def _rebuild_lyrics(self) -> None:
+        while self.lyrics_lines_lay.count():
+            it = self.lyrics_lines_lay.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        p = self.host.current_playing_path
+        raw = (self.host.lyrics_map.get(p, "") if p else "").strip()
+        if not raw:
+            lbl = QLabel("Текст пока не добавлен.\nНажмите «Редактировать текст» ниже,\nчтобы сохранить его офлайн.")
+            lbl.setStyleSheet("color: #71717a; font-size: 14px; font-weight: 500; background: transparent;")
+            self.lyrics_lines_lay.addWidget(lbl)
+            self.lyrics_lines_lay.addStretch(1)
+            return
+        lines = [ln for ln in raw.splitlines() if ln.strip()]
+        dur = max(1, self.host.player.duration())
+        pos = max(0, self.host.player.position())
+        active_idx = min(len(lines) - 1, int((pos / dur) * len(lines))) if lines else 0
+        for idx, line in enumerate(lines):
+            lbl = QLabel(line)
+            lbl.setWordWrap(True)
+            if idx == active_idx:
+                lbl.setStyleSheet("color: #FFFFFF; font-size: 20px; font-weight: 700; background: transparent;")
+            elif idx < active_idx:
+                lbl.setStyleSheet("color: rgba(255,255,255,0.42); font-size: 17px; font-weight: 600; background: transparent;")
+            else:
+                alpha = max(0.18, 0.48 - (idx - active_idx) * 0.08)
+                lbl.setStyleSheet(f"color: rgba(255,255,255,{alpha:.2f}); font-size: 17px; font-weight: 600; background: transparent;")
+            self.lyrics_lines_lay.addWidget(lbl)
+        self.lyrics_lines_lay.addStretch(1)
 
     def _on_seek(self, val: int) -> None:
         dur = self.host.player.duration()
@@ -3913,12 +4247,12 @@ class PiPCoverWindow(QDialog):
         pos = max(0, self.host.player.position())
         dur = max(0, self.host.player.duration())
         if dur > 0:
-            self.prog_slider.blockSignals(True)
             self.prog_slider.setValue(int(min(1000, pos * 1000 / dur)))
-            self.prog_slider.blockSignals(False)
             rem = max(0, dur - pos)
             self.elapsed_lbl.setText(f"{pos // 60000}:{(pos // 1000) % 60:02d}")
             self.remain_lbl.setText(f"-{rem // 60000}:{(rem // 1000) % 60:02d}")
+        if self._mode == "lyrics":
+            self._rebuild_lyrics()
 
     def _rebuild_queue(self) -> None:
         self.mini_queue_list.clear()
@@ -3941,8 +4275,8 @@ class PiPCoverWindow(QDialog):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self._mode == "cover":
-            self.top_bar.setGeometry(0, 0, self.width(), 36)
-            self.top_bar.raise_()
+            self.cover_top_bar.setGeometry(0, 0, self.width(), 34)
+            self.cover_top_bar.raise_()
         self._update_cover_pixmap()
 
     def mousePressEvent(self, event) -> None:
@@ -3969,21 +4303,13 @@ class PiPCoverWindow(QDialog):
 
     def _update_cover_pixmap(self) -> None:
         if self._cover_pm and not self._cover_pm.isNull():
-            sz = max(140, min(self.cover_frame.width() or self.width(), self.cover_frame.height() or 200))
+            sz = max(200, min(self.width(), self.height()))
             self.cover_lbl.setPixmap(
-                self._cover_pm.scaled(
-                    sz, sz,
-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
+                self._cover_pm.scaled(sz, sz, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
             )
             self.cover_lbl.setText("")
             self.mini_thumb.setPixmap(
-                self._cover_pm.scaled(
-                    40, 40,
-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
+                self._cover_pm.scaled(44, 44, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
             )
             self.mini_thumb.setText("")
         else:
@@ -3994,16 +4320,26 @@ class PiPCoverWindow(QDialog):
 
     def sync_from_host(self) -> None:
         h = self.host
-        self.title_lbl.setText(h.now_title.text())
-        self.sub_lbl.setText(h.now_artist.text())
+        meta = next((t for t in h.tracks if t.path == h.current_playing_path), None)
+        self.title_lbl.setText(meta.title if meta else h.now_title.text())
+        if meta:
+            sub = f"{meta.artist} — {meta.album}" if meta.album else meta.artist
+        else:
+            sub = h.now_artist.text()
+        self.sub_lbl.setText(sub)
         self._cover_pm = h.cover_cache.get(h.current_playing_path) if h.current_playing_path else None
         self._update_cover_pixmap()
         playing = h.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         self.play_btn.set_kind("pause" if playing else "play")
+        self.shuf_btn.set_active(h.shuffle_enabled)
+        self.rep_btn.set_badge("1" if h.repeat_target != 0 else "")
         cur_score = h.track_ratings.get(h.current_playing_path, 0) if h.current_playing_path else 0
         self.rating_btn.set_score(cur_score)
         if self._mode == "queue":
             self._rebuild_queue()
+        elif self._mode == "lyrics":
+            self._rebuild_lyrics()
+
 
 
 
@@ -4499,7 +4835,21 @@ class DopamineSpekWindow(QMainWindow):
         self.custom_sections: List[Dict[str, str]] = []
         self.tab_order: List[str] = ["tracks", "stats", "spek", "directcut", "playlists", "ratings", "listenlater", "settings"]
         self.sidebar_collapsed: bool = False
+        self.sidebar_filter: str = "all"  # "all" | "recent_added" | "recent_played"
+        self.grid_category: str = "tracks"  # "tracks" | "artists" | "albums"
         self.lyrics_map: Dict[str, str] = {}
+        self.custom_tags: Dict[str, List[str]] = {}
+        self.youtube_links: Dict[str, str] = {}
+        self.trash_enabled: bool = False
+        self.trash_items: List[Dict[str, str]] = []
+        self.listen_later_auto_remove: bool = False
+        self.stats_threshold_mode: str = "percent"  # "percent" | "seconds"
+        self.stats_threshold_value: int = 50
+        self.fft_size: int = 2048
+        self.max_analyze_seconds: int = 60
+        self.show_cutoff_line: bool = True
+        self.battle_of_year_enabled: bool = False
+        self.youtube_badges_enabled: bool = False
         self.active_tab: str = "tracks"
         self.cover_cache: Dict[str, QPixmap] = {}
         self.current_index = -1
@@ -4743,38 +5093,32 @@ class DopamineSpekWindow(QMainWindow):
         top_bar.setFixedHeight(48)
         top_bar.setStyleSheet("background-color: #14171F; border-bottom: 1px solid rgba(255,255,255,0.06);")
         tb = QHBoxLayout(top_bar)
-        tb.setContentsMargins(12, 0, 12, 0)
-        tb.setSpacing(8)
+        tb.setContentsMargins(10, 0, 12, 0)
+        tb.setSpacing(6)
 
         logo = QPushButton("d")
         logo.setObjectName("LogoBtn")
         logo.clicked.connect(lambda: self._switch_view("tracks"))
         tb.addWidget(logo)
 
+        # Small discreet toggle button to hide/show the left sidebar completely
+        self.sidebar_toggle_btn = QPushButton("‹")
+        self.sidebar_toggle_btn.setFixedSize(22, 26)
+        self.sidebar_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_toggle_btn.setToolTip("Скрыть / показать панель слева")
+        self.sidebar_toggle_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #64748b; border: 1px solid transparent; border-radius: 5px; font-size: 14px; font-weight: 600; padding: 0; }"
+            "QPushButton:hover { color: #e2e8f0; background: rgba(255,255,255,0.06); }"
+        )
+        self.sidebar_toggle_btn.clicked.connect(self._toggle_sidebar)
+        tb.addWidget(self.sidebar_toggle_btn)
+
         self.nav_bar = DraggableNavBar()
         self.nav_bar.tabClicked.connect(self._switch_view)
         self.nav_bar.tabOrderChanged.connect(self._on_tab_order_changed)
         self.nav_bar.addSectionClicked.connect(self._create_custom_section)
         self.nav_bar.tabContextMenu.connect(self._on_tab_context_menu)
-        tb.addWidget(self.nav_bar)
-
-        tb.addStretch()
-
-        self.search_input = QLineEdit()
-        self.search_input.setObjectName("SearchBox")
-        self.search_input.setPlaceholderText("Поиск по трекам, альбомам, исполнителям...")
-        self.search_input.textChanged.connect(self._refresh_table)
-        tb.addWidget(self.search_input)
-
-        self.search_scope_combo = QComboBox()
-        self.search_scope_combo.addItems(["Всё", "Название", "Исполнитель", "Альбом"])
-        self.search_scope_combo.setToolTip("Область поиска")
-        self.search_scope_combo.setStyleSheet(
-            "QComboBox { background: #0E1015; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; "
-            "padding: 4px 8px; color: #dbe2ec; min-width: 105px; }"
-        )
-        self.search_scope_combo.currentIndexChanged.connect(self._on_search_scope_changed)
-        tb.addWidget(self.search_scope_combo)
+        tb.addWidget(self.nav_bar, 1)
 
         add_folder_btn = QPushButton("+ Папка")
         add_folder_btn.setObjectName("BlueBtn")
@@ -4792,36 +5136,22 @@ class DopamineSpekWindow(QMainWindow):
         body_row.setContentsMargins(0, 0, 0, 0)
         body_row.setSpacing(0)
 
-        # Collapsible studio left sidebar
+        # Minimal left sidebar: ONLY Recently Added & Recently Played (can be completely hidden)
         self.sidebar = QFrame()
-        self.sidebar.setFixedWidth(186)
+        self.sidebar.setFixedWidth(188)
         self.sidebar.setStyleSheet("QFrame { background-color: #10131A; border-right: 1px solid rgba(255,255,255,0.06); }")
         sbl = QVBoxLayout(self.sidebar)
-        sbl.setContentsMargins(8, 10, 8, 10)
+        sbl.setContentsMargins(8, 12, 8, 12)
         sbl.setSpacing(4)
-        self.sidebar_btns: Dict[str, Tuple[QPushButton, str, str]] = {}
-        sb_items = [
-            ("tracks", "♪", "Треки"),
-            ("stats", "◔", "Статистика"),
-            ("spek", "∿", "Spek"),
-            ("directcut", "✂", "DirectCut"),
-            ("playlists", "≡", "Плейлисты"),
-            ("ratings", "★", "Оценки"),
-            ("listenlater", "◷", "Послушать позже"),
-            ("settings", "⚙", "Настройки"),
-        ]
-        for key, ico, lbl in sb_items:
-            sb = QPushButton(f"{ico}   {lbl}")
+        self.sidebar_btns: Dict[str, QPushButton] = {}
+        for f_key, f_lbl in [("recent_added", "Недавно добавленные"), ("recent_played", "Недавно прослушанные")]:
+            sb = QPushButton(f_lbl)
             sb.setObjectName("SidebarItem")
             sb.setCursor(Qt.CursorShape.PointingHandCursor)
-            sb.clicked.connect(lambda _=False, k=key: self._switch_view(k))
-            self.sidebar_btns[key] = (sb, ico, lbl)
+            sb.clicked.connect(lambda _=False, fk=f_key: self._set_sidebar_filter(fk))
+            self.sidebar_btns[f_key] = sb
             sbl.addWidget(sb)
         sbl.addStretch(1)
-        self.sidebar_toggle_btn = QPushButton("‹ Свернуть")
-        self.sidebar_toggle_btn.setObjectName("SidebarItem")
-        self.sidebar_toggle_btn.clicked.connect(self._toggle_sidebar)
-        sbl.addWidget(self.sidebar_toggle_btn)
         body_row.addWidget(self.sidebar)
 
         self.tracks_panel = self._create_tracks_panel()
@@ -4835,6 +5165,7 @@ class DopamineSpekWindow(QMainWindow):
         self.listenlater_panel = self._create_listenlater_panel()
         self.album_panel = self._create_album_panel()
         self.stats_panel = StatsPanel(self)
+        self.trash_panel = self._create_trash_panel()
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self.tracks_panel)       # 0
@@ -4846,6 +5177,7 @@ class DopamineSpekWindow(QMainWindow):
         self.stack.addWidget(self.listenlater_panel)  # 6
         self.stack.addWidget(self.album_panel)        # 7
         self.stack.addWidget(self.stats_panel)        # 8
+        self.stack.addWidget(self.trash_panel)        # 9
         body_row.addWidget(self.stack, 1)
         main_layout.addLayout(body_row, 1)
 
@@ -4856,7 +5188,7 @@ class DopamineSpekWindow(QMainWindow):
         main_layout.addWidget(self.seek_slider)
 
         bottom = QFrame()
-        bottom.setFixedHeight(68)
+        bottom.setFixedHeight(64)
         bottom.setStyleSheet("background-color: #14171F; border-top: 1px solid rgba(255,255,255,0.06);")
         bl = QHBoxLayout(bottom)
         bl.setContentsMargins(14, 4, 14, 8)
@@ -4870,7 +5202,7 @@ class DopamineSpekWindow(QMainWindow):
         ll.setSpacing(12)
 
         self.now_cover = QLabel()
-        self.now_cover.setFixedSize(46, 46)
+        self.now_cover.setFixedSize(44, 44)
         self.now_cover.setStyleSheet("background: #1a1f27; border-radius: 8px;")
         ll.addWidget(self.now_cover)
 
@@ -4880,11 +5212,8 @@ class DopamineSpekWindow(QMainWindow):
         self.now_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #f8fafc;")
         self.now_artist = QLabel("Добавьте папку или аудиофайлы")
         self.now_artist.setStyleSheet("font-size: 11.5px; color: #8b95a5;")
-        self.now_tech_badge = QLabel("PyQt6 · 32-bit Float · Direct")
-        self.now_tech_badge.setStyleSheet("font-size: 10px; font-family: Consolas, monospace; color: #64748b;")
         title_col.addWidget(self.now_title)
         title_col.addWidget(self.now_artist)
-        title_col.addWidget(self.now_tech_badge)
         ll.addLayout(title_col, 1)
 
         self.rating_btn = RatingButton(0, "", 42, 28)
@@ -4893,7 +5222,7 @@ class DopamineSpekWindow(QMainWindow):
         ll.addWidget(self.rating_btn)
         bl.addWidget(left_zone, 1)
 
-        # Center transport controls: explicit separate Sequential (По порядку) and Shuffle (Вразброс)
+        # Center transport controls: single toggle button switches between Down Arrow (↓ sequential) and Shuffle
         ctrl = QHBoxLayout()
         ctrl.setSpacing(6)
         self.repeat_off_btn = TransportIconButton("repeat_off", 32)
@@ -4903,19 +5232,16 @@ class DopamineSpekWindow(QMainWindow):
         self.prev_btn = TransportIconButton("prev", 32)
         self.play_btn = TransportIconButton("play", 38)
         self.next_btn = TransportIconButton("next", 32)
-        self.seq_btn = TransportIconButton("sequential", 32)
-        self.seq_btn.setToolTip("По порядку (в Playlist всегда строго сверху вниз)")
-        self.seq_btn.set_active(not self.shuffle_enabled)
-        self.shuffle_btn = TransportIconButton("shuffle", 32)
-        self.shuffle_btn.setToolTip("Вразброс (Shuffle) — не влияет на очередь Playlist")
+        self.order_btn = TransportIconButton("shuffle" if self.shuffle_enabled else "sequential", 32)
+        self.order_btn.setToolTip("Вразброс (Shuffle) / По порядку (↓)")
+        self.order_btn.set_active(True)
         self.repeat_off_btn.clicked.connect(self._disable_repeat)
         self.repeat_btn.clicked.connect(self._bump_repeat)
         self.prev_btn.clicked.connect(self._prev_track)
         self.play_btn.clicked.connect(self._toggle_play)
         self.next_btn.clicked.connect(self._next_track)
-        self.seq_btn.clicked.connect(self._set_sequential_mode)
-        self.shuffle_btn.clicked.connect(self._set_shuffle_mode)
-        for b in [self.repeat_off_btn, self.repeat_btn, self.prev_btn, self.play_btn, self.next_btn, self.seq_btn, self.shuffle_btn]:
+        self.order_btn.clicked.connect(self._toggle_shuffle)
+        for b in [self.repeat_off_btn, self.repeat_btn, self.prev_btn, self.play_btn, self.next_btn, self.order_btn]:
             ctrl.addWidget(b)
         bl.addLayout(ctrl, 0)
         self._update_repeat_buttons()
@@ -4993,14 +5319,46 @@ class DopamineSpekWindow(QMainWindow):
         ll.setContentsMargins(14, 12, 12, 8)
         ll.setSpacing(10)
 
+        # Dedicated ALWAYS-VISIBLE Search bar row (Title / Artist / Album / Custom Tags)
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
+        self.search_input = QLineEdit()
+        self.search_input.setObjectName("SearchBox")
+        self.search_input.setMinimumWidth(220)
+        self.search_input.setPlaceholderText("Поиск по названию, исполнителю, альбому или своим тегам...")
+        self.search_input.textChanged.connect(self._refresh_table)
+        search_row.addWidget(self.search_input, 1)
+
+        self.search_scope_combo = QComboBox()
+        self.search_scope_combo.addItems(["Всё", "Название", "Исполнитель", "Альбом", "Теги"])
+        self.search_scope_combo.setToolTip("Область поиска")
+        self.search_scope_combo.setStyleSheet(
+            "QComboBox { background: #14171F; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; "
+            "padding: 4px 10px; color: #dbe2ec; min-width: 118px; }"
+        )
+        self.search_scope_combo.currentIndexChanged.connect(self._on_search_scope_changed)
+        search_row.addWidget(self.search_scope_combo)
+        ll.addLayout(search_row)
+
         toolbar = QHBoxLayout()
         self.count_label = QLabel("0 Треков")
-        self.count_label.setStyleSheet("font-size: 14px; font-weight: 600; color: #dce3ed;")
+        self.count_label.setStyleSheet("font-size: 13.5px; font-weight: 600; color: #dce3ed;")
         toolbar.addWidget(self.count_label)
 
         self.section_path_lbl = QLabel("")
-        self.section_path_lbl.setStyleSheet("color: #6d798b; font-size: 12px; margin-left: 8px;")
+        self.section_path_lbl.setStyleSheet("color: #6d798b; font-size: 12px; margin-left: 6px;")
         toolbar.addWidget(self.section_path_lbl)
+
+        # Category switcher: Треки / Исполнители / Альбомы
+        self.cat_btns: Dict[str, QPushButton] = {}
+        for ck, clbl in [("tracks", "Треки"), ("artists", "Исполнители"), ("albums", "Альбомы")]:
+            cb = QPushButton(clbl)
+            cb.setObjectName("ScaleBtn")
+            cb.setProperty("active", ck == self.grid_category)
+            cb.clicked.connect(lambda _=False, k=ck: self._set_grid_category(k))
+            self.cat_btns[ck] = cb
+            toolbar.addWidget(cb)
+
         toolbar.addStretch()
 
         scale_lbl = QLabel("Масштаб:")
@@ -5019,7 +5377,7 @@ class DopamineSpekWindow(QMainWindow):
         self.sort_combo = QComboBox()
         self.sort_combo.addItems(["Своя сортировка", "По названию (А–Я)", "По исполнителю", "По качеству", "По размеру"])
         self.sort_combo.setCurrentIndex(1)
-        self.sort_combo.setStyleSheet("background: #161a20; border: 1px solid #262c36; padding: 5px 10px;")
+        self.sort_combo.setStyleSheet("background: #14171F; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 5px 10px;")
         self.sort_combo.currentIndexChanged.connect(self._refresh_table)
         toolbar.addWidget(self.sort_combo)
         ll.addLayout(toolbar)
@@ -5040,6 +5398,18 @@ class DopamineSpekWindow(QMainWindow):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
         ll.addWidget(self.table, 1)
+
+        # Cards view for Исполнители / Альбомы
+        self.cat_scroll = QScrollArea()
+        self.cat_scroll.setWidgetResizable(True)
+        self.cat_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        self.cat_container = QWidget()
+        self.cat_grid = QGridLayout(self.cat_container)
+        self.cat_grid.setContentsMargins(2, 4, 2, 8)
+        self.cat_grid.setSpacing(12)
+        self.cat_scroll.setWidget(self.cat_container)
+        self.cat_scroll.hide()
+        ll.addWidget(self.cat_scroll, 1)
 
         footer = QHBoxLayout()
         self.summary_size = QLabel("0 MB")
@@ -5145,99 +5515,221 @@ class DopamineSpekWindow(QMainWindow):
         lay.addWidget(self.saved_playlists_list, 1)
         return w
 
-    def _create_settings_panel(self) -> QWidget:
+    def _create_trash_panel(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(24, 20, 24, 20)
-        lay.setSpacing(14)
-        title = QLabel("Настройки библиотеки и звука")
-        title.setStyleSheet("font-size: 20px; font-weight: 600;")
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(12)
+        hdr = QHBoxLayout()
+        t = QLabel("Корзина (удалённые треки)")
+        t.setStyleSheet("font-size: 20px; font-weight: 600; color: #f8fafc;")
+        hdr.addWidget(t)
+        hdr.addStretch(1)
+        clr = QPushButton("Очистить корзину")
+        clr.setObjectName("DarkBtn")
+        clr.clicked.connect(lambda: (self.trash_items.clear(), self._save_state(), self._refresh_trash_panel()))
+        hdr.addWidget(clr)
+        lay.addLayout(hdr)
+        self.trash_scroll = QScrollArea()
+        self.trash_scroll.setWidgetResizable(True)
+        self.trash_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        self.trash_container = QWidget()
+        self.trash_layout = QVBoxLayout(self.trash_container)
+        self.trash_layout.setContentsMargins(0, 0, 4, 0)
+        self.trash_layout.setSpacing(8)
+        self.trash_scroll.setWidget(self.trash_container)
+        lay.addWidget(self.trash_scroll, 1)
+        return w
+
+    def _refresh_trash_panel(self) -> None:
+        self._clear_layout(self.trash_layout)
+        if not self.trash_items:
+            lbl = QLabel("Корзина пуста.")
+            lbl.setStyleSheet("color: #64748b; padding: 24px; font-size: 13px;")
+            self.trash_layout.addWidget(lbl)
+            self.trash_layout.addStretch(1)
+            return
+        for entry in list(self.trash_items):
+            card = QFrame()
+            card.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 10px; }")
+            cl = QHBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            info = QLabel(f"<b>{entry.get('title', '')}</b> — {entry.get('artist', '')}")
+            info.setStyleSheet("color: #e2e8f0; border: none;")
+            cl.addWidget(info, 1)
+            rb = QPushButton("Восстановить")
+            rb.setObjectName("BlueBtn")
+            p = entry.get("path", "")
+            rb.clicked.connect(lambda _=False, path=p: self._restore_from_trash(path))
+            db = QPushButton("Удалить")
+            db.setObjectName("DarkBtn")
+            db.clicked.connect(lambda _=False, path=p: (setattr(self, "trash_items", [x for x in self.trash_items if x.get("path") != path]), self._save_state(), self._refresh_trash_panel()))
+            cl.addWidget(rb)
+            cl.addWidget(db)
+            self.trash_layout.addWidget(card)
+        self.trash_layout.addStretch(1)
+
+    def _restore_from_trash(self, path: str) -> None:
+        self.trash_items = [x for x in self.trash_items if x.get("path") != path]
+        if path and os.path.exists(path) and not any(t.path == path for t in self.tracks):
+            self.tracks.append(read_track_meta(path))
+        self._save_state()
+        self._refresh_trash_panel()
+        self._refresh_table()
+
+    def _create_settings_panel(self) -> QWidget:
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { border: none; background: #0B0D10; }")
+        w = QWidget()
+        w.setStyleSheet("background: #0B0D10;")
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(24, 20, 24, 24)
+        lay.setSpacing(12)
+        scroll.setWidget(w)
+        outer_lay.addWidget(scroll)
+
+        title = QLabel("Настройки библиотеки и анализатора")
+        title.setStyleSheet("font-size: 20px; font-weight: 700; color: #f8fafc;")
         lay.addWidget(title)
+        sub = QLabel("Воспроизведение и анализ спектра выполняются локально на компьютере.")
+        sub.setStyleSheet("color: #8b95a5; font-size: 12px;")
+        lay.addWidget(sub)
 
-        # Volume normalizer box — strictly ONE clean checkbox (no dB slider clutter)
-        norm_box = QFrame()
-        norm_box.setStyleSheet("QFrame { background: #12161e; border: 1px solid #202734; border-radius: 6px; }")
-        nl = QVBoxLayout(norm_box)
-        nl.setContentsMargins(14, 12, 14, 12)
-        nl.setSpacing(8)
-        self.norm_checkbox = QCheckBox("Нормализатор громкости (выравнивает тихие и громкие треки)")
-        self.norm_checkbox.setStyleSheet("font-size: 13px; font-weight: 600; color: #eef1f5;")
+        def make_card(head_txt: str, desc_txt: str = "") -> Tuple[QFrame, QVBoxLayout]:
+            f = QFrame()
+            f.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 10px; }")
+            fl = QVBoxLayout(f)
+            fl.setContentsMargins(14, 12, 14, 12)
+            fl.setSpacing(5)
+            hl = QLabel(head_txt)
+            hl.setStyleSheet("font-size: 13px; font-weight: 600; color: #eef1f5; border: none;")
+            fl.addWidget(hl)
+            if desc_txt:
+                dl = QLabel(desc_txt)
+                dl.setWordWrap(True)
+                dl.setStyleSheet("font-size: 11.5px; color: #8b95a5; border: none;")
+                fl.addWidget(dl)
+            return f, fl
+
+        # Playback & Library toggles
+        pb_card, pbl = make_card("Воспроизведение и библиотека")
+        self.norm_checkbox = QCheckBox("Нормализатор громкости — автоматически выравнивает тихие и громкие треки")
+        self.norm_checkbox.setStyleSheet("color: #e2e8f0; border: none;")
         self.norm_checkbox.toggled.connect(self._on_normalizer_toggled)
-        nl.addWidget(self.norm_checkbox)
+        pbl.addWidget(self.norm_checkbox)
 
-        self.album_chain_checkbox = QCheckBox("Цепочка альбомов (Album Chain — авто-переход к следующему альбому)")
-        self.album_chain_checkbox.setStyleSheet("font-size: 13px; color: #dce3ed;")
+        self.album_chain_checkbox = QCheckBox("Цепочка альбомов (Album Chain) — авто-переход к следующему альбому")
+        self.album_chain_checkbox.setStyleSheet("color: #e2e8f0; border: none;")
         self.album_chain_checkbox.toggled.connect(self._on_album_chain_toggled)
-        nl.addWidget(self.album_chain_checkbox)
-        lay.addWidget(norm_box)
+        pbl.addWidget(self.album_chain_checkbox)
 
-        # Output device selector (Smart Output Guard + Safe Device Volume Memory)
-        dev_box = QFrame()
-        dev_box.setStyleSheet("QFrame { background: #12161e; border: 1px solid #202734; border-radius: 6px; }")
-        dvl = QHBoxLayout(dev_box)
-        dvl.setContentsMargins(14, 12, 14, 12)
-        dv_lbl = QLabel("Устройство вывода звука (авто-пауза при смене):")
-        dv_lbl.setStyleSheet("font-size: 13px; font-weight: 600; color: #eef1f5;")
+        self.ll_autoremove_checkbox = QCheckBox("Убирать из «Послушать позже» при 100% прослушивании")
+        self.ll_autoremove_checkbox.setStyleSheet("color: #e2e8f0; border: none;")
+        self.ll_autoremove_checkbox.toggled.connect(lambda c: (setattr(self, "listen_later_auto_remove", c), self._save_state()))
+        pbl.addWidget(self.ll_autoremove_checkbox)
+
+        self.trash_checkbox = QCheckBox("Внутренняя корзина — удалённые треки попадают во вкладку «Корзина»")
+        self.trash_checkbox.setStyleSheet("color: #e2e8f0; border: none;")
+        self.trash_checkbox.toggled.connect(lambda c: (setattr(self, "trash_enabled", c), self._save_state(), self._rebuild_nav()))
+        pbl.addWidget(self.trash_checkbox)
+
+        self.battle_checkbox = QCheckBox("Турнир «Битва года» в Статистике")
+        self.battle_checkbox.setStyleSheet("color: #e2e8f0; border: none;")
+        self.battle_checkbox.toggled.connect(lambda c: (setattr(self, "battle_of_year_enabled", c), self._save_state()))
+        pbl.addWidget(self.battle_checkbox)
+
+        self.yt_badges_checkbox = QCheckBox("Значок YouTube рядом с названием трека (по умолчанию выключено, 0% нагрузки)")
+        self.yt_badges_checkbox.setStyleSheet("color: #e2e8f0; border: none;")
+        self.yt_badges_checkbox.toggled.connect(lambda c: (setattr(self, "youtube_badges_enabled", c), self._save_state(), self._refresh_table()))
+        pbl.addWidget(self.yt_badges_checkbox)
+        lay.addWidget(pb_card)
+
+        # Stats threshold
+        thr_card, thrl = make_card("Порог засчитывания прослушивания", "Сколько нужно прослушать трек, чтобы он попал в статистику и прогресс альбома (меньше = SKIP).")
+        thr_row = QHBoxLayout()
+        self.thr_mode_combo = QComboBox()
+        self.thr_mode_combo.addItems(["% от трека", "Секунды"])
+        self.thr_mode_combo.setStyleSheet("background: #0E1015; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 4px 8px; color: #e2e8f0;")
+        self.thr_mode_combo.currentIndexChanged.connect(lambda idx: (setattr(self, "stats_threshold_mode", "seconds" if idx == 1 else "percent"), self._save_state()))
+        self.thr_val_spin = QSpinBox()
+        self.thr_val_spin.setRange(1, 600)
+        self.thr_val_spin.setValue(self.stats_threshold_value)
+        self.thr_val_spin.setStyleSheet("background: #0E1015; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 4px 8px; color: #e2e8f0; min-width: 80px;")
+        self.thr_val_spin.valueChanged.connect(lambda v: (setattr(self, "stats_threshold_value", int(v)), self._save_state()))
+        thr_row.addWidget(self.thr_mode_combo)
+        thr_row.addWidget(self.thr_val_spin)
+        thr_row.addStretch(1)
+        thrl.addLayout(thr_row)
+        lay.addWidget(thr_card)
+
+        # Spek Analyzer settings: FFT size, analysis duration, cutoff line
+        sp_card, spl = make_card("Анализатор спектра (Spek)", "4096 даёт более высокую точность по частотам, 2048 работает быстрее.")
+        sp_row = QHBoxLayout()
+        sp_row.addWidget(QLabel("Окно FFT:"))
+        self.fft_combo = QComboBox()
+        self.fft_combo.addItems(["2048", "4096"])
+        self.fft_combo.setStyleSheet("background: #0E1015; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 4px 10px; color: #e2e8f0;")
+        self.fft_combo.currentIndexChanged.connect(lambda idx: (setattr(self, "fft_size", 4096 if idx == 1 else 2048), self._save_state()))
+        sp_row.addWidget(self.fft_combo)
+        sp_row.addSpacing(12)
+        sp_row.addWidget(QLabel("Длительность анализа:"))
+        self.dur_combo = QComboBox()
+        self.dur_combo.addItems(["30 с", "60 с", "120 с"])
+        self.dur_combo.setStyleSheet("background: #0E1015; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 4px 10px; color: #e2e8f0;")
+        self.dur_combo.currentIndexChanged.connect(lambda idx: (setattr(self, "max_analyze_seconds", [30, 60, 120][max(0, min(2, idx))]), self._save_state()))
+        sp_row.addWidget(self.dur_combo)
+        sp_row.addStretch(1)
+        spl.addLayout(sp_row)
+        self.cutoff_checkbox = QCheckBox("Линия среза частот — показывать пунктирную границу cutoff")
+        self.cutoff_checkbox.setStyleSheet("color: #e2e8f0; border: none;")
+        self.cutoff_checkbox.toggled.connect(self._on_cutoff_toggled)
+        spl.addWidget(self.cutoff_checkbox)
+        lay.addWidget(sp_card)
+
+        # Output device selector
+        dev_card, dvl_v = make_card("Устройство вывода звука (авто-пауза при смене)")
         self.output_combo = QComboBox()
-        self.output_combo.setStyleSheet("background: #171c25; border: 1px solid #2a3342; padding: 5px 10px; min-width: 240px;")
+        self.output_combo.setStyleSheet("background: #0E1015; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 5px 10px; min-width: 240px;")
         self._populate_output_devices()
         self.output_combo.currentIndexChanged.connect(self._on_output_device_selected)
-        dvl.addWidget(dv_lbl)
-        dvl.addWidget(self.output_combo)
-        dvl.addStretch()
-        lay.addWidget(dev_box)
+        dvl_v.addWidget(self.output_combo)
+        lay.addWidget(dev_card)
 
         # DirectCut save mode box
-        dc_box = QFrame()
-        dc_box.setStyleSheet("QFrame { background: #12161e; border: 1px solid #202734; border-radius: 6px; }")
-        dl = QHBoxLayout(dc_box)
-        dl.setContentsMargins(14, 12, 14, 12)
-        dc_lbl = QLabel("Сохранение в DirectCut по умолчанию:")
-        dc_lbl.setStyleSheet("font-size: 13px; font-weight: 600; color: #eef1f5;")
+        dc_card, dcl_v = make_card("Сохранение в DirectCut", "Действие по умолчанию после нажатия «Вырезать тишину» или сохранения.")
         self.dc_save_combo = QComboBox()
         self.dc_save_combo.addItems(["Всегда спрашивать", "Заменять оригинальный файл", "Сохранять как копию"])
-        self.dc_save_combo.setStyleSheet("background: #171c25; border: 1px solid #2a3342; padding: 5px 10px; min-width: 220px;")
+        self.dc_save_combo.setStyleSheet("background: #0E1015; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 5px 10px; min-width: 240px;")
         self.dc_save_combo.currentIndexChanged.connect(self._on_dc_save_combo_changed)
-        dl.addWidget(dc_lbl)
-        dl.addWidget(self.dc_save_combo)
-        dl.addStretch()
-        lay.addWidget(dc_box)
+        dcl_v.addWidget(self.dc_save_combo)
+        lay.addWidget(dc_card)
 
         # ZIP Backup & Restore of player brain
-        bk_box = QFrame()
-        bk_box.setStyleSheet("QFrame { background: #12161e; border: 1px solid #202734; border-radius: 6px; }")
-        bkl = QHBoxLayout(bk_box)
-        bkl.setContentsMargins(14, 12, 14, 12)
-        bk_lbl = QLabel("Резервная копия (оценки, плейлисты, статистика SQLite):")
-        bk_lbl.setStyleSheet("font-size: 13px; font-weight: 600; color: #eef1f5;")
+        bk_card, bkl_v = make_card("Резервная копия «мозга» плеера", "Сохраняет оценки, историю, теги, плейлисты, статистику SQLite и настройки в один файл.")
+        bk_row = QHBoxLayout()
         btn_exp = QPushButton("Экспорт ZIP")
         btn_exp.setObjectName("BlueBtn")
         btn_exp.clicked.connect(self._export_zip_backup)
         btn_imp = QPushButton("Восстановить ZIP")
         btn_imp.setObjectName("DarkBtn")
         btn_imp.clicked.connect(self._import_zip_backup)
-        bkl.addWidget(bk_lbl)
-        bkl.addStretch()
-        bkl.addWidget(btn_exp)
-        bkl.addWidget(btn_imp)
-        lay.addWidget(bk_box)
-
-        info = QLabel(
-            "Движок звука: встроенный PyQt6 QtMultimedia (32-bit float pipeline, без VLC).\n"
-            "Сворачивание окна кнопкой «—» открывает квадратный мини-плеер с обложкой (PiP).\n"
-            "Анализатор Spek: NumPy FFT + встроенный imageio-ffmpeg.\n"
-            "Теги и обложки: запись через mutagen + поиск в MusicBrainz / Cover Art Archive."
-        )
-        info.setStyleSheet("color: #9ba5b4;")
-        lay.addWidget(info)
+        bk_row.addWidget(btn_exp)
+        bk_row.addWidget(btn_imp)
+        bk_row.addStretch(1)
+        bkl_v.addLayout(bk_row)
+        lay.addWidget(bk_card)
 
         clear_lib_btn = QPushButton("Очистить список треков")
         clear_lib_btn.setObjectName("DarkBtn")
         clear_lib_btn.setFixedWidth(220)
         clear_lib_btn.clicked.connect(self._clear_library)
         lay.addWidget(clear_lib_btn)
-        lay.addStretch()
-        return w
+        lay.addStretch(1)
+        return outer
 
     def _create_ratings_panel(self) -> QWidget:
         w = QWidget()
@@ -5360,9 +5852,11 @@ class DopamineSpekWindow(QMainWindow):
             "directcut": "DIRECTCUT",
             "playlists": "ПЛЕЙЛИСТЫ",
             "ratings": "ОЦЕНКИ",
-            "listenlater": "ПОСЛУШАТЬ ПОЗЖЕ",
+            "listenlater": "ПОЗЖЕ",
             "settings": "НАСТРОЙКИ",
         }
+        if self.trash_enabled:
+            labels["trash"] = "КОРЗИНА"
         for sec in self.custom_sections:
             labels[sec["id"]] = sec["name"]
         return labels
@@ -5431,11 +5925,34 @@ class DopamineSpekWindow(QMainWindow):
 
     def _toggle_sidebar(self) -> None:
         self.sidebar_collapsed = not self.sidebar_collapsed
-        self.sidebar.setFixedWidth(54 if self.sidebar_collapsed else 186)
-        for key, (btn, ico, lbl) in self.sidebar_btns.items():
-            btn.setText(ico if self.sidebar_collapsed else f"{ico}   {lbl}")
-            btn.setToolTip(lbl if self.sidebar_collapsed else "")
-        self.sidebar_toggle_btn.setText("›" if self.sidebar_collapsed else "‹ Свернуть")
+        self.sidebar.setVisible(not self.sidebar_collapsed)
+        self.sidebar_toggle_btn.setText("›" if self.sidebar_collapsed else "‹")
+        self._save_state()
+
+    def _set_sidebar_filter(self, f_key: str) -> None:
+        self.sidebar_filter = "all" if self.sidebar_filter == f_key else f_key
+        for k, b in self.sidebar_btns.items():
+            b.setProperty("active", k == self.sidebar_filter)
+            b.style().unpolish(b)
+            b.style().polish(b)
+        if self.active_tab != "tracks":
+            self._switch_view("tracks")
+        else:
+            self._refresh_table()
+
+    def _set_grid_category(self, cat: str) -> None:
+        self.grid_category = cat
+        for k, b in getattr(self, "cat_btns", {}).items():
+            b.setProperty("active", k == cat)
+            b.style().unpolish(b)
+            b.style().polish(b)
+        self._refresh_table()
+
+    def _on_cutoff_toggled(self, checked: bool) -> None:
+        self.show_cutoff_line = checked
+        if hasattr(self, "spectrum_widget"):
+            self.spectrum_widget.show_cutoff = checked
+            self.spectrum_widget.update()
         self._save_state()
 
     def _save_current_lyrics(self) -> None:
@@ -5447,10 +5964,6 @@ class DopamineSpekWindow(QMainWindow):
     def _switch_view(self, key: str) -> None:
         self.active_tab = key
         self.nav_bar.set_active(key)
-        for k, (sb, _i, _l) in getattr(self, "sidebar_btns", {}).items():
-            sb.setProperty("active", k == key)
-            sb.style().unpolish(sb)
-            sb.style().polish(sb)
 
         if key != "directcut":
             self.directcut_panel.stop_preview()
@@ -5461,6 +5974,9 @@ class DopamineSpekWindow(QMainWindow):
         elif key == "stats":
             self.stats_panel.refresh()
             self.stack.setCurrentIndex(8)
+        elif key == "trash":
+            self._refresh_trash_panel()
+            self.stack.setCurrentIndex(9)
         elif key == "spek":
             self.stack.setCurrentIndex(1)
         elif key == "directcut":
@@ -5547,70 +6063,105 @@ class DopamineSpekWindow(QMainWindow):
     def _paths_for_rows(self, rows: List[int]) -> List[str]:
         return [self.filtered_tracks[r].path for r in rows if 0 <= r < len(self.filtered_tracks)]
 
+    def _is_in_listen_later(self, t: TrackMeta) -> bool:
+        alb_key = make_album_key(t.album_artist or t.artist, t.album)
+        tk = f"track::{t.path}"
+        return any(e.get("key") in (alb_key, tk) for e in self.listen_later)
+
     def _refresh_table(self) -> None:
         sec = self._find_custom_section(self.active_tab)
         if sec is not None:
             pool = [t for t in self.tracks if is_path_in_folder(t.path, sec["folder"])]
             self.section_path_lbl.setText(sec["folder"])
         else:
-            pool = list(self.tracks)
+            # Strict Listen Later isolation: tracks/albums in Listen Later stay ONLY in Listen Later!
+            pool = [t for t in self.tracks if not self._is_in_listen_later(t)]
             self.section_path_lbl.setText("")
+
+        # Sidebar filter: Recently Added / Recently Played
+        if self.sidebar_filter == "recent_added":
+            pool = sorted(pool, key=lambda x: os.path.getctime(x.path) if os.path.exists(x.path) else 0, reverse=True)
+            self.section_path_lbl.setText("Недавно добавленные")
+        elif self.sidebar_filter == "recent_played":
+            played_ts: Dict[str, int] = {}
+            try:
+                conn = sqlite3.connect(str(self._stats_db_path))
+                for tp, ts in conn.execute("SELECT track_path, MAX(played_at) FROM play_events GROUP BY track_path"):
+                    played_ts[tp] = int(ts or 0)
+                conn.close()
+            except Exception:
+                pass
+            pool = sorted([t for t in pool if t.path in played_ts], key=lambda x: played_ts.get(x.path, 0), reverse=True)
+            self.section_path_lbl.setText("Недавно прослушанные")
 
         q = self.search_input.text().strip().lower()
         scope = self.search_scope
         def matches(t: TrackMeta) -> bool:
             if not q:
                 return True
+            user_tags = " ".join(self.custom_tags.get(t.path, [])).lower()
             if scope == "title":
                 return q in t.title.lower()
             if scope == "artist":
                 return q in t.artist.lower()
             if scope == "album":
                 return q in t.album.lower()
-            return q in t.title.lower() or q in t.artist.lower() or q in t.album.lower()
+            if scope == "tags":
+                return q in user_tags or q in (t.genre or "").lower()
+            return q in t.title.lower() or q in t.artist.lower() or q in t.album.lower() or q in user_tags or q in (t.genre or "").lower()
+
         items = [t for t in pool if matches(t)]
-        sort_idx = self.sort_combo.currentIndex()
-        self.table.allow_internal_reorder = (sort_idx == 0)
-        if sort_idx == 0:
-            order = self.custom_orders.get(self.active_tab, [])
-            if order:
-                idx_map = {p: i for i, p in enumerate(order)}
-                items.sort(key=lambda x: idx_map.get(x.path, 10**9))
-        elif sort_idx == 1:
-            items.sort(key=lambda x: x.title.lower())
-        elif sort_idx == 2:
-            items.sort(key=lambda x: x.artist.lower())
-        elif sort_idx == 3:
-            items.sort(key=lambda x: x.bitrate_kbps, reverse=True)
-        elif sort_idx == 4:
-            items.sort(key=lambda x: x.size_bytes, reverse=True)
+        if self.sidebar_filter == "all":
+            sort_idx = self.sort_combo.currentIndex()
+            self.table.allow_internal_reorder = (sort_idx == 0 and self.grid_category == "tracks")
+            if sort_idx == 0:
+                order = self.custom_orders.get(self.active_tab, [])
+                if order:
+                    idx_map = {p: i for i, p in enumerate(order)}
+                    items.sort(key=lambda x: idx_map.get(x.path, 10**9))
+            elif sort_idx == 1:
+                items.sort(key=lambda x: x.title.lower())
+            elif sort_idx == 2:
+                items.sort(key=lambda x: x.artist.lower())
+            elif sort_idx == 3:
+                items.sort(key=lambda x: x.bitrate_kbps, reverse=True)
+            elif sort_idx == 4:
+                items.sort(key=lambda x: x.size_bytes, reverse=True)
 
         self.filtered_tracks = items
+        total_bytes = sum(t.size_bytes for t in items)
+        total_sec = sum(t.duration_sec for t in items)
+        self.summary_size.setText(format_size_bytes(total_bytes))
+        self.summary_time.setText(f"{max(0, round(total_sec / 60))} min")
+
+        if self.grid_category in ("artists", "albums"):
+            self.table.hide()
+            self.cat_scroll.show()
+            self._rebuild_category_cards(items)
+            return
+
+        self.cat_scroll.hide()
+        self.table.show()
         row_h = {"small": 40, "medium": 62, "large": 86}[self.scale_mode]
         icon_sz = {"small": 28, "medium": 48, "large": 72}[self.scale_mode]
-
         self.table.setRowCount(len(items))
         self.table.setIconSize(QSize(icon_sz, icon_sz))
-        total_bytes = 0
-        total_sec = 0.0
 
         for r, t in enumerate(items):
             self.table.setRowHeight(r, row_h)
-            total_bytes += t.size_bytes
-            total_sec += t.duration_sec
-
             if t.path not in self.cover_cache:
                 self.cover_cache[t.path] = extract_cover_pixmap(t.path, 76)
-            title_item = QTableWidgetItem(f"  {t.title}")
+            yt_mark = "  [▶ YT]" if (self.youtube_badges_enabled and self.youtube_links.get(t.path)) else ""
+            u_tags = self.custom_tags.get(t.path, [])
+            tag_mark = ("  " + " ".join(f"#{tg}" for tg in u_tags[:2])) if u_tags else ""
+            title_item = QTableWidgetItem(f"  {t.title}{yt_mark}{tag_mark}")
             title_item.setIcon(QIcon(self.cover_cache[t.path]))
-
             artist_item = QTableWidgetItem(t.artist)
             qual_str = f"{t.fmt} {t.bitrate_kbps}k" if t.bitrate_kbps else t.fmt
             qual_item = QTableWidgetItem(qual_str)
             size_item = QTableWidgetItem(format_size_bytes(t.size_bytes))
             dur_item = QTableWidgetItem(format_time_sec(t.duration_sec))
             dur_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
             self.table.setItem(r, 0, title_item)
             self.table.setItem(r, 1, artist_item)
             self.table.setItem(r, 2, qual_item)
@@ -5618,8 +6169,77 @@ class DopamineSpekWindow(QMainWindow):
             self.table.setItem(r, 4, dur_item)
 
         self.count_label.setText(f"{len(items)} Треков")
-        self.summary_size.setText(format_size_bytes(total_bytes))
-        self.summary_time.setText(f"{max(0, round(total_sec / 60))} min")
+
+    def _rebuild_category_cards(self, items: List[TrackMeta]) -> None:
+        while self.cat_grid.count():
+            it = self.cat_grid.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        cols = 4 if self.scale_mode == "large" else (5 if self.scale_mode == "medium" else 6)
+        if self.grid_category == "artists":
+            groups: Dict[str, List[TrackMeta]] = {}
+            for t in items:
+                k = t.artist or "Неизвестный исполнитель"
+                groups.setdefault(k, []).append(t)
+            names = sorted(groups.keys(), key=str.lower)
+            self.count_label.setText(f"{len(names)} Исполнителей")
+            for idx, name in enumerate(names):
+                g_tr = groups[name]
+                card = QFrame()
+                card.setCursor(Qt.CursorShape.PointingHandCursor)
+                card.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; } QFrame:hover { border-color: #2979FF; }")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(10, 12, 10, 10)
+                cl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                cov = QLabel()
+                cov.setFixedSize(96, 96)
+                cov.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                pm = self.cover_cache.get(g_tr[0].path) or extract_cover_pixmap(g_tr[0].path, 96)
+                cov.setPixmap(pm.scaled(96, 96, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
+                cov.setStyleSheet("border-radius: 48px; background: #1c202a;")
+                cl.addWidget(cov)
+                nl = QLabel(name)
+                nl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                nl.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #f8fafc; border: none;")
+                sub = QLabel(f"{len(g_tr)} трек.")
+                sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                sub.setStyleSheet("font-size: 11px; color: #94a3b8; border: none;")
+                cl.addWidget(nl)
+                cl.addWidget(sub)
+                card.mousePressEvent = lambda _e, n=name: (self.search_scope_combo.setCurrentIndex(2), self.search_input.setText(n), self._set_grid_category("tracks"))
+                self.cat_grid.addWidget(card, idx // cols, idx % cols)
+        else:
+            alb_groups: Dict[str, List[TrackMeta]] = {}
+            for t in items:
+                k = make_album_key(t.album_artist or t.artist, t.album)
+                alb_groups.setdefault(k, []).append(t)
+            keys = sorted(alb_groups.keys(), key=lambda k: (alb_groups[k][0].album or "").lower())
+            self.count_label.setText(f"{len(keys)} Альбомов")
+            for idx, k in enumerate(keys):
+                g_tr = alb_groups[k]
+                t0 = g_tr[0]
+                card = QFrame()
+                card.setCursor(Qt.CursorShape.PointingHandCursor)
+                card.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; } QFrame:hover { border-color: #2979FF; }")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(10, 10, 10, 10)
+                cov = QLabel()
+                cov.setFixedSize(128, 128)
+                cov.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                pm = self.cover_cache.get(t0.path) or extract_cover_pixmap(t0.path, 128)
+                cov.setPixmap(pm.scaled(128, 128, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
+                cov.setStyleSheet("border-radius: 10px; background: #1c202a;")
+                cl.addWidget(cov, 0, Qt.AlignmentFlag.AlignCenter)
+                rat = self.album_ratings.get(k, 0)
+                title_txt = (t0.album or "Без альбома") + (f"  ★ {rat}" if rat > 0 else "")
+                nl = QLabel(title_txt)
+                nl.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #f8fafc; border: none;")
+                sub = QLabel(f"{t0.album_artist or t0.artist} · {len(g_tr)} трек.")
+                sub.setStyleSheet("font-size: 11px; color: #94a3b8; border: none;")
+                cl.addWidget(nl)
+                cl.addWidget(sub)
+                card.mousePressEvent = lambda _e, key=k: (setattr(self, "selected_album_key", key), self._switch_view("album"))
+                self.cat_grid.addWidget(card, idx // cols, idx % cols)
 
     def _on_table_context_menu(self, pos: QPoint) -> None:
         item = self.table.itemAt(pos)
@@ -5634,6 +6254,8 @@ class DopamineSpekWindow(QMainWindow):
 
         menu = QMenu(self)
         act_edit = QAction("Редактор тегов и обложки...", self)
+        act_utags = QAction("Свои теги для поиска...", self)
+        act_yt = QAction("Ссылка YouTube...", self)
         act_album = QAction("Перейти к альбому", self)
         act_ll_track = QAction("Трек в «Послушать позже»", self)
         act_ll = QAction("Убрать альбом из «Послушать позже»" if in_ll else "Альбом в «Послушать позже»", self)
@@ -5641,9 +6263,11 @@ class DopamineSpekWindow(QMainWindow):
         act_cut = QAction("Обрезать / убрать тишину...", self)
         act_queue = QAction("Добавить в Playlist", self)
         act_show = QAction("Показать файл в папке", self)
-        act_remove = QAction("Удалить из списка", self)
+        act_remove = QAction("Удалить в корзину" if self.trash_enabled else "Удалить из списка", self)
 
         menu.addAction(act_edit)
+        menu.addAction(act_utags)
+        menu.addAction(act_yt)
         menu.addAction(act_album)
         menu.addAction(act_ll_track)
         menu.addAction(act_ll)
@@ -5658,6 +6282,27 @@ class DopamineSpekWindow(QMainWindow):
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
         if chosen is act_edit:
             self._open_tag_editor(meta)
+        elif chosen is act_utags:
+            cur = ", ".join(self.custom_tags.get(meta.path, []))
+            txt, ok = QInputDialog.getText(self, "Свои теги трека", "Теги через запятую (пример: ночь, любимое, рок):", text=cur)
+            if ok:
+                tags = [x.strip() for x in txt.split(",") if x.strip()]
+                if tags:
+                    self.custom_tags[meta.path] = tags
+                else:
+                    self.custom_tags.pop(meta.path, None)
+                self._save_state()
+                self._refresh_table()
+        elif chosen is act_yt:
+            cur_u = self.youtube_links.get(meta.path, "")
+            txt, ok = QInputDialog.getText(self, "Ссылка YouTube", "URL клипа (оставьте пустым, чтобы убрать):", text=cur_u)
+            if ok:
+                if txt.strip():
+                    self.youtube_links[meta.path] = txt.strip()
+                else:
+                    self.youtube_links.pop(meta.path, None)
+                self._save_state()
+                self._refresh_table()
         elif chosen is act_album:
             self.selected_album_key = alb_key
             self._switch_view("album")
@@ -5666,6 +6311,7 @@ class DopamineSpekWindow(QMainWindow):
             if not any(e.get("key") == tk for e in self.listen_later):
                 self.listen_later.insert(0, {"key": tk, "kind": "track", "track_path": meta.path, "title": meta.title, "artist": meta.artist, "album": meta.album})
                 self._save_state()
+                self._refresh_table()
                 if self.active_tab == "listenlater":
                     self._refresh_listenlater_panel()
         elif chosen is act_ll:
@@ -5681,6 +6327,8 @@ class DopamineSpekWindow(QMainWindow):
         elif chosen is act_show:
             reveal_in_explorer(meta.path)
         elif chosen is act_remove:
+            if self.trash_enabled:
+                self.trash_items.insert(0, {"path": meta.path, "title": meta.title, "artist": meta.artist})
             self.tracks = [t for t in self.tracks if t.path != meta.path]
             self.queue = [t for t in self.queue if t.path != meta.path]
             self._refresh_queue_widget()
@@ -5926,7 +6574,8 @@ class DopamineSpekWindow(QMainWindow):
         self.verdict_banner.setStyleSheet(
             "background-color: #222933; color: #dbe2ec; padding: 6px 14px; border-radius: 4px; font-weight: 700; font-size: 12px;"
         )
-        self.analyze_thread = SpekAnalyzeThread(meta)
+        self.spectrum_widget.show_cutoff = self.show_cutoff_line
+        self.analyze_thread = SpekAnalyzeThread(meta, n_fft=self.fft_size, max_seconds=self.max_analyze_seconds)
         self.analyze_thread.finished_ok.connect(self._on_spek_ready)
         self.analyze_thread.failed.connect(self._on_spek_failed)
         self.analyze_thread.start()
@@ -6077,7 +6726,7 @@ class DopamineSpekWindow(QMainWindow):
             self._apply_output_volume()
 
     def _on_search_scope_changed(self, idx: int) -> None:
-        self.search_scope = ["all", "title", "artist", "album"][max(0, min(3, idx))]
+        self.search_scope = ["all", "title", "artist", "album", "tags"][max(0, min(4, idx))]
         self._refresh_table()
 
     def _on_normalizer_toggled(self, checked: bool) -> None:
@@ -6232,18 +6881,38 @@ class DopamineSpekWindow(QMainWindow):
         self._save_state()
 
     def _sync_settings_ui(self) -> None:
-        if hasattr(self, "norm_checkbox"):
-            self.norm_checkbox.blockSignals(True)
-            self.norm_checkbox.setChecked(self.normalizer_enabled)
-            self.norm_checkbox.blockSignals(False)
-        if hasattr(self, "album_chain_checkbox"):
-            self.album_chain_checkbox.blockSignals(True)
-            self.album_chain_checkbox.setChecked(self.album_chain_enabled)
-            self.album_chain_checkbox.blockSignals(False)
+        for attr, val in [
+            ("norm_checkbox", self.normalizer_enabled),
+            ("album_chain_checkbox", self.album_chain_enabled),
+            ("ll_autoremove_checkbox", self.listen_later_auto_remove),
+            ("trash_checkbox", self.trash_enabled),
+            ("battle_checkbox", self.battle_of_year_enabled),
+            ("yt_badges_checkbox", self.youtube_badges_enabled),
+            ("cutoff_checkbox", self.show_cutoff_line),
+        ]:
+            cb = getattr(self, attr, None)
+            if cb is not None:
+                cb.blockSignals(True); cb.setChecked(bool(val)); cb.blockSignals(False)
         if hasattr(self, "dc_save_combo"):
             self.dc_save_combo.blockSignals(True)
             self.dc_save_combo.setCurrentIndex({"ask": 0, "replace": 1, "copy": 2}.get(self.directcut_save_mode, 0))
             self.dc_save_combo.blockSignals(False)
+        if hasattr(self, "fft_combo"):
+            self.fft_combo.blockSignals(True)
+            self.fft_combo.setCurrentIndex(1 if self.fft_size == 4096 else 0)
+            self.fft_combo.blockSignals(False)
+        if hasattr(self, "dur_combo"):
+            self.dur_combo.blockSignals(True)
+            self.dur_combo.setCurrentIndex({30: 0, 60: 1, 120: 2}.get(self.max_analyze_seconds, 1))
+            self.dur_combo.blockSignals(False)
+        if hasattr(self, "thr_mode_combo"):
+            self.thr_mode_combo.blockSignals(True)
+            self.thr_mode_combo.setCurrentIndex(1 if self.stats_threshold_mode == "seconds" else 0)
+            self.thr_mode_combo.blockSignals(False)
+        if hasattr(self, "thr_val_spin"):
+            self.thr_val_spin.blockSignals(True)
+            self.thr_val_spin.setValue(int(self.stats_threshold_value))
+            self.thr_val_spin.blockSignals(False)
 
     def changeEvent(self, event) -> None:
         # Open compact square PiP Cover Mini-Player when OS minimize ("—") is clicked!
@@ -6324,6 +6993,7 @@ class DopamineSpekWindow(QMainWindow):
         else:
             self.listen_later.append({"key": key, "artist": artist or "Неизвестный исполнитель", "album": album or "Без альбома"})
         self._save_state()
+        self._refresh_table()
         if self.active_tab == "listenlater":
             self._refresh_listenlater_panel()
         if self.active_tab == "album":
@@ -6730,21 +7400,23 @@ class DopamineSpekWindow(QMainWindow):
 
     def _set_sequential_mode(self) -> None:
         self.shuffle_enabled = False
-        if hasattr(self, "seq_btn"):
-            self.seq_btn.set_active(True)
-        self.shuffle_btn.set_active(False)
+        if hasattr(self, "order_btn"):
+            self.order_btn.set_kind("sequential")
+            self.order_btn.set_active(True)
 
     def _set_shuffle_mode(self) -> None:
         self.shuffle_enabled = True
-        if hasattr(self, "seq_btn"):
-            self.seq_btn.set_active(False)
-        self.shuffle_btn.set_active(True)
+        if hasattr(self, "order_btn"):
+            self.order_btn.set_kind("shuffle")
+            self.order_btn.set_active(True)
 
     def _toggle_shuffle(self) -> None:
         self.shuffle_enabled = not self.shuffle_enabled
-        if hasattr(self, "seq_btn"):
-            self.seq_btn.set_active(not self.shuffle_enabled)
-        self.shuffle_btn.set_active(self.shuffle_enabled)
+        if hasattr(self, "order_btn"):
+            self.order_btn.set_kind("shuffle" if self.shuffle_enabled else "sequential")
+            self.order_btn.set_active(True)
+        if self.pip_window and self.pip_window.isVisible():
+            self.pip_window.shuf_btn.set_active(self.shuffle_enabled)
 
     def _on_volume_changed(self, v: int) -> None:
         self.is_muted = v == 0
@@ -6931,6 +7603,18 @@ class DopamineSpekWindow(QMainWindow):
             "device_volumes": self.device_volumes,
             "sidebar_collapsed": self.sidebar_collapsed,
             "lyrics_map": self.lyrics_map,
+            "custom_tags": self.custom_tags,
+            "youtube_links": self.youtube_links,
+            "trash_enabled": self.trash_enabled,
+            "trash_items": self.trash_items,
+            "listen_later_auto_remove": self.listen_later_auto_remove,
+            "stats_threshold_mode": self.stats_threshold_mode,
+            "stats_threshold_value": self.stats_threshold_value,
+            "fft_size": self.fft_size,
+            "max_analyze_seconds": self.max_analyze_seconds,
+            "show_cutoff_line": self.show_cutoff_line,
+            "battle_of_year_enabled": self.battle_of_year_enabled,
+            "youtube_badges_enabled": self.youtube_badges_enabled,
             "session": {
                 "last_path": self.current_playing_path or "",
                 "last_pos_ms": int(self.player.position()),
@@ -6959,10 +7643,27 @@ class DopamineSpekWindow(QMainWindow):
             self.listen_later = [e for e in raw.get("listen_later", []) if isinstance(e, dict) and e.get("key")]
             self.normalizer_enabled = bool(raw.get("normalizer_enabled", False))
             self.album_chain_enabled = bool(raw.get("album_chain_enabled", False))
+            self.trash_enabled = bool(raw.get("trash_enabled", False))
+            self.trash_items = [x for x in raw.get("trash_items", []) if isinstance(x, dict)]
+            self.listen_later_auto_remove = bool(raw.get("listen_later_auto_remove", False))
+            self.stats_threshold_mode = "seconds" if raw.get("stats_threshold_mode") == "seconds" else "percent"
+            self.stats_threshold_value = max(1, min(600, int(raw.get("stats_threshold_value", 50))))
+            self.fft_size = 4096 if int(raw.get("fft_size", 2048)) == 4096 else 2048
+            ma = int(raw.get("max_analyze_seconds", 60))
+            self.max_analyze_seconds = ma if ma in (30, 60, 120) else 60
+            self.show_cutoff_line = bool(raw.get("show_cutoff_line", True))
+            self.battle_of_year_enabled = bool(raw.get("battle_of_year_enabled", False))
+            self.youtube_badges_enabled = bool(raw.get("youtube_badges_enabled", False))
+            self.custom_tags = {str(k): [str(x) for x in v] for k, v in raw.get("custom_tags", {}).items() if isinstance(v, list)} if isinstance(raw.get("custom_tags"), dict) else {}
+            self.youtube_links = {str(k): str(v) for k, v in raw.get("youtube_links", {}).items()} if isinstance(raw.get("youtube_links"), dict) else {}
             self.device_volumes = {str(k): int(v) for k, v in raw.get("device_volumes", {}).items() if 0 <= int(v) <= 100}
             self.lyrics_map = {str(k): str(v) for k, v in raw.get("lyrics_map", {}).items()} if isinstance(raw.get("lyrics_map"), dict) else {}
             if raw.get("sidebar_collapsed") and not self.sidebar_collapsed:
-                self._toggle_sidebar()
+                self.sidebar_collapsed = True
+                if hasattr(self, "sidebar"):
+                    self.sidebar.setVisible(False)
+                if hasattr(self, "sidebar_toggle_btn"):
+                    self.sidebar_toggle_btn.setText("›")
             dc_mode = raw.get("directcut_save_mode", "ask")
             self.directcut_save_mode = dc_mode if dc_mode in ("ask", "replace", "copy") else "ask"
             sess = raw.get("session", {})
