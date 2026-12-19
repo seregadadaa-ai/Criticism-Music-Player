@@ -21,6 +21,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QColor,
     QFont,
+    QIcon,
     QImage,
     QLinearGradient,
     QPainter,
@@ -1121,7 +1122,7 @@ class DopamineSpekWindow(QMainWindow):
             if t.path not in self.cover_cache:
                 self.cover_cache[t.path] = extract_cover_pixmap(t.path, 56)
             title_item = QTableWidgetItem(f"  {t.title}")
-            title_item.setIcon(self.cover_cache[t.path])
+            title_item.setIcon(QIcon(self.cover_cache[t.path]))
 
             artist_item = QTableWidgetItem(t.artist)
             qual_str = f"{t.fmt} {t.bitrate_kbps}k" if t.bitrate_kbps else t.fmt
