@@ -2268,13 +2268,13 @@ class DirectCutWaveformWidget(QWidget):
         cy = h * 0.5
         amp_h = h * 0.43
 
-        # Multi-region selection fills behind waveform
+        # Multi-region selection fills behind waveform (clean pro-DAW ice-blue/slate tint)
         for idx, (sa, sb) in enumerate(self.selections):
             sx0 = self._sec_to_x(sa)
             sx1 = self._sec_to_x(sb)
             if sx1 > sx0 + 1.0:
-                alpha = 62 if idx == self.active_sel_idx else 38
-                p.fillRect(QRectF(sx0, 0, sx1 - sx0, h), QColor(255, 58, 92, alpha))
+                alpha = 42 if idx == self.active_sel_idx else 24
+                p.fillRect(QRectF(sx0, 0, sx1 - sx0, h), QColor(148, 197, 255, alpha))
 
         # Crisp cyan vertical waveform bars mapped through keep_ranges
         v0, v1 = self._view_span()
@@ -2298,16 +2298,20 @@ class DirectCutWaveformWidget(QWidget):
         p.setPen(QPen(QColor(15, 70, 105, 110), 1.0))
         p.drawLine(QPointF(0, cy), QPointF(w, cy))
 
-        # Vertical borders for each marked cut region
+        # Sleek hairline vertical borders + small top handle tabs for each selection
         for idx, (sa, sb) in enumerate(self.selections):
             sx0 = self._sec_to_x(sa)
             sx1 = self._sec_to_x(sb)
-            col = QColor("#ff2d4b") if idx == self.active_sel_idx else QColor(255, 92, 118, 200)
-            p.setPen(QPen(col, 1.8 if idx == self.active_sel_idx else 1.2))
+            is_act = idx == self.active_sel_idx
+            line_col = QColor(125, 211, 252, 235) if is_act else QColor(148, 163, 184, 150)
+            cap_col = QColor("#7dd3fc") if is_act else QColor(148, 163, 184, 185)
+            p.setPen(QPen(line_col, 1.3 if is_act else 1.0))
             if 0 <= sx0 <= w:
                 p.drawLine(QPointF(sx0, 0), QPointF(sx0, h))
+                p.fillRect(QRectF(sx0, 0, 5, 3), cap_col)
             if 0 <= sx1 <= w:
                 p.drawLine(QPointF(sx1, 0), QPointF(sx1, h))
+                p.fillRect(QRectF(sx1 - 5, 0, 5, 3), cap_col)
 
         # Playhead indicator while previewing
         if self.playhead_sec >= 0:
@@ -2397,7 +2401,7 @@ class DirectCutPanel(QWidget):
         self.btn_clear_marks = QPushButton("Снять выделения")
         self.btn_clear_marks.setObjectName("DarkBtn")
         self.btn_clear_marks.setFixedHeight(30)
-        self.btn_clear_marks.clicked.connect(self.wave.clear_selections)
+        self.btn_clear_marks.clicked.connect(lambda: self.wave.clear_selections())
 
         for btn in [self.btn_cut_silence, self.btn_zoom_out, self.btn_zoom_in, self.btn_zoom_100, self.btn_clear_marks]:
             top.addWidget(btn, 1)
@@ -2794,7 +2798,13 @@ class TransportIconButton(QPushButton):
         self.setFixedSize(size, size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setStyleSheet("background: transparent; border: none;")
+        self.setFlat(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
+        self.setStyleSheet(
+            "QPushButton, QPushButton:hover, QPushButton:pressed, QPushButton:focus, QPushButton:checked "
+            "{ background: transparent; border: none; outline: none; padding: 0px; }"
+        )
 
     def set_kind(self, kind: str) -> None:
         self._kind = kind
@@ -2839,14 +2849,14 @@ class TransportIconButton(QPushButton):
             p.setBrush(fg)
             if self._kind == "play":
                 tri = QPolygonF([
-                    QPointF(cx - 3.5, cy - 6.0),
-                    QPointF(cx - 3.5, cy + 6.0),
-                    QPointF(cx + 6.0, cy),
+                    QPointF(cx - 3.2, cy - 5.8),
+                    QPointF(cx - 3.2, cy + 5.8),
+                    QPointF(cx + 5.4, cy),
                 ])
                 p.drawPolygon(tri)
             else:
-                p.drawRoundedRect(QRectF(cx - 4.4, cy - 5.8, 2.8, 11.6), 0.8, 0.8)
-                p.drawRoundedRect(QRectF(cx + 1.6, cy - 5.8, 2.8, 11.6), 0.8, 0.8)
+                p.drawRoundedRect(QRectF(cx - 4.2, cy - 5.6, 2.8, 11.2), 0.8, 0.8)
+                p.drawRoundedRect(QRectF(cx + 1.4, cy - 5.6, 2.8, 11.2), 0.8, 0.8)
             p.end()
             return
 
@@ -3664,6 +3674,7 @@ class DopamineSpekWindow(QMainWindow):
         self.search_scope = "all"
         self.shuffle_enabled = False
         self.repeat_target = 0  # 0 = off, 1..99 = count, -1 = infinite (∞)
+        self.last_repeat_target = 1  # Restored when re-enabling repeat from 0
         self.repeat_step = 0
         self.is_muted = False
         self.last_volume = 75
@@ -3951,12 +3962,19 @@ class DopamineSpekWindow(QMainWindow):
         bottom.setStyleSheet("background-color: #090b0e;")
         bl = QHBoxLayout(bottom)
         bl.setContentsMargins(14, 4, 14, 8)
-        bl.setSpacing(14)
+        bl.setSpacing(12)
+
+        # Equal-weight left zone so Play stays dead-center regardless of title length
+        left_zone = QWidget()
+        left_zone.setStyleSheet("background: transparent;")
+        ll = QHBoxLayout(left_zone)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(12)
 
         self.now_cover = QLabel()
         self.now_cover.setFixedSize(46, 46)
         self.now_cover.setStyleSheet("background: #1a1f27; border-radius: 3px;")
-        bl.addWidget(self.now_cover)
+        ll.addWidget(self.now_cover)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(1)
@@ -3966,13 +3984,17 @@ class DopamineSpekWindow(QMainWindow):
         self.now_artist.setStyleSheet("font-size: 12px; color: #8b95a5;")
         title_col.addWidget(self.now_title)
         title_col.addWidget(self.now_artist)
-        bl.addLayout(title_col, 1)
+        ll.addLayout(title_col, 1)
 
-        ctrl = QHBoxLayout()
-        ctrl.setSpacing(6)
         self.rating_btn = RatingButton(0, "", 42, 28)
         self.rating_btn.setToolTip("Оценка трека (1–10)")
         self.rating_btn.ratingChanged.connect(self._on_current_rating_changed)
+        ll.addWidget(self.rating_btn)
+        bl.addWidget(left_zone, 1)
+
+        # Center transport controls with balancing right spacer so Play sits at exact 50%
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(6)
         self.repeat_off_btn = TransportIconButton("repeat_off", 32)
         self.repeat_off_btn.setToolTip("Отключить повтор (только вне Playlist)")
         self.repeat_btn = TransportIconButton("repeat", 32)
@@ -3987,27 +4009,37 @@ class DopamineSpekWindow(QMainWindow):
         self.play_btn.clicked.connect(self._toggle_play)
         self.next_btn.clicked.connect(self._next_track)
         self.shuffle_btn.clicked.connect(self._toggle_shuffle)
-        for b in [self.rating_btn, self.repeat_off_btn, self.repeat_btn, self.prev_btn, self.play_btn, self.next_btn, self.shuffle_btn]:
+        for b in [self.repeat_off_btn, self.repeat_btn, self.prev_btn, self.play_btn, self.next_btn, self.shuffle_btn]:
             ctrl.addWidget(b)
-        bl.addLayout(ctrl)
+        ctrl_spacer = QWidget()
+        ctrl_spacer.setFixedSize(32, 32)
+        ctrl_spacer.setStyleSheet("background: transparent;")
+        ctrl.addWidget(ctrl_spacer)
+        bl.addLayout(ctrl, 0)
         self._update_repeat_buttons()
 
-        bl.addStretch(1)
+        # Equal-weight right zone
+        right_zone = QWidget()
+        right_zone.setStyleSheet("background: transparent;")
+        rl = QHBoxLayout(right_zone)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(10)
+        rl.addStretch(1)
 
         self.time_label = QLabel("0:00 / 0:00")
         self.time_label.setStyleSheet("font-family: Consolas, monospace; font-size: 12px; color: #aeb7c4;")
-        bl.addWidget(self.time_label)
+        rl.addWidget(self.time_label)
 
         self.mini_btn = QPushButton("Мини")
         self.mini_btn.setObjectName("DarkBtn")
         self.mini_btn.setFixedHeight(26)
         self.mini_btn.setToolTip("Открыть плавающий мини-плеер со списком Playlist")
         self.mini_btn.clicked.connect(self._toggle_mini_player)
-        bl.addWidget(self.mini_btn)
+        rl.addWidget(self.mini_btn)
 
         self.vol_btn = TransportIconButton("volume", 28)
         self.vol_btn.clicked.connect(self._toggle_mute)
-        bl.addWidget(self.vol_btn)
+        rl.addWidget(self.vol_btn)
 
         self.vol_slider = MinimalSeekSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setRange(0, 100)
@@ -4015,7 +4047,8 @@ class DopamineSpekWindow(QMainWindow):
         self.vol_slider.setFixedSize(96, 12)
         self.vol_slider.valueChanged.connect(self._on_volume_changed)
         self.vol_slider.seekRequested.connect(self._on_volume_changed)
-        bl.addWidget(self.vol_slider)
+        rl.addWidget(self.vol_slider)
+        bl.addWidget(right_zone, 1)
 
         main_layout.addWidget(bottom)
 
@@ -5368,12 +5401,17 @@ class DopamineSpekWindow(QMainWindow):
         self.repeat_btn.setToolTip(tip)
 
     def _disable_repeat(self) -> None:
+        if self.repeat_target != 0:
+            self.last_repeat_target = self.repeat_target
         self.repeat_target = 0
         self.repeat_step = 0
         self._update_repeat_buttons()
 
     def _bump_repeat(self) -> None:
-        if self.repeat_target == 9 or self.repeat_target == -1:
+        if self.repeat_target == 0:
+            self.repeat_target = self.last_repeat_target if self.last_repeat_target != 0 else 1
+            self.repeat_step = 0
+        elif self.repeat_target == 9 or self.repeat_target == -1:
             cur = 100 if self.repeat_target == -1 else 10
             val, ok = QInputDialog.getInt(
                 self,
@@ -5386,9 +5424,11 @@ class DopamineSpekWindow(QMainWindow):
             if not ok:
                 return
             self.repeat_target = -1 if val >= 100 else val
+            self.last_repeat_target = self.repeat_target
             self.repeat_step = 0
         elif self.repeat_target < 9:
             self.repeat_target += 1
+            self.last_repeat_target = self.repeat_target
         self._update_repeat_buttons()
 
     def _toggle_shuffle(self) -> None:
