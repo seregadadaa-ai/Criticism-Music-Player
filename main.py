@@ -1010,10 +1010,8 @@ class DopamineSpekWindow(QMainWindow):
         title.setStyleSheet("font-size: 20px; font-weight: 600;")
         lay.addWidget(title)
         info = QLabel(
-            "Движок звука: встроенный PyQt6 QtMultimedia (без VLC).
-"
-            "Анализатор Spek: NumPy FFT + встроенный imageio-ffmpeg.
-"
+            "Движок звука: встроенный PyQt6 QtMultimedia (без VLC).\n"
+            "Анализатор Spek: NumPy FFT + встроенный imageio-ffmpeg.\n"
             "Данные библиотеки сохраняются рядом с программой в library_data.json."
         )
         info.setStyleSheet("color: #9ba5b4; line-height: 1.6;")
