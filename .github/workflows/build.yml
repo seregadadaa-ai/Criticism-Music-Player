@@ -1,0 +1,44 @@
+name: Build Portable Windows Player
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Скачать код репозитория
+        uses: actions/checkout@v4
+
+      - name: Установить Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Установить зависимости
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Собрать портативный плеер (без установщика)
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir `
+            --name DopamineSpekPlayer `
+            --collect-binaries imageio_ffmpeg `
+            --collect-data imageio_ffmpeg `
+            main.py
+
+      - name: Упаковать в ZIP-архив
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/DopamineSpekPlayer/*" -DestinationPath "DopamineSpekPlayer-Windows-Portable.zip"
+
+      - name: Загрузить готовый плеер во вкладку Actions
+        uses: actions/upload-artifact@v4
+        with:
+          name: DopamineSpekPlayer-Windows-Portable
+          path: DopamineSpekPlayer-Windows-Portable.zip
+          retention-days: 30
