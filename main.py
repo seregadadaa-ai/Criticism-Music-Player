@@ -11,6 +11,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from PyQt6.QtCore import (
+    QPointF,
+    QRectF,
     QSize,
     Qt,
     QThread,
@@ -28,6 +30,7 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QPolygonF,
 )
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import (
@@ -449,28 +452,28 @@ class SpectrumWidget(QWidget):
 
         w, h = self.width(), self.height()
         grad = QLinearGradient(0, 0, w, h)
-        grad.setColorAt(0.0, QColor("#181c21"))
-        grad.setColorAt(0.65, QColor("#1e2022"))
-        grad.setColorAt(1.0, QColor("#2a2220"))
+        grad.setColorAt(0.0, QColor("#1f2326"))
+        grad.setColorAt(0.55, QColor("#2b2827"))
+        grad.setColorAt(1.0, QColor("#44352f"))
         p.fillRect(self.rect(), grad)
 
-        left, right, top, bottom = 52, 22, 20, 32
+        left, right, top, bottom = 48, 18, 14, 28
         plot_w = max(10, w - left - right)
         plot_h = max(10, h - top - bottom)
 
-        # Рамка и сетка
-        grid_pen = QPen(QColor(255, 255, 255, 42), 1)
-        p.setPen(grid_pen)
+        # Лёгкая тёмная подложка области сетки как в веб-версии
+        p.fillRect(int(left), int(top), int(plot_w), int(plot_h), QColor(18, 22, 26, 72))
 
+        grid_pen = QPen(QColor(255, 255, 255, 56), 1)
         db_ticks = [0, -12, -24, -36, -48, -60, -72, -84, -96]
         font_mono = QFont("Consolas", 9)
         p.setFont(font_mono)
         for db in db_ticks:
             y = top + ((0 - db) / 96.0) * plot_h
             p.setPen(grid_pen)
-            p.drawLine(int(left), int(y), int(left + plot_w), int(y))
-            p.setPen(QColor("#b8c0cc"))
-            p.drawText(4, int(y - 7), left - 12, 16, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(db))
+            p.drawLine(QPointF(left, y), QPointF(left + plot_w, y))
+            p.setPen(QColor(232, 238, 245, 215))
+            p.drawText(4, int(y - 8), left - 12, 16, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(db))
 
         hz_ticks = [
             (20, "20"), (50, "50"), (100, "100"), (200, "200"),
@@ -482,13 +485,13 @@ class SpectrumWidget(QWidget):
         for hz, label in hz_ticks:
             nx = (math.log10(hz) - log_min) / (log_max - log_min)
             x = left + nx * plot_w
-            p.setPen(grid_pen)
-            p.drawLine(int(x), int(top), int(x), int(top + plot_h))
-            p.setPen(QColor("#b8c0cc"))
+            p.setPen(QPen(QColor(255, 255, 255, 52), 1))
+            p.drawLine(QPointF(x, top), QPointF(x, top + plot_h))
+            p.setPen(QColor(232, 238, 245, 215))
             p.drawText(int(x - 18), int(top + plot_h + 6), 36, 18, Qt.AlignmentFlag.AlignCenter, label)
 
         if self.data is None:
-            p.setPen(QColor("#9aa4b2"))
+            p.setPen(QColor("#a8b2c0"))
             p.setFont(QFont("Segoe UI", 11))
             p.drawText(left, top, plot_w, plot_h, Qt.AlignmentFlag.AlignCenter, self.status_text)
             p.end()
@@ -503,63 +506,92 @@ class SpectrumWidget(QWidget):
                 Qt.TransformationMode.SmoothTransformation,
             )
             p.drawImage(int(left), int(top), scaled)
-            # Линия обнаруженной границы среза
             cutoff_hz = max(20.0, min(20000.0, self.data["cutoff_khz"] * 1000.0))
             cutoff_y = top + (1.0 - (cutoff_hz / 22050.0)) * plot_h
-            p.setPen(QPen(QColor("#ffffff"), 1.5, Qt.PenStyle.DashLine))
-            p.drawLine(int(left), int(cutoff_y), int(left + plot_w), int(cutoff_y))
+            p.setPen(QPen(QColor(255, 255, 255, 220), 1.4, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(left, cutoff_y), QPointF(left + plot_w, cutoff_y))
             p.end()
             return
 
-        # Режим SPECTRUM: заливка цианом + белые шлейфы пиков как на скрине
+        # Режим SPECTRUM: плавная заливка и мягкие полупрозрачные шлейфы точно как в веб-версии
         freqs = self.data["freqs"]
         xs = [left + ((math.log10(float(f)) - log_min) / (log_max - log_min)) * plot_w for f in freqs]
 
         def curve_to_pts(vals: np.ndarray) -> List[Tuple[float, float]]:
-            return [(xs[i], top + ((0.0 - float(vals[i])) / 96.0) * plot_h) for i in range(len(vals))]
+            # Лёгкое пространственное сглаживание (убирает угловатость и "колхозную" пилу)
+            smooth = np.convolve(np.pad(vals, 1, mode="edge"), [0.22, 0.56, 0.22], mode="valid")
+            return [(xs[i], top + ((0.0 - float(smooth[i])) / 96.0) * plot_h) for i in range(len(smooth))]
+
+        def build_smooth_path(pts_list: List[Tuple[float, float]]) -> QPainterPath:
+            path = QPainterPath()
+            if not pts_list:
+                return path
+            path.moveTo(pts_list[0][0], pts_list[0][1])
+            for i in range(1, len(pts_list) - 1):
+                mx = (pts_list[i][0] + pts_list[i + 1][0]) * 0.5
+                my = (pts_list[i][1] + pts_list[i + 1][1]) * 0.5
+                path.quadTo(pts_list[i][0], pts_list[i][1], mx, my)
+            path.lineTo(pts_list[-1][0], pts_list[-1][1])
+            return path
 
         pts = curve_to_pts(self.current_curve)
-        fill_path = QPainterPath()
-        fill_path.moveTo(left, top + plot_h)
-        for px, py in pts:
-            fill_path.lineTo(px, py)
+        fill_path = build_smooth_path(pts)
         fill_path.lineTo(left + plot_w, top + plot_h)
+        fill_path.lineTo(left, top + plot_h)
         fill_path.closeSubpath()
 
-        fill_grad = QLinearGradient(0, top + plot_h * 0.45, 0, top + plot_h)
-        fill_grad.setColorAt(0.0, QColor(24, 198, 248, 200))
-        fill_grad.setColorAt(0.6, QColor(14, 148, 214, 155))
-        fill_grad.setColorAt(1.0, QColor(12, 92, 140, 85))
+        fill_grad = QLinearGradient(0, top + plot_h * 0.52, 0, top + plot_h)
+        fill_grad.setColorAt(0.0, QColor(30, 206, 255, 208))
+        fill_grad.setColorAt(0.55, QColor(18, 152, 212, 132))
+        fill_grad.setColorAt(1.0, QColor(16, 98, 140, 44))
         p.fillPath(fill_path, fill_grad)
 
-        # Шлейфы предыдущих кадров
+        # Мягкие цианово-голубые шлейфы без резкой белой обводки
+        total_trails = max(1, len(self.trails))
         for t_idx, trail in enumerate(self.trails):
-            alpha = int(75 + (t_idx / max(1, len(self.trails))) * 150)
-            t_pts = curve_to_pts(trail)
-            line_path = QPainterPath()
-            line_path.moveTo(t_pts[0][0], t_pts[0][1])
-            for px, py in t_pts[1:]:
-                line_path.lineTo(px, py)
-            p.setPen(QPen(QColor(215, 248, 255, alpha), 1.2 if t_idx < len(self.trails) - 1 else 2.0))
+            ratio = (t_idx + 1) / total_trails
+            is_last = t_idx == len(self.trails) - 1
+            line_path = build_smooth_path(curve_to_pts(trail))
+            if is_last:
+                color = QColor(165, 238, 255, 190)
+                width = 1.35
+            else:
+                color = QColor(115, 222, 255, int(36 + ratio * 72))
+                width = 1.0
+            p.setPen(QPen(color, width))
             p.drawPath(line_path)
 
         p.end()
 
 
 class ClickSeekSlider(QSlider):
-    """Слайдер с мгновенной перемоткой по клику в любое место полосы."""
+    """Ультратонкий слайдер в стиле Dopamine с мгновенной перемоткой по клику."""
 
     seekRequested = pyqtSignal(int)
 
-    def __init__(self, orientation=Qt.Orientation.Horizontal, parent=None):
+    def __init__(self, orientation=Qt.Orientation.Horizontal, show_thumb_always: bool = True, parent=None):
         super().__init__(orientation, parent)
         self._dragging = False
+        self._hovered = False
+        self._show_thumb_always = show_thumb_always
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
 
     def _value_from_x(self, x: float) -> int:
-        w = max(1, self.width())
-        ratio = max(0.0, min(1.0, x / w))
+        pad = 6.0
+        w = max(1.0, self.width() - pad * 2.0)
+        ratio = max(0.0, min(1.0, (x - pad) / w))
         return int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -567,6 +599,7 @@ class ClickSeekSlider(QSlider):
             val = self._value_from_x(event.position().x())
             self.setValue(val)
             self.seekRequested.emit(val)
+            self.update()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -576,6 +609,7 @@ class ClickSeekSlider(QSlider):
             val = self._value_from_x(event.position().x())
             self.setValue(val)
             self.seekRequested.emit(val)
+            self.update()
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -586,9 +620,202 @@ class ClickSeekSlider(QSlider):
             self.setValue(val)
             self.seekRequested.emit(val)
             self._dragging = False
+            self.update()
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        pad = 6.0
+        cy = self.height() * 0.5
+        track_h = 3.0
+        track_w = max(1.0, self.width() - pad * 2.0)
+
+        rng = max(1, self.maximum() - self.minimum())
+        ratio = max(0.0, min(1.0, (self.value() - self.minimum()) / rng))
+        fill_w = track_w * ratio
+        hx = pad + fill_w
+
+        # Фоновая тонкая линия
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#232a34"))
+        p.drawRoundedRect(QRectF(pad, cy - track_h * 0.5, track_w, track_h), 1.5, 1.5)
+
+        # Активная синяя полоса
+        if fill_w > 0.5:
+            p.setBrush(QColor("#239fff"))
+            p.drawRoundedRect(QRectF(pad, cy - track_h * 0.5, fill_w, track_h), 1.5, 1.5)
+
+        # Круглая точка ползунка (как в веб-версии)
+        if self._show_thumb_always or self._hovered or self._dragging:
+            r = 6.0 if (self._hovered or self._dragging) else 5.0
+            p.setBrush(QColor(41, 163, 255, 68 if (self._hovered or self._dragging) else 44))
+            p.drawEllipse(QPointF(hx, cy), r + 3.0, r + 3.0)
+            p.setBrush(QColor("#2ba3ff"))
+            p.drawEllipse(QPointF(hx, cy), r, r)
+
+        p.end()
+
+
+class TransportIconButton(QPushButton):
+    """Чистые векторные иконки управления в стиле Dopamine (без эмодзи и рамок)."""
+
+    def __init__(self, icon_kind: str, size: int = 34, parent=None):
+        super().__init__(parent)
+        self._kind = icon_kind
+        self._active = False
+        self._hovered = False
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setStyleSheet("background: transparent; border: none;")
+
+    def set_kind(self, kind: str) -> None:
+        self._kind = kind
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        self._active = active
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        cx, cy = w * 0.5, h * 0.5
+
+        if self._kind in {"play", "pause"}:
+            border_c = QColor("#24a1ff") if self._hovered else QColor("#e6ebf2")
+            fill_c = QColor(36, 161, 255, 24) if self._hovered else QColor("#0c0f14")
+            p.setPen(QPen(border_c, 1.8))
+            p.setBrush(fill_c)
+            r = min(w, h) * 0.5 - 2.0
+            p.drawEllipse(QPointF(cx, cy), r, r)
+
+            fg = QColor("#24a1ff") if self._hovered else QColor("#ffffff")
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            if self._kind == "play":
+                tri = QPolygonF([
+                    QPointF(cx - 4.0, cy - 6.8),
+                    QPointF(cx - 4.0, cy + 6.8),
+                    QPointF(cx + 6.8, cy),
+                ])
+                p.drawPolygon(tri)
+            else:
+                p.drawRoundedRect(QRectF(cx - 5.2, cy - 6.5, 3.6, 13.0), 1.0, 1.0)
+                p.drawRoundedRect(QRectF(cx + 1.6, cy - 6.5, 3.6, 13.0), 1.0, 1.0)
+            p.end()
+            return
+
+        if self._active:
+            fg = QColor("#24a1ff")
+        elif self._hovered:
+            fg = QColor("#ffffff")
+        else:
+            fg = QColor("#a5afbe")
+
+        if self._kind == "prev":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawRoundedRect(QRectF(cx - 7.5, cy - 6.0, 2.1, 12.0), 0.6, 0.6)
+            tri = QPolygonF([
+                QPointF(cx + 6.5, cy - 6.2),
+                QPointF(cx + 6.5, cy + 6.2),
+                QPointF(cx - 3.6, cy),
+            ])
+            p.drawPolygon(tri)
+
+        elif self._kind == "next":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            tri = QPolygonF([
+                QPointF(cx - 6.5, cy - 6.2),
+                QPointF(cx - 6.5, cy + 6.2),
+                QPointF(cx + 3.6, cy),
+            ])
+            p.drawPolygon(tri)
+            p.drawRoundedRect(QRectF(cx + 5.4, cy - 6.0, 2.1, 12.0), 0.6, 0.6)
+
+        elif self._kind == "repeat":
+            pen = QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            path = QPainterPath()
+            path.moveTo(cx - 6.5, cy + 0.5)
+            path.lineTo(cx - 6.5, cy - 2.0)
+            path.quadTo(cx - 6.5, cy - 4.5, cx - 3.8, cy - 4.5)
+            path.lineTo(cx + 6.2, cy - 4.5)
+            p.drawPath(path)
+            p.drawLine(QPointF(cx + 3.8, cy - 7.0), QPointF(cx + 6.5, cy - 4.5))
+            p.drawLine(QPointF(cx + 3.8, cy - 2.0), QPointF(cx + 6.5, cy - 4.5))
+
+            path2 = QPainterPath()
+            path2.moveTo(cx + 6.5, cy - 0.5)
+            path2.lineTo(cx + 6.5, cy + 2.0)
+            path2.quadTo(cx + 6.5, cy + 4.5, cx + 3.8, cy + 4.5)
+            path2.lineTo(cx - 6.2, cy + 4.5)
+            p.drawPath(path2)
+            p.drawLine(QPointF(cx - 3.8, cy + 2.0), QPointF(cx - 6.5, cy + 4.5))
+            p.drawLine(QPointF(cx - 3.8, cy + 7.0), QPointF(cx - 6.5, cy + 4.5))
+
+        elif self._kind == "shuffle":
+            pen = QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p1 = QPainterPath()
+            p1.moveTo(cx - 6.8, cy - 4.2)
+            p1.lineTo(cx - 2.5, cy - 4.2)
+            p1.lineTo(cx + 2.5, cy + 4.2)
+            p1.lineTo(cx + 6.5, cy + 4.2)
+            p.drawPath(p1)
+            p2 = QPainterPath()
+            p2.moveTo(cx - 6.8, cy + 4.2)
+            p2.lineTo(cx - 2.5, cy + 4.2)
+            p2.lineTo(cx + 2.5, cy - 4.2)
+            p2.lineTo(cx + 6.5, cy - 4.2)
+            p.drawPath(p2)
+            p.drawLine(QPointF(cx + 4.2, cy - 6.4), QPointF(cx + 6.7, cy - 4.2))
+            p.drawLine(QPointF(cx + 4.2, cy - 2.0), QPointF(cx + 6.7, cy - 4.2))
+            p.drawLine(QPointF(cx + 4.2, cy + 2.0), QPointF(cx + 6.7, cy + 4.2))
+            p.drawLine(QPointF(cx + 4.2, cy + 6.4), QPointF(cx + 6.7, cy + 4.2))
+
+        elif self._kind in {"volume", "mute"}:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            poly = QPolygonF([
+                QPointF(cx - 6.8, cy - 2.6),
+                QPointF(cx - 3.6, cy - 2.6),
+                QPointF(cx + 0.5, cy - 6.2),
+                QPointF(cx + 0.5, cy + 6.2),
+                QPointF(cx - 3.6, cy + 2.6),
+                QPointF(cx - 6.8, cy + 2.6),
+            ])
+            p.drawPolygon(poly)
+            pen = QPen(fg, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if self._kind == "volume":
+                p.drawArc(QRectF(cx - 1.5, cy - 3.5, 5.2, 7.0), -60 * 16, 120 * 16)
+                p.drawArc(QRectF(cx - 1.0, cy - 6.2, 8.8, 12.4), -60 * 16, 120 * 16)
+            else:
+                p.drawLine(QPointF(cx + 3.0, cy - 3.0), QPointF(cx + 7.2, cy + 3.0))
+                p.drawLine(QPointF(cx + 7.2, cy - 3.0), QPointF(cx + 3.0, cy + 3.0))
+
+        p.end()
 
 
 class DopamineSpekWindow(QMainWindow):
@@ -607,6 +834,8 @@ class DopamineSpekWindow(QMainWindow):
         self.scale_mode = "medium"
         self.shuffle_enabled = False
         self.repeat_enabled = False
+        self.is_muted = False
+        self.last_volume = 75
         self.analyze_thread: Optional[SpekAnalyzeThread] = None
 
         # Только встроенный движок PyQt6 QtMultimedia (никакого VLC!)
@@ -733,26 +962,57 @@ class DopamineSpekWindow(QMainWindow):
                 font-weight: 600;
             }
             QListWidget {
-                background-color: #12151a;
-                border: 1px solid #1e232c;
+                background-color: #101318;
+                border: none;
                 outline: none;
             }
-            QSlider::groove:horizontal {
-                background: #232a35;
-                height: 3px;
-                border-radius: 1px;
+            QListWidget::item {
+                padding: 6px 8px;
+                border-radius: 3px;
+                color: #d6dce5;
             }
-            QSlider::sub-page:horizontal {
-                background: #1ea0ff;
-                height: 3px;
-                border-radius: 1px;
+            QListWidget::item:hover {
+                background-color: #171d26;
             }
-            QSlider::handle:horizontal {
-                background: #2ea7ff;
-                width: 11px;
-                height: 11px;
-                margin: -4px 0;
-                border-radius: 5px;
+            QListWidget::item:selected {
+                background-color: #0d8df0;
+                color: #ffffff;
+            }
+            QScrollBar:vertical {
+                background: transparent;
+                width: 6px;
+                margin: 0;
+            }
+            QScrollBar::handle:vertical {
+                background: #2b323d;
+                border-radius: 3px;
+                min-height: 24px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #3f4b5e;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+                height: 0;
+                background: transparent;
+            }
+            QScrollBar:horizontal {
+                background: transparent;
+                height: 6px;
+                margin: 0;
+            }
+            QScrollBar::handle:horizontal {
+                background: #2b323d;
+                border-radius: 3px;
+                min-width: 24px;
+            }
+            QScrollBar::handle:horizontal:hover {
+                background: #3f4b5e;
+            }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+                width: 0;
+                background: transparent;
             }
         """)
 
@@ -831,22 +1091,22 @@ class DopamineSpekWindow(QMainWindow):
 
         main_layout.addWidget(self.stack, 1)
 
-        # Нижняя панель плеера (перемотка по одному клику в любое место!)
-        self.seek_slider = ClickSeekSlider(Qt.Orientation.Horizontal)
+        # Нижняя панель плеера (перемотка по одному клику в любое место + тонкая линия как в вебе)
+        self.seek_slider = ClickSeekSlider(Qt.Orientation.Horizontal, show_thumb_always=True)
         self.seek_slider.setRange(0, 1000)
-        self.seek_slider.setFixedHeight(20)
+        self.seek_slider.setFixedHeight(16)
         self.seek_slider.seekRequested.connect(self._seek_to)
         main_layout.addWidget(self.seek_slider)
 
         bottom = QFrame()
-        bottom.setFixedHeight(68)
+        bottom.setFixedHeight(66)
         bottom.setStyleSheet("background-color: #090b0e;")
         bl = QHBoxLayout(bottom)
-        bl.setContentsMargins(14, 6, 14, 8)
+        bl.setContentsMargins(14, 4, 14, 8)
         bl.setSpacing(14)
 
         self.now_cover = QLabel()
-        self.now_cover.setFixedSize(48, 48)
+        self.now_cover.setFixedSize(46, 46)
         self.now_cover.setStyleSheet("background: #1a1f27; border-radius: 3px;")
         bl.addWidget(self.now_cover)
 
@@ -860,18 +1120,14 @@ class DopamineSpekWindow(QMainWindow):
         title_col.addWidget(self.now_artist)
         bl.addLayout(title_col, 1)
 
-        # Кнопки управления
+        # Чистые векторные кнопки управления в стиле Dopamine
         ctrl = QHBoxLayout()
-        ctrl.setSpacing(10)
-        self.repeat_btn = QPushButton("↻")
-        self.prev_btn = QPushButton("⏮")
-        self.play_btn = QPushButton("▶")
-        self.next_btn = QPushButton("⏭")
-        self.shuffle_btn = QPushButton("⇄")
-        for b in [self.repeat_btn, self.prev_btn, self.play_btn, self.next_btn, self.shuffle_btn]:
-            b.setObjectName("DarkBtn")
-            b.setFixedSize(36, 36)
-        self.play_btn.setStyleSheet("QPushButton { background: #141921; border: 2px solid #e2e8f0; border-radius: 18px; color: white; font-size: 15px; }")
+        ctrl.setSpacing(8)
+        self.repeat_btn = TransportIconButton("repeat", 32)
+        self.prev_btn = TransportIconButton("prev", 32)
+        self.play_btn = TransportIconButton("play", 40)
+        self.next_btn = TransportIconButton("next", 32)
+        self.shuffle_btn = TransportIconButton("shuffle", 32)
         self.repeat_btn.clicked.connect(self._toggle_repeat)
         self.prev_btn.clicked.connect(self._prev_track)
         self.play_btn.clicked.connect(self._toggle_play)
@@ -887,14 +1143,16 @@ class DopamineSpekWindow(QMainWindow):
         self.time_label.setStyleSheet("font-family: Consolas, monospace; font-size: 12px; color: #aeb7c4;")
         bl.addWidget(self.time_label)
 
-        vol_icon = QLabel("🔊")
-        bl.addWidget(vol_icon)
-        self.vol_slider = ClickSeekSlider(Qt.Orientation.Horizontal)
+        self.vol_btn = TransportIconButton("volume", 28)
+        self.vol_btn.clicked.connect(self._toggle_mute)
+        bl.addWidget(self.vol_btn)
+
+        self.vol_slider = ClickSeekSlider(Qt.Orientation.Horizontal, show_thumb_always=True)
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(75)
-        self.vol_slider.setFixedSize(100, 18)
-        self.vol_slider.valueChanged.connect(lambda v: self.audio_output.setVolume(v / 100.0))
-        self.vol_slider.seekRequested.connect(lambda v: self.audio_output.setVolume(v / 100.0))
+        self.vol_slider.setFixedSize(98, 16)
+        self.vol_slider.valueChanged.connect(self._on_volume_changed)
+        self.vol_slider.seekRequested.connect(self._on_volume_changed)
         bl.addWidget(self.vol_slider)
 
         main_layout.addWidget(bottom)
@@ -972,7 +1230,7 @@ class DopamineSpekWindow(QMainWindow):
         ll.addLayout(toolbar)
 
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Название", "Исполнитель", "Качество", "Размер", "🕒"])
+        self.table.setHorizontalHeaderLabels(["Название", "Исполнитель", "Качество", "Размер", "Время"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -1016,14 +1274,19 @@ class DopamineSpekWindow(QMainWindow):
         sl.addWidget(self.queue_list, 1)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         save_btn = QPushButton("Сохранить")
         save_btn.setObjectName("BlueBtn")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.setMinimumHeight(32)
         save_btn.clicked.connect(self._save_playlist)
         clear_btn = QPushButton("Очистить")
         clear_btn.setObjectName("DarkBtn")
+        clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_btn.setMinimumHeight(32)
         clear_btn.clicked.connect(self._clear_queue)
-        btn_row.addWidget(save_btn)
-        btn_row.addWidget(clear_btn)
+        btn_row.addWidget(save_btn, 1)
+        btn_row.addWidget(clear_btn, 1)
         sl.addLayout(btn_row)
 
         outer.addWidget(side)
@@ -1260,11 +1523,35 @@ class DopamineSpekWindow(QMainWindow):
 
     def _toggle_repeat(self) -> None:
         self.repeat_enabled = not self.repeat_enabled
-        self.repeat_btn.setStyleSheet("color: #219bf7;" if self.repeat_enabled else "")
+        self.repeat_btn.set_active(self.repeat_enabled)
 
     def _toggle_shuffle(self) -> None:
         self.shuffle_enabled = not self.shuffle_enabled
-        self.shuffle_btn.setStyleSheet("color: #219bf7;" if self.shuffle_enabled else "")
+        self.shuffle_btn.set_active(self.shuffle_enabled)
+
+    def _on_volume_changed(self, v: int) -> None:
+        self.is_muted = v == 0
+        if v > 0:
+            self.last_volume = v
+        self.audio_output.setVolume(v / 100.0)
+        self.vol_btn.set_kind("mute" if self.is_muted else "volume")
+
+    def _toggle_mute(self) -> None:
+        if self.is_muted:
+            restore = max(5, self.last_volume)
+            self.is_muted = False
+            self.vol_slider.setValue(restore)
+            self.audio_output.setVolume(restore / 100.0)
+            self.vol_btn.set_kind("volume")
+        else:
+            self.last_volume = max(5, self.vol_slider.value())
+            self.is_muted = True
+            self.vol_slider.blockSignals(True)
+            self.vol_slider.setValue(0)
+            self.vol_slider.blockSignals(False)
+            self.vol_slider.update()
+            self.audio_output.setVolume(0.0)
+            self.vol_btn.set_kind("mute")
 
     def _seek_to(self, val: int) -> None:
         dur = self.player.duration()
@@ -1277,6 +1564,7 @@ class DopamineSpekWindow(QMainWindow):
             self.seek_slider.blockSignals(True)
             self.seek_slider.setValue(int((pos / dur) * 1000))
             self.seek_slider.blockSignals(False)
+            self.seek_slider.update()
         self.time_label.setText(f"{format_time_sec(pos / 1000.0)} / {format_time_sec(dur / 1000.0)}")
 
     def _on_dur_changed(self, dur: int) -> None:
@@ -1292,7 +1580,7 @@ class DopamineSpekWindow(QMainWindow):
 
     def _on_state_changed(self, state) -> None:
         playing = state == QMediaPlayer.PlaybackState.PlayingState
-        self.play_btn.setText("❚❚" if playing else "▶")
+        self.play_btn.set_kind("pause" if playing else "play")
         self.spectrum_widget.set_playing(playing)
 
     def _play_queue_item(self, item: QListWidgetItem) -> None:
