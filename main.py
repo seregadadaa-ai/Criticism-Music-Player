@@ -76,7 +76,6 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QScrollBar,
-    QSizeGrip,
     QSizePolicy,
     QSlider,
     QSpinBox,
@@ -148,6 +147,15 @@ def format_time_sec(seconds: float) -> str:
 def format_size_bytes(size_bytes: int) -> str:
     mb = size_bytes / (1024 * 1024)
     return f"{mb:.0f} MB" if mb >= 100 else f"{mb:.1f} MB"
+
+
+def plural_tracks(n: int) -> str:
+    n_abs = abs(int(n))
+    if n_abs % 10 == 1 and n_abs % 100 != 11:
+        return f"{n} трек"
+    if n_abs % 10 in (2, 3, 4) and n_abs % 100 not in (12, 13, 14):
+        return f"{n} трека"
+    return f"{n} треков"
 
 
 def is_path_in_folder(file_path: str, folder_path: str) -> bool:
@@ -3921,6 +3929,7 @@ class PiPCoverWindow(QDialog):
         self._mode = "cover"  # "bar" | "cover" | "lyrics" | "queue"
         self._drag_offset: Optional[QPoint] = None
         self._cover_pm: Optional[QPixmap] = None
+        self._last_lyrics_sig = None
         self._timer = QTimer(self)
         self._timer.setInterval(350)
         self._timer.timeout.connect(self._tick_progress)
@@ -4204,25 +4213,29 @@ class PiPCoverWindow(QDialog):
         if ok:
             h.lyrics_map[h.current_playing_path] = txt
             h._save_state()
-            self._rebuild_lyrics()
+            self._rebuild_lyrics(force=True)
 
-    def _rebuild_lyrics(self) -> None:
+    def _rebuild_lyrics(self, force: bool = False) -> None:
+        p = self.host.current_playing_path
+        raw = (self.host.lyrics_map.get(p, "") if p else "").strip()
+        lines = [ln for ln in raw.splitlines() if ln.strip()]
+        dur = max(1, self.host.player.duration())
+        pos = max(0, self.host.player.position())
+        active_idx = min(len(lines) - 1, int((pos / dur) * len(lines))) if lines else -1
+        sig = (p, raw, active_idx)
+        if not force and getattr(self, "_last_lyrics_sig", None) == sig:
+            return
+        self._last_lyrics_sig = sig
         while self.lyrics_lines_lay.count():
             it = self.lyrics_lines_lay.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
-        p = self.host.current_playing_path
-        raw = (self.host.lyrics_map.get(p, "") if p else "").strip()
         if not raw:
             lbl = QLabel("Текст пока не добавлен.\nНажмите «Редактировать текст» ниже,\nчтобы сохранить его офлайн.")
             lbl.setStyleSheet("color: #71717a; font-size: 14px; font-weight: 500; background: transparent;")
             self.lyrics_lines_lay.addWidget(lbl)
             self.lyrics_lines_lay.addStretch(1)
             return
-        lines = [ln for ln in raw.splitlines() if ln.strip()]
-        dur = max(1, self.host.player.duration())
-        pos = max(0, self.host.player.position())
-        active_idx = min(len(lines) - 1, int((pos / dur) * len(lines))) if lines else 0
         for idx, line in enumerate(lines):
             lbl = QLabel(line)
             lbl.setWordWrap(True)
@@ -4657,7 +4670,7 @@ class StatsPanel(QWidget):
         al.addWidget(at)
         self.top_text = QLabel("Пока нет записей о прослушиваниях.")
         self.top_text.setWordWrap(True)
-        self.top_text.setStyleSheet("font-size: 12px; color: #cbd5e1; border: none; line-height: 1.5;")
+        self.top_text.setStyleSheet("font-size: 12px; color: #cbd5e1; border: none;")
         al.addWidget(self.top_text)
         row3.addWidget(a_card, 2)
 
@@ -5071,6 +5084,14 @@ class DopamineSpekWindow(QMainWindow):
                 background-color: #0d8df0;
                 color: white;
             }
+            QToolTip {
+                background-color: #141922;
+                color: #eef1f5;
+                border: 1px solid #262e3a;
+                border-radius: 4px;
+                padding: 4px 8px;
+                font-size: 11px;
+            }
             QScrollBar:vertical { background: transparent; width: 6px; margin: 0; }
             QScrollBar::handle:vertical { background: #2b323d; border-radius: 3px; min-height: 24px; }
             QScrollBar::handle:vertical:hover { background: #3f4b5e; }
@@ -5477,7 +5498,7 @@ class DopamineSpekWindow(QMainWindow):
         til.addWidget(self.rp_cover, 0, Qt.AlignmentFlag.AlignCenter)
         self.rp_info_lbl = QLabel("Выберите трек")
         self.rp_info_lbl.setWordWrap(True)
-        self.rp_info_lbl.setStyleSheet("font-size: 12px; color: #cbd5e1; line-height: 1.5;")
+        self.rp_info_lbl.setStyleSheet("font-size: 12px; color: #cbd5e1;")
         til.addWidget(self.rp_info_lbl)
         til.addStretch(1)
         self.right_tabs.addTab(tab_info, "О треке")
@@ -5904,7 +5925,9 @@ class DopamineSpekWindow(QMainWindow):
         menu = QMenu(self)
         act_edit = QAction("Изменить название / папку...", self)
         act_del = QAction("Удалить раздел", self)
-        chosen = menu.exec([act_edit, act_del], global_pos)
+        menu.addAction(act_edit)
+        menu.addAction(act_del)
+        chosen = menu.exec(global_pos)
         if chosen is act_edit:
             dlg = CustomSectionDialog(self, sec["name"], sec["folder"])
             if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -7272,7 +7295,7 @@ class DopamineSpekWindow(QMainWindow):
             info = QVBoxLayout()
             t_lbl = QLabel(alb_title)
             t_lbl.setStyleSheet("font-size: 14px; font-weight: 600; color: #f8fafc; border: none;")
-            sub = QLabel(f"Альбом · {alb_artist} · {len(atr)} треков")
+            sub = QLabel(f"Альбом · {alb_artist} · {plural_tracks(len(atr))}")
             sub.setStyleSheet("font-size: 12px; color: #94a3b8; border: none;")
             info.addWidget(t_lbl)
             info.addWidget(sub)
