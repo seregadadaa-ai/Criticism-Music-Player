@@ -15,7 +15,7 @@ import wave
 import zipfile
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -25,6 +25,7 @@ from PyQt6.QtCore import (
     QMimeData,
     QPoint,
     QPointF,
+    QRect,
     QRectF,
     QSize,
     Qt,
@@ -158,21 +159,129 @@ def plural_tracks(n: int) -> str:
     return f"{n} треков"
 
 
-class NoWheelComboBox(QComboBox):
-    """QComboBox, который не меняет значение колёсиком при прокрутке страницы."""
+class _SigEmitter:
+    def __init__(self):
+        self._slots = []
+    def connect(self, fn):
+        self._slots.append(fn)
+    def emit(self, *args):
+        for fn in list(self._slots):
+            try:
+                fn(*args)
+            except TypeError:
+                fn()
+
+
+class DarkDropdown(QPushButton):
+    """100% кастомный тёмный выпадающий список без системных белых рамок Windows."""
+    currentIndexChanged = pyqtSignal(int)
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._items: List[Tuple[str, object]] = []
+        self._idx: int = -1
+        self._block_sig: bool = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMinimumHeight(32)
+        self.setStyleSheet(
+            "QPushButton { background-color: #14171D; color: #E5E7EB; border: 1px solid rgba(255,255,255,0.08); "
+            "border-radius: 8px; padding: 5px 28px 5px 12px; text-align: left; font-size: 12.5px; }"
+            "QPushButton:hover { background-color: #1C2029; border-color: rgba(255,255,255,0.16); }"
+        )
+        self.clicked.connect(self._open_menu)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx = self.width() - 14.0
+        cy = self.height() * 0.5
+        p.setPen(QPen(QColor("#9CA3AF"), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawLine(QPointF(cx - 4.0, cy - 1.8), QPointF(cx, cy + 2.2))
+        p.drawLine(QPointF(cx + 4.0, cy - 1.8), QPointF(cx, cy + 2.2))
+        p.end()
+
+    def _open_menu(self) -> None:
+        if not self._items:
+            return
+        menu = QMenu(self)
+        menu.setWindowFlags(menu.windowFlags() | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
+        menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        menu.setMinimumWidth(max(self.width(), 140))
+        menu.setStyleSheet(
+            "QMenu { background-color: #1A1E26; border: 1px solid rgba(255,255,255,0.10); border-radius: 10px; padding: 5px; color: #E5E7EB; }"
+            "QMenu::item { background: transparent; padding: 7px 14px; border-radius: 6px; font-size: 12.5px; margin: 1px 0; }"
+            "QMenu::item:selected { background-color: rgba(59,130,246,0.22); color: #FFFFFF; }"
+        )
+        acts = {}
+        for i, (txt, _data) in enumerate(self._items):
+            a = QAction(txt, menu)
+            if i == self._idx:
+                f = a.font()
+                f.setBold(True)
+                a.setFont(f)
+            menu.addAction(a)
+            acts[a] = i
+        chosen = menu.exec(self.mapToGlobal(QPoint(0, self.height() + 4)))
+        if chosen in acts:
+            self.setCurrentIndex(acts[chosen])
+
+    def addItem(self, text: str, data: object = None) -> None:
+        self._items.append((str(text), data))
+        if self._idx == -1:
+            self._idx = 0
+            self.setText(str(text))
+
+    def addItems(self, texts: List[str]) -> None:
+        for t in texts:
+            self.addItem(t, None)
+
+    def clear(self) -> None:
+        self._items.clear()
+        self._idx = -1
+        self.setText("")
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def currentIndex(self) -> int:
+        return self._idx
+
+    def currentText(self) -> str:
+        return self._items[self._idx][0] if 0 <= self._idx < len(self._items) else ""
+
+    def currentData(self) -> object:
+        return self._items[self._idx][1] if 0 <= self._idx < len(self._items) else None
+
+    def itemData(self, idx: int) -> object:
+        return self._items[idx][1] if 0 <= idx < len(self._items) else None
+
+    def findData(self, val: object) -> int:
+        for i, (_t, d) in enumerate(self._items):
+            if d == val:
+                return i
+        return -1
+
+    def blockSignals(self, b: bool) -> bool:
+        prev = self._block_sig
+        self._block_sig = bool(b)
+        return prev
+
+    def setCurrentIndex(self, idx: int) -> None:
+        if not (0 <= idx < len(self._items)):
+            return
+        changed = idx != self._idx
+        self._idx = idx
+        self.setText(self._items[idx][0])
+        if changed and not self._block_sig:
+            self.currentIndexChanged.emit(idx)
 
     def wheelEvent(self, event) -> None:
-        if self.view() and self.view().isVisible():
-            super().wheelEvent(event)
-        else:
-            event.ignore()
+        event.ignore()
 
 
 class NoWheelSpinBox(QSpinBox):
-    """QSpinBox, который не меняет значение колёсиком без явного фокуса."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -185,37 +294,34 @@ class NoWheelSpinBox(QSpinBox):
 
 
 class ToggleSwitch(QCheckBox):
-    """Современный переключатель в стиле Dopamine с подписью Да / Нет."""
+    """Современный переключатель (pill toggle) как на референсе настроек."""
     def __init__(self, label_text: str = "", parent=None):
         super().__init__(label_text, parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setMinimumHeight(28)
-        self.setStyleSheet("QCheckBox { background: transparent; border: none; color: #e2e8f0; spacing: 10px; }")
+        self.setFixedSize(46, 26)
         self.toggled.connect(lambda _c: self.update())
-
-    def sizeHint(self) -> QSize:
-        fm = self.fontMetrics()
-        tw = fm.horizontalAdvance("Нет") + 10
-        return QSize(46 + tw + 16, 28)
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         checked = self.isChecked()
-        pill_rect = QRectF(0, (self.height() - 22) / 2.0, 42, 22)
-        p.setPen(QPen(QColor("#1e9cff") if checked else QColor(255, 255, 255, 65), 1.4))
-        p.setBrush(QColor("#1e9cff") if checked else QColor(255, 255, 255, 16))
+        pill_rect = QRectF(1, (self.height() - 22) / 2.0, 42, 22)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#3B82F6") if checked else QColor("#272B35"))
         p.drawRoundedRect(pill_rect, 11, 11)
         knob_x = pill_rect.right() - 19 if checked else pill_rect.left() + 3
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#ffffff") if checked else QColor("#cbd5e1"))
+        p.setBrush(QColor("#FFFFFF"))
         p.drawEllipse(QRectF(knob_x, pill_rect.top() + 3, 16, 16))
-        p.setPen(QColor("#dce3ed") if checked else QColor("#8b95a5"))
-        f = p.font()
-        f.setPointSize(10)
-        p.setFont(f)
-        p.drawText(QRectF(52, 0, self.width() - 52, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "Да" if checked else "Нет")
         p.end()
+
+
+class _DoubleClickCard(QFrame):
+    doubleClicked = pyqtSignal()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.doubleClicked.emit()
+        super().mouseDoubleClickEvent(event)
 
 
 def is_path_in_folder(file_path: str, folder_path: str) -> bool:
@@ -1020,7 +1126,7 @@ class TagEditorDialog(QDialog):
         self.fetch_btn.setMinimumHeight(40)
         self.fetch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fetch_btn.setStyleSheet(
-            "QPushButton { background-color: #0d8df0; color: white; border: none; border-radius: 8px; "
+            "QPushButton { background-color: #3B82F6; color: white; border: none; border-radius: 8px; "
             "font-size: 13px; font-weight: 600; } "
             "QPushButton:hover { background-color: #219bf7; }"
         )
@@ -2353,15 +2459,14 @@ class DirectCutWaveformWidget(QWidget):
         dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
         sig = (
             w, h, round(dpr, 2), id(self.peaks), int(self.peaks.size),
-            round(self.total_dur, 4),
-            tuple(self.keep_ranges),
+            round(self.total_dur, 4), tuple(self.keep_ranges),
             tuple((round(a, 4), round(b, 4)) for a, b in self.selections),
             self.active_sel_idx, round(self.zoom, 4), round(self.scroll_frac, 5),
         )
         if self._wave_cache is None or self._wave_cache_sig != sig:
             pm = QPixmap(max(1, int(w * dpr)), max(1, int(h * dpr)))
             pm.setDevicePixelRatio(dpr)
-            pm.fill(QColor("#0a0c10"))
+            pm.fill(QColor("#0D0F12"))
             cp = QPainter(pm)
             for idx, (sa, sb) in enumerate(self.selections):
                 sx0 = self._sec_to_x(sa)
@@ -2374,11 +2479,8 @@ class DirectCutWaveformWidget(QWidget):
             n_peaks = self.peaks.size
             src_dur = max(1e-6, self.total_dur)
             span = max(1e-6, v1 - v0)
-            cyan_pen = QPen(QColor("#1eb4f2"), 1.0)
-            amber_pen = QPen(QColor("#f59e0b"), 1.0)
-            sel_list = self.selections
-
-            # Векторный расчёт высот вместо поэлементного np.max() в каждом кадре
+            cyan_pen = QPen(QColor("#3B82F6"), 1.0)
+            amber_pen = QPen(QColor("#F59E0B"), 1.0)
             step_px = 1 if w <= 1400 else 2
             cyan_lines = []
             amber_lines = []
@@ -2391,17 +2493,9 @@ class DirectCutWaveformWidget(QWidget):
                 i1 = max(i0 + 1, min(n_peaks, int((src_t1 / src_dur) * n_peaks) + 1))
                 val = float(self.peaks[i0:i1].max())
                 bh = max(1.0, val * amp_h)
-                in_sel = False
-                for sa, sb in sel_list:
-                    if sa <= ed_t0 <= sb:
-                        in_sel = True
-                        break
+                in_sel = any(sa <= ed_t0 <= sb for sa, sb in self.selections)
                 seg = (px, cy - bh, px, cy + bh)
-                if in_sel:
-                    amber_lines.append(seg)
-                else:
-                    cyan_lines.append(seg)
-
+                (amber_lines if in_sel else cyan_lines).append(seg)
             if cyan_lines:
                 cp.setPen(cyan_pen)
                 for x1, y1, x2, y2 in cyan_lines:
@@ -2410,35 +2504,30 @@ class DirectCutWaveformWidget(QWidget):
                 cp.setPen(amber_pen)
                 for x1, y1, x2, y2 in amber_lines:
                     cp.drawLine(QPointF(x1, y1), QPointF(x2, y2))
-
-            cp.setPen(QPen(QColor(15, 70, 105, 110), 1.0))
+            cp.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
             cp.drawLine(QPointF(0, cy), QPointF(w, cy))
-
-            for idx, (sa, sb) in enumerate(sel_list):
+            for idx, (sa, sb) in enumerate(self.selections):
                 sx0 = self._sec_to_x(sa)
                 sx1 = self._sec_to_x(sb)
                 is_act = idx == self.active_sel_idx
-                line_col = QColor("#fbbf24") if is_act else QColor(245, 158, 11, 180)
-                cap_col = QColor("#fbbf24") if is_act else QColor(245, 158, 11, 205)
-                cp.setPen(QPen(line_col, 1.5 if is_act else 1.0))
+                col = QColor("#FBBF24") if is_act else QColor(245, 158, 11, 180)
+                cp.setPen(QPen(col, 1.5 if is_act else 1.0))
                 if 0 <= sx0 <= w:
                     cp.drawLine(QPointF(sx0, 0), QPointF(sx0, h))
-                    cp.fillRect(QRectF(sx0, 0, 6, 4), cap_col)
+                    cp.fillRect(QRectF(sx0, 0, 6, 4), col)
                 if 0 <= sx1 <= w:
                     cp.drawLine(QPointF(sx1, 0), QPointF(sx1, h))
-                    cp.fillRect(QRectF(sx1 - 6, 0, 6, 4), cap_col)
+                    cp.fillRect(QRectF(sx1 - 6, 0, 6, 4), col)
             cp.end()
             self._wave_cache = pm
             self._wave_cache_sig = sig
 
         p.drawPixmap(0, 0, self._wave_cache)
-
         if self.playhead_sec >= 0:
             phx = self._sec_to_x(self.playhead_sec)
             if 0 <= phx <= w:
-                p.setPen(QPen(QColor("#ffffff"), 1.5))
+                p.setPen(QPen(QColor("#FFFFFF"), 1.5))
                 p.drawLine(QPointF(phx, 0), QPointF(phx, h))
-
         p.end()
 
 
@@ -3019,15 +3108,9 @@ class TransportIconButton(QPushButton):
 
         if self._kind in {"play", "pause"}:
             is_playing = self._kind == "pause"
-            if is_playing:
-                bg_c = QColor("#2979FF") if self._hovered else QColor("#1E88E5")
-                border_c = QColor("#60B8FF") if self._hovered else QColor("#2979FF")
-                fg = QColor("#FFFFFF")
-            else:
-                bg_c = QColor("#5B6575") if self._hovered else QColor("#4B5563")
-                border_c = QColor("#6B7687") if self._hovered else QColor("#4B5563")
-                fg = QColor("#F1F5F9")
-            p.setPen(QPen(border_c, 1.0))
+            bg_c = QColor("#FFFFFF") if self._hovered else QColor("#F3F4F6")
+            fg = QColor("#0D0F12")
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(bg_c)
             p.drawEllipse(QPointF(cx, cy), min(w, h) * 0.5 - 1.5, min(w, h) * 0.5 - 1.5)
 
@@ -3431,9 +3514,6 @@ class QueueItemWidget(QWidget):
         btn_minus.setFixedSize(20, 18)
         btn_minus.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_minus.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        btn_minus.setAutoRepeat(True)
-        btn_minus.setAutoRepeatDelay(300)
-        btn_minus.setAutoRepeatInterval(75)
         btn_minus.setStyleSheet(btn_style)
         btn_minus.clicked.connect(lambda: self.decRepeat.emit(self.path))
 
@@ -3441,9 +3521,6 @@ class QueueItemWidget(QWidget):
         btn_plus.setFixedSize(20, 18)
         btn_plus.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_plus.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        btn_plus.setAutoRepeat(True)
-        btn_plus.setAutoRepeatDelay(300)
-        btn_plus.setAutoRepeatInterval(75)
         btn_plus.setStyleSheet(btn_style)
         btn_plus.clicked.connect(lambda: self.incRepeat.emit(self.path))
 
@@ -4047,7 +4124,7 @@ class PiPCoverWindow(QDialog):
         self.card = QFrame(self)
         self.card.setObjectName("AppleMiniCard")
         self.card.setStyleSheet(
-            "QFrame#AppleMiniCard { background-color: #121214; border: 1px solid rgba(255,255,255,0.11); border-radius: 14px; }"
+            "QFrame#AppleMiniCard { background-color: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 14px; }"
         )
         outer.addWidget(self.card)
 
@@ -4241,7 +4318,7 @@ class PiPCoverWindow(QDialog):
             self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
             self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
             self.restore_btn.show()
-            self.ctrl_bar.setStyleSheet("QFrame { background: rgba(18,18,20,248); border-top: 1px solid rgba(255,255,255,0.08); border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }")
+            self.ctrl_bar.setStyleSheet("QFrame { background: #14171D; border: none; border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }")
             self.setMinimumSize(260, 320)
             self.setMaximumSize(16777215, 16777215)
             self.resize(312, 520)
@@ -4256,7 +4333,7 @@ class PiPCoverWindow(QDialog):
             self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
             self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
             self.restore_btn.show()
-            self.ctrl_bar.setStyleSheet("QFrame { background: rgba(18,18,20,248); border-top: 1px solid rgba(255,255,255,0.08); border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }")
+            self.ctrl_bar.setStyleSheet("QFrame { background: #14171D; border: none; border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }")
             self.setMinimumSize(260, 280)
             self.setMaximumSize(16777215, 16777215)
             self.resize(312, 460)
@@ -4269,7 +4346,7 @@ class PiPCoverWindow(QDialog):
             self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.restore_btn.show()
             self.ctrl_bar.setStyleSheet(
-                "QFrame { background: rgba(24, 24, 28, 224); border-top-left-radius: 14px; border-top-right-radius: 14px; border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }"
+                "QFrame { background: rgba(20, 23, 29, 238); border-radius: 13px; }"
             )
             self.setMinimumSize(200, 200)
             self.setMaximumSize(16777215, 16777215)
@@ -4409,31 +4486,22 @@ class PiPCoverWindow(QDialog):
     def _hit_edges(self, pos: QPoint) -> str:
         m = 8
         edges = ""
-        if pos.y() <= m:
-            edges += "t"
-        elif pos.y() >= self.height() - m:
-            edges += "b"
-        if pos.x() <= m:
-            edges += "l"
-        elif pos.x() >= self.width() - m:
-            edges += "r"
+        if pos.y() <= m: edges += "t"
+        elif pos.y() >= self.height() - m: edges += "b"
+        if pos.x() <= m: edges += "l"
+        elif pos.x() >= self.width() - m: edges += "r"
         return edges
 
     def _cursor_for_edges(self, edges: str):
-        if edges in ("tl", "br"):
-            return Qt.CursorShape.SizeFDiagCursor
-        if edges in ("tr", "bl"):
-            return Qt.CursorShape.SizeBDiagCursor
-        if edges in ("l", "r"):
-            return Qt.CursorShape.SizeHorCursor
-        if edges in ("t", "b"):
-            return Qt.CursorShape.SizeVerCursor
+        if edges in ("tl", "br"): return Qt.CursorShape.SizeFDiagCursor
+        if edges in ("tr", "bl"): return Qt.CursorShape.SizeBDiagCursor
+        if edges in ("l", "r"): return Qt.CursorShape.SizeHorCursor
+        if edges in ("t", "b"): return Qt.CursorShape.SizeVerCursor
         return Qt.CursorShape.ArrowCursor
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            pos = event.position().toPoint()
-            edges = self._hit_edges(pos)
+            edges = self._hit_edges(event.position().toPoint())
             if edges:
                 self._resize_edges = edges
                 self._resize_start_pos = event.globalPosition().toPoint()
@@ -4450,18 +4518,11 @@ class PiPCoverWindow(QDialog):
             dx = gpos.x() - self._resize_start_pos.x()
             dy = gpos.y() - self._resize_start_pos.y()
             g = QRect(self._resize_start_geo)
-            min_w = self.minimumWidth()
-            min_h = self.minimumHeight()
-            if "r" in self._resize_edges:
-                g.setRight(max(g.left() + min_w - 1, g.right() + dx))
-            if "b" in self._resize_edges:
-                g.setBottom(max(g.top() + min_h - 1, g.bottom() + dy))
-            if "l" in self._resize_edges:
-                new_left = min(g.right() - min_w + 1, g.left() + dx)
-                g.setLeft(new_left)
-            if "t" in self._resize_edges:
-                new_top = min(g.bottom() - min_h + 1, g.top() + dy)
-                g.setTop(new_top)
+            min_w, min_h = self.minimumWidth(), self.minimumHeight()
+            if "r" in self._resize_edges: g.setRight(max(g.left() + min_w - 1, g.right() + dx))
+            if "b" in self._resize_edges: g.setBottom(max(g.top() + min_h - 1, g.bottom() + dy))
+            if "l" in self._resize_edges: g.setLeft(min(g.right() - min_w + 1, g.left() + dx))
+            if "t" in self._resize_edges: g.setTop(min(g.bottom() - min_h + 1, g.top() + dy))
             self.setGeometry(g)
             event.accept()
             return
@@ -4514,7 +4575,13 @@ class PiPCoverWindow(QDialog):
         else:
             sub = h.now_artist.text()
         self.sub_lbl.setText(sub)
-        self._cover_pm = h.cover_cache.get(h.current_playing_path) if h.current_playing_path else None
+        p = h.current_playing_path
+        pm = h.cover_cache.get(p) if p else None
+        if p and (pm is None or pm.isNull()):
+            pm = extract_cover_pixmap(p, 320)
+            if pm and not pm.isNull():
+                h.cover_cache[p] = pm
+        self._cover_pm = pm
         self._update_cover_pixmap()
         playing = h.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         self.play_btn.set_kind("pause" if playing else "play")
@@ -4531,51 +4598,100 @@ class PiPCoverWindow(QDialog):
 
 
 class StatsDotMatrixWidget(QWidget):
-    """Roon-style 4-week Monday–Sunday activity dot matrix."""
+    """Интерактивная матрица активности за 4 недели: наведение и клик по дню."""
+    dayClicked = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(138)
+        self.setMinimumHeight(144)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._weeks: List[List[float]] = [[0.0] * 7 for _ in range(4)]
+        self._selected_iso: str = ""
+        self._hover_iso: str = ""
+
+    def _cell_date(self, wk_i: int, d_idx: int):
+        today = datetime.now().date()
+        mon_this = today - timedelta(days=today.weekday())
+        return mon_this - timedelta(days=(3 - wk_i) * 7) + timedelta(days=d_idx)
 
     def set_data(self, weeks: List[List[float]]) -> None:
         self._weeks = weeks
         self.update()
 
+    def _hit_cell(self, pos: QPoint):
+        w, h = self.width(), self.height()
+        left_pad, top_pad = 36, 22
+        cell_w = max(22, (w - left_pad - 16) / 7.0)
+        cell_h = max(22, (h - top_pad - 10) / 4.0)
+        if pos.x() < left_pad or pos.y() < top_pad:
+            return None
+        d_idx = int((pos.x() - left_pad) // cell_w)
+        wk_i = int((pos.y() - top_pad) // cell_h)
+        if 0 <= wk_i < 4 and 0 <= d_idx < 7:
+            return wk_i, d_idx
+        return None
+
+    def mouseMoveEvent(self, event) -> None:
+        hit = self._hit_cell(event.position().toPoint())
+        if hit:
+            wk_i, d_idx = hit
+            dt = self._cell_date(wk_i, d_idx)
+            iso = dt.isoformat()
+            mins = int(round(self._weeks[wk_i][d_idx] / 60.0))
+            self.setToolTip(f"{dt.strftime('%d.%m.%Y')} · {mins} мин (нажмите для деталей)")
+            if iso != self._hover_iso:
+                self._hover_iso = iso
+                self.update()
+        elif self._hover_iso:
+            self._hover_iso = ""
+            self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            hit = self._hit_cell(event.position().toPoint())
+            if hit:
+                iso = self._cell_date(hit[0], hit[1]).isoformat()
+                self._selected_iso = "" if self._selected_iso == iso else iso
+                self.dayClicked.emit(self._selected_iso)
+                self.update()
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
-        p.fillRect(self.rect(), QColor("#14171F"))
+        p.fillRect(self.rect(), QColor("#14171D"))
         days = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"]
         max_v = max((v for wk in self._weeks for v in wk), default=0.0) or 1.0
-        left_pad = 36
-        top_pad = 22
+        left_pad, top_pad = 36, 22
         cell_w = max(22, (w - left_pad - 16) / 7.0)
         cell_h = max(22, (h - top_pad - 10) / 4.0)
 
         p.setFont(QFont("Segoe UI", 9))
-        p.setPen(QColor("#64748b"))
+        p.setPen(QColor("#6B7280"))
         for d_idx, lbl in enumerate(days):
             cx = left_pad + d_idx * cell_w + cell_w * 0.5
             p.drawText(QRectF(cx - 16, 4, 32, 14), Qt.AlignmentFlag.AlignCenter, lbl)
 
         for wk_i, wk in enumerate(self._weeks):
             cy = top_pad + wk_i * cell_h + cell_h * 0.5
-            p.setPen(QColor("#475569"))
+            p.setPen(QColor("#4B5563"))
             p.drawText(QRectF(4, cy - 8, 28, 16), Qt.AlignmentFlag.AlignCenter, f"Н-{4 - wk_i}")
             for d_idx, val in enumerate(wk):
                 cx = left_pad + d_idx * cell_w + cell_w * 0.5
+                iso = self._cell_date(wk_i, d_idx).isoformat()
+                if iso == self._selected_iso or iso == self._hover_iso:
+                    p.setPen(QPen(QColor("#3B82F6") if iso == self._selected_iso else QColor(255, 255, 255, 70), 1.5))
+                    p.setBrush(QColor(59, 130, 246, 36) if iso == self._selected_iso else QColor(255, 255, 255, 16))
+                    p.drawRoundedRect(QRectF(cx - 15, cy - 13, 30, 26), 8, 8)
+                p.setPen(Qt.PenStyle.NoPen)
                 if val <= 0:
-                    p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QColor(255, 255, 255, 22))
+                    p.setBrush(QColor(255, 255, 255, 24))
                     p.drawEllipse(QPointF(cx, cy), 3.0, 3.0)
                 else:
                     ratio = min(1.0, val / max_v)
                     r = 4.5 + ratio * 7.5
-                    alpha = int(120 + ratio * 135)
-                    p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QColor(41, 121, 255, alpha))
+                    p.setBrush(QColor(59, 130, 246, int(125 + ratio * 130)))
                     p.drawEllipse(QPointF(cx, cy), r, r)
         p.end()
 
@@ -4595,7 +4711,7 @@ class StatsGenresDonutWidget(QWidget):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QColor("#14171F"))
+        p.fillRect(self.rect(), QColor("#14171D"))
         colors = ["#2979FF", "#34D399", "#F59E0B", "#A78BFA", "#F43F5E", "#38BDF8"]
         total = sum(v for _, v in self._items)
         sz = min(132, self.height() - 28)
@@ -4652,7 +4768,7 @@ class StatsListeningClockWidget(QWidget):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QColor("#14171F"))
+        p.fillRect(self.rect(), QColor("#14171D"))
         w, h = self.width(), self.height()
         cx, cy = w * 0.5, h * 0.5
         max_r = min(w, h) * 0.44
@@ -4710,7 +4826,7 @@ class StatsDecadesWidget(QWidget):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QColor("#14171F"))
+        p.fillRect(self.rect(), QColor("#14171D"))
         if not self._decades:
             p.end()
             return
@@ -4743,15 +4859,15 @@ class StatsPanel(QWidget):
         super().__init__()
         self.host = host
         self._period = "month"  # "day" | "week" | "month" | "year"
-        self.setStyleSheet("background-color: #0E1015;")
+        self.setStyleSheet("background-color: #0D0F12;")
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea { border: none; background: #0E1015; }")
+        scroll.setStyleSheet("QScrollArea { border: none; background: #0D0F12; }")
         body = QWidget()
-        body.setStyleSheet("background: #0E1015;")
+        body.setStyleSheet("background: #0D0F12;")
         self.lay = QVBoxLayout(body)
         self.lay.setContentsMargins(20, 16, 20, 20)
         self.lay.setSpacing(14)
@@ -4776,7 +4892,7 @@ class StatsPanel(QWidget):
 
         # Block 1: Summary + 4-week dot matrix
         b1 = QFrame()
-        b1.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; }")
+        b1.setStyleSheet("QFrame { background: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
         b1l = QVBoxLayout(b1)
         b1l.setContentsMargins(16, 14, 16, 14)
         self.summary_lbl = QLabel("0ч 00м")
@@ -4786,7 +4902,15 @@ class StatsPanel(QWidget):
         b1l.addWidget(self.summary_lbl)
         b1l.addWidget(self.summary_sub)
         self.dot_matrix = StatsDotMatrixWidget()
+        self.dot_matrix.dayClicked.connect(self._on_day_clicked)
         b1l.addWidget(self.dot_matrix)
+        self.day_detail_box = QFrame()
+        self.day_detail_box.setStyleSheet("QFrame { background: #1A1E26; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; }")
+        self.day_detail_lay = QVBoxLayout(self.day_detail_box)
+        self.day_detail_lay.setContentsMargins(14, 10, 14, 10)
+        self.day_detail_lay.setSpacing(6)
+        self.day_detail_box.hide()
+        b1l.addWidget(self.day_detail_box)
         self.lay.addWidget(b1)
 
         # Block 2: Genres Donut + Listening Clock + Decades
@@ -4794,7 +4918,7 @@ class StatsPanel(QWidget):
         row2.setSpacing(12)
 
         g_card = QFrame()
-        g_card.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; }")
+        g_card.setStyleSheet("QFrame { background: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
         gl = QVBoxLayout(g_card)
         gl.setContentsMargins(14, 12, 14, 12)
         gt = QLabel("Жанры")
@@ -4805,7 +4929,7 @@ class StatsPanel(QWidget):
         row2.addWidget(g_card, 1)
 
         c_card = QFrame()
-        c_card.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; }")
+        c_card.setStyleSheet("QFrame { background: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
         cl = QVBoxLayout(c_card)
         cl.setContentsMargins(14, 12, 14, 12)
         ct = QLabel("Часы активности (24ч)")
@@ -4819,7 +4943,7 @@ class StatsPanel(QWidget):
         row2.addWidget(c_card, 1)
 
         d_card = QFrame()
-        d_card.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; }")
+        d_card.setStyleSheet("QFrame { background: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
         dl = QVBoxLayout(d_card)
         dl.setContentsMargins(14, 12, 14, 12)
         dt = QLabel("Музыка по десятилетиям")
@@ -4836,12 +4960,12 @@ class StatsPanel(QWidget):
         row3.setSpacing(12)
 
         a_card = QFrame()
-        a_card.setStyleSheet("QFrame { background: #12151c; border: none; border-radius: 12px; }")
+        a_card.setStyleSheet("QFrame { background: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
         al = QVBoxLayout(a_card)
         al.setContentsMargins(16, 14, 16, 14)
         al.setSpacing(10)
         at = QLabel("Топ треков, исполнителей и альбомов")
-        at.setStyleSheet("font-size: 13.5px; font-weight: 600; color: #eef2f7; border: none;")
+        at.setStyleSheet("font-size: 13.5px; font-weight: 600; color: #f3f4f6; border: none;")
         al.addWidget(at)
         self.top_list_host = QWidget()
         self.top_list_host.setStyleSheet("background: transparent; border: none;")
@@ -4852,14 +4976,14 @@ class StatsPanel(QWidget):
         row3.addWidget(a_card, 2)
 
         col_card = QFrame()
-        col_card.setStyleSheet("QFrame { background: #12151c; border: none; border-radius: 12px; }")
+        col_card.setStyleSheet("QFrame { background: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
         coll = QVBoxLayout(col_card)
         coll.setContentsMargins(16, 14, 16, 14)
         coll.setSpacing(10)
         colt = QLabel("Коллаж альбомов (PNG)")
-        colt.setStyleSheet("font-size: 13.5px; font-weight: 600; color: #eef2f7; border: none;")
+        colt.setStyleSheet("font-size: 13.5px; font-weight: 600; color: #f3f4f6; border: none;")
         coll.addWidget(colt)
-        self.collage_size_combo = NoWheelComboBox()
+        self.collage_size_combo = DarkDropdown()
         self.collage_size_combo.addItems(["3 × 3", "4 × 4", "5 × 5"])
         coll.addWidget(self.collage_size_combo)
         self.collage_labels_chk = QCheckBox("Показывать названия и оценки")
@@ -4880,8 +5004,8 @@ class StatsPanel(QWidget):
         reset_row.addStretch(1)
         reset_btn = QPushButton("Сбросить статистику")
         reset_btn.setStyleSheet(
-            "QPushButton { background: rgba(239,68,68,0.14); color: #f87171; border: none; border-radius: 6px; padding: 8px 18px; font-size: 12.5px; font-weight: 600; }"
-            "QPushButton:hover { background: rgba(239,68,68,0.26); color: #fecaca; }"
+            "QPushButton { background: rgba(239,68,68,0.14); color: #f87171; border: 1px solid rgba(239,68,68,0.22); border-radius: 8px; padding: 8px 18px; font-size: 12.5px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(239,68,68,0.25); color: #fecaca; }"
         )
         reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         reset_btn.clicked.connect(self._reset_stats)
@@ -4984,21 +5108,21 @@ class StatsPanel(QWidget):
 
         def add_section(sec_title: str, entries: list) -> None:
             hl = QLabel(sec_title)
-            hl.setStyleSheet("font-size: 11px; font-weight: 700; color: #1e9cff; border: none; padding-top: 6px;")
+            hl.setStyleSheet("font-size: 11px; font-weight: 700; color: #3B82F6; border: none; padding-top: 6px;")
             self.top_list_lay.addWidget(hl)
             for idx, (cov_path, main_txt, sub_txt, cnt) in enumerate(entries, 1):
                 row_w = QFrame()
-                row_w.setStyleSheet("QFrame { background: rgba(255,255,255,0.03); border: none; border-radius: 8px; }")
+                row_w.setStyleSheet("QFrame { background: rgba(255,255,255,0.03); border: none; border-radius: 8px; } QFrame:hover { background: rgba(255,255,255,0.06); }")
                 rl = QHBoxLayout(row_w)
                 rl.setContentsMargins(8, 6, 12, 6)
                 rl.setSpacing(10)
                 num = QLabel(str(idx))
                 num.setFixedWidth(18)
-                num.setStyleSheet("color: #64748b; font-size: 12px; font-weight: 600; border: none;")
+                num.setStyleSheet("color: #6B7280; font-size: 12px; font-weight: 600; border: none;")
                 rl.addWidget(num)
                 cov = QLabel()
                 cov.setFixedSize(36, 36)
-                cov.setStyleSheet("background: #1a202c; border-radius: 6px; border: none;")
+                cov.setStyleSheet("background: #1A1E26; border-radius: 6px; border: none;")
                 if cov_path:
                     pm = self.host.cover_cache.get(cov_path) or extract_cover_pixmap(cov_path, 36)
                     if pm and not pm.isNull():
@@ -5007,22 +5131,22 @@ class StatsPanel(QWidget):
                 tc = QVBoxLayout()
                 tc.setSpacing(1)
                 mt = QLabel(main_txt)
-                mt.setStyleSheet("color: #f1f5f9; font-size: 12.5px; font-weight: 600; border: none;")
+                mt.setStyleSheet("color: #F3F4F6; font-size: 12.5px; font-weight: 600; border: none;")
                 tc.addWidget(mt)
                 if sub_txt:
                     st = QLabel(sub_txt)
-                    st.setStyleSheet("color: #8b95a5; font-size: 11px; border: none;")
+                    st.setStyleSheet("color: #9CA3AF; font-size: 11px; border: none;")
                     tc.addWidget(st)
                 rl.addLayout(tc, 1)
                 cl = QLabel(f"{cnt} просл.")
-                cl.setStyleSheet("color: #94a3b8; font-size: 11.5px; border: none;")
+                cl.setStyleSheet("color: #9CA3AF; font-size: 11.5px; border: none;")
                 rl.addWidget(cl)
                 self.top_list_lay.addWidget(row_w)
 
         if not rows:
             empty = QLabel("Запустите воспроизведение треков — статистика соберётся автоматически.")
             empty.setWordWrap(True)
-            empty.setStyleSheet("font-size: 12px; color: #8b95a5; border: none; padding: 8px 0;")
+            empty.setStyleSheet("font-size: 12px; color: #9CA3AF; border: none; padding: 8px 0;")
             self.top_list_lay.addWidget(empty)
         else:
             top_tr = [(tp, track_meta_map[tp][0], track_meta_map[tp][1], cnt) for tp, cnt in track_counts.most_common(5)]
@@ -5032,11 +5156,59 @@ class StatsPanel(QWidget):
             if top_al:
                 add_section("ТОП АЛЬБОМЫ", top_al)
 
+    def _on_day_clicked(self, iso_day: str) -> None:
+        while self.day_detail_lay.count():
+            it = self.day_detail_lay.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        if not iso_day:
+            self.day_detail_box.hide()
+            return
+        try:
+            dt = datetime.fromisoformat(iso_day).date()
+            start_ts = int(datetime(dt.year, dt.month, dt.day, 0, 0, 0).timestamp())
+            end_ts = start_ts + 86400
+            conn = sqlite3.connect(str(self.host._stats_db_path))
+            plays = conn.execute(
+                "SELECT title, artist, duration FROM play_events WHERE played_at >= ? AND played_at < ? ORDER BY played_at DESC LIMIT 30",
+                (start_ts, end_ts),
+            ).fetchall()
+            ratings = conn.execute(
+                "SELECT kind, target, old_score, new_score FROM rating_history WHERE changed_at >= ? AND changed_at < ? ORDER BY changed_at DESC LIMIT 20",
+                (start_ts, end_ts),
+            ).fetchall()
+            conn.close()
+        except Exception:
+            plays, ratings = [], []
+        hdr = QLabel(f"Активность за {iso_day} — прослушано: {len(plays)}, оценено: {len(ratings)}")
+        hdr.setStyleSheet("font-size: 13px; font-weight: 600; color: #3B82F6; border: none;")
+        self.day_detail_lay.addWidget(hdr)
+        if not plays and not ratings:
+            em = QLabel("В этот день записей о прослушиваниях и оценках нет.")
+            em.setStyleSheet("color: #9CA3AF; font-size: 12px; border: none;")
+            self.day_detail_lay.addWidget(em)
+        else:
+            if plays:
+                for ttl, art, dur in plays[:10]:
+                    row_l = QLabel(f"{ttl or 'Трек'} — {art or ''} ({format_time_sec(float(dur or 0))})")
+                    row_l.setStyleSheet("color: #E5E7EB; font-size: 12px; border: none;")
+                    self.day_detail_lay.addWidget(row_l)
+            if ratings:
+                rt_hdr = QLabel("Оценки за день:")
+                rt_hdr.setStyleSheet("color: #9CA3AF; font-size: 11px; font-weight: 600; border: none; padding-top: 4px;")
+                self.day_detail_lay.addWidget(rt_hdr)
+                for kind, target, _old_s, new_s in ratings[:10]:
+                    name = os.path.basename(target) if kind == "track" else target
+                    rl = QLabel(f"{name} -> {new_s}/10")
+                    rl.setStyleSheet("color: #F3F4F6; font-size: 12px; border: none;")
+                    self.day_detail_lay.addWidget(rl)
+        self.day_detail_box.show()
+
     def _reset_stats(self) -> None:
         ans = QMessageBox.question(
             self,
             "Сбросить статистику",
-            "Действительно удалить всю историю прослушиваний и статистику? Это действие нельзя отменить.",
+            "Действительно удалить всю историю прослушиваний и оценок? Это действие нельзя отменить.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -5050,6 +5222,7 @@ class StatsPanel(QWidget):
             conn.close()
         except Exception:
             pass
+        self.day_detail_box.hide()
         self.refresh()
 
     def _export_collage_png(self) -> None:
@@ -5085,7 +5258,7 @@ class StatsPanel(QWidget):
                     p.setFont(QFont("Segoe UI", 8))
                     p.drawText(QRectF(x + 8, y + cell - 20, cell - 16, 16), Qt.AlignmentFlag.AlignLeft, t.album_artist or t.artist)
             else:
-                p.fillRect(x, y, cell, cell, QColor("#14171F"))
+                p.fillRect(x, y, cell, cell, QColor("#14171D"))
 
         p.setPen(QColor("#e2e8f0"))
         p.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
@@ -5195,10 +5368,11 @@ class DopamineSpekWindow(QMainWindow):
     def _apply_styles(self) -> None:
         self.setStyleSheet("""
             QMainWindow, QWidget {
-                background-color: #0B0D10;
-                color: #E2E8F0;
+                background-color: #0D0F12;
+                color: #E5E7EB;
                 font-family: "Segoe UI", Arial, sans-serif;
                 font-size: 13px;
+                outline: none;
             }
             QPushButton#LogoBtn {
                 background-color: #1E88E5;
@@ -5262,7 +5436,7 @@ class DopamineSpekWindow(QMainWindow):
                 min-width: 210px;
             }
             QPushButton#BlueBtn {
-                background-color: #0d8df0;
+                background-color: #3B82F6;
                 color: white;
                 border: none;
                 border-radius: 4px;
@@ -5286,7 +5460,7 @@ class DopamineSpekWindow(QMainWindow):
                 font-size: 12px;
             }
             QPushButton#ScaleBtn[active="true"] {
-                background-color: #0d8df0;
+                background-color: #3B82F6;
                 color: white;
                 border-color: #0d8df0;
             }
@@ -5307,20 +5481,27 @@ class DopamineSpekWindow(QMainWindow):
                 background-color: #0f1216;
                 border: none;
                 gridline-color: transparent;
-                selection-background-color: #0d8df0;
+                selection-background-color: #3B82F6;
                 selection-color: #ffffff;
                 outline: none;
             }
             QTableWidget::item {
-                padding: 4px 8px;
-                border-bottom: 1px solid #161a20;
+                padding: 6px 10px;
+                border: none;
+                border-radius: 8px;
+            }
+            QTableWidget::item:hover {
+                background-color: rgba(255, 255, 255, 0.06);
+            }
+            QTableWidget::item:selected {
+                background-color: rgba(59, 130, 246, 0.22);
+                color: #FFFFFF;
             }
             QHeaderView::section {
-                background-color: #0f1216;
-                color: #9ba5b4;
+                background-color: transparent;
+                color: #9CA3AF;
                 border: none;
-                border-bottom: 1px solid #1f252e;
-                padding: 8px;
+                padding: 8px 10px;
                 font-size: 12px;
                 font-weight: 600;
             }
@@ -5336,72 +5517,61 @@ class DopamineSpekWindow(QMainWindow):
             }
             QListWidget::item:hover { background-color: #171d26; }
             QListWidget::item:selected {
-                background-color: #0d8df0;
+                background-color: #3B82F6;
                 color: #ffffff;
             }
             QMenu {
-                background-color: #141922;
-                border: 1px solid #262e3a;
-                border-radius: 6px;
-                padding: 4px;
-                color: #eef1f5;
+                background-color: #1A1E26;
+                border: 1px solid rgba(255,255,255,0.10);
+                border-radius: 10px;
+                padding: 5px;
+                color: #E5E7EB;
             }
             QMenu::item {
-                padding: 7px 16px;
-                border-radius: 4px;
+                padding: 7px 14px;
+                border-radius: 6px;
             }
             QMenu::item:selected {
-                background-color: #0d8df0;
-                color: white;
+                background-color: rgba(59,130,246,0.24);
+                color: #FFFFFF;
             }
             QToolTip {
-                background-color: #141922;
-                color: #eef1f5;
-                border: 1px solid #262e3a;
-                border-radius: 5px;
-                padding: 5px 9px;
+                background-color: #1A1E26;
+                color: #F3F4F6;
+                border: 1px solid rgba(255,255,255,0.10);
+                border-radius: 8px;
+                padding: 5px 10px;
                 font-size: 11px;
             }
             QComboBox {
-                background-color: #161a22;
-                color: #e2e8f0;
-                border: none;
-                border-radius: 6px;
-                padding: 6px 12px;
+                background-color: #14171D;
+                color: #E5E7EB;
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 8px;
+                padding: 5px 12px;
                 outline: none;
             }
-            QComboBox:hover { background-color: #1e2430; }
-            QComboBox::drop-down {
-                border: none;
-                width: 22px;
-                background: transparent;
-            }
+            QComboBox::drop-down { border: none; width: 20px; background: transparent; }
             QComboBox QAbstractItemView {
-                background-color: #141821;
-                color: #e2e8f0;
-                border: 1px solid rgba(255,255,255,0.09);
-                border-radius: 6px;
-                selection-background-color: #0d8df0;
-                selection-color: #ffffff;
+                background-color: #1A1E26;
+                color: #E5E7EB;
+                border: 1px solid rgba(255,255,255,0.10);
+                border-radius: 10px;
+                selection-background-color: rgba(59,130,246,0.24);
+                selection-color: #FFFFFF;
                 outline: none;
                 padding: 4px;
             }
             QSpinBox {
-                background-color: #161a22;
-                color: #e2e8f0;
-                border: none;
-                border-radius: 6px;
-                padding: 6px 10px;
+                background-color: #14171D;
+                color: #E5E7EB;
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 8px;
+                padding: 5px 10px;
                 outline: none;
             }
-            QScrollArea, QFrame, QAbstractScrollArea {
-                border: none;
-                outline: none;
-            }
-            QDialog, QMessageBox {
-                background-color: #11151d;
-                color: #e2e8f0;
-            }
+            QScrollArea, QAbstractScrollArea { border: none; outline: none; }
+            QDialog, QMessageBox { background-color: #14171D; color: #E5E7EB; border-radius: 12px; }
             QScrollBar:vertical { background: transparent; width: 6px; margin: 0; }
             QScrollBar::handle:vertical { background: #2b323d; border-radius: 3px; min-height: 24px; }
             QScrollBar::handle:vertical:hover { background: #3f4b5e; }
@@ -5422,7 +5592,7 @@ class DopamineSpekWindow(QMainWindow):
 
         top_bar = QFrame()
         top_bar.setFixedHeight(48)
-        top_bar.setStyleSheet("background-color: #14171F; border-bottom: 1px solid rgba(255,255,255,0.06);")
+        top_bar.setStyleSheet("background-color: #0D0F12; border: none;")
         tb = QHBoxLayout(top_bar)
         tb.setContentsMargins(10, 0, 12, 0)
         tb.setSpacing(6)
@@ -5470,7 +5640,7 @@ class DopamineSpekWindow(QMainWindow):
         # Minimal left sidebar: ONLY Recently Added & Recently Played (can be completely hidden)
         self.sidebar = QFrame()
         self.sidebar.setFixedWidth(188)
-        self.sidebar.setStyleSheet("QFrame { background-color: #10131A; border-right: 1px solid rgba(255,255,255,0.06); }")
+        self.sidebar.setStyleSheet("QFrame { background-color: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
         sbl = QVBoxLayout(self.sidebar)
         sbl.setContentsMargins(8, 12, 8, 12)
         sbl.setSpacing(4)
@@ -5514,12 +5684,11 @@ class DopamineSpekWindow(QMainWindow):
 
         bottom = QFrame()
         bottom.setFixedHeight(84)
-        bottom.setStyleSheet("background-color: #0e1015; border-top: 1px solid rgba(255,255,255,0.06);")
+        bottom.setStyleSheet("QFrame { background-color: #14171D; border: none; border-top: 1px solid rgba(255,255,255,0.06); }")
         bl = QHBoxLayout(bottom)
         bl.setContentsMargins(18, 8, 18, 10)
         bl.setSpacing(18)
 
-        # Left zone: cover + title/artist
         left_zone = QWidget()
         left_zone.setStyleSheet("background: transparent; border: none;")
         ll = QHBoxLayout(left_zone)
@@ -5528,21 +5697,20 @@ class DopamineSpekWindow(QMainWindow):
 
         self.now_cover = QLabel()
         self.now_cover.setFixedSize(50, 50)
-        self.now_cover.setStyleSheet("background: #1a1f27; border-radius: 8px; border: none;")
+        self.now_cover.setStyleSheet("background: #1A1E26; border-radius: 8px; border: none;")
         ll.addWidget(self.now_cover)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
         self.now_title = QLabel("Выберите трек")
-        self.now_title.setStyleSheet("font-size: 13.5px; font-weight: 600; color: #f8fafc; border: none;")
+        self.now_title.setStyleSheet("font-size: 13.5px; font-weight: 600; color: #F9FAFB; border: none;")
         self.now_artist = QLabel("Добавьте папку или аудиофайлы")
-        self.now_artist.setStyleSheet("font-size: 11.5px; color: #8b95a5; border: none;")
+        self.now_artist.setStyleSheet("font-size: 11.5px; color: #9CA3AF; border: none;")
         title_col.addWidget(self.now_title)
         title_col.addWidget(self.now_artist)
         ll.addLayout(title_col, 1)
         bl.addWidget(left_zone, 1)
 
-        # Center zone: original transport buttons on top, sleek seekbar with timestamps below
         center_zone = QWidget()
         center_zone.setStyleSheet("background: transparent; border: none;")
         center_zone.setMinimumWidth(420)
@@ -5556,10 +5724,7 @@ class DopamineSpekWindow(QMainWindow):
         self.repeat_off_btn = TransportIconButton("repeat_off", 30)
         self.repeat_off_btn.setToolTip("Отключить повтор (только вне Playlist)")
         self.repeat_btn = TransportIconButton("repeat", 30)
-        self.repeat_btn.setToolTip("Повтор трека вне Playlist (удерживайте для быстрого выбора)")
-        self.repeat_btn.setAutoRepeat(True)
-        self.repeat_btn.setAutoRepeatDelay(340)
-        self.repeat_btn.setAutoRepeatInterval(110)
+        self.repeat_btn.setToolTip("Повтор трека вне Playlist (на 10-е нажатие — ввод числа, 100+ = ∞)")
         self.prev_btn = TransportIconButton("prev", 30)
         self.play_btn = TransportIconButton("play", 38)
         self.next_btn = TransportIconButton("next", 30)
@@ -5582,7 +5747,7 @@ class DopamineSpekWindow(QMainWindow):
         self.time_elapsed_lbl = QLabel("0:00")
         self.time_elapsed_lbl.setFixedWidth(38)
         self.time_elapsed_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.time_elapsed_lbl.setStyleSheet("font-family: Consolas, monospace; font-size: 11px; color: #8b95a5; border: none;")
+        self.time_elapsed_lbl.setStyleSheet("font-family: Consolas, monospace; font-size: 11px; color: #9CA3AF; border: none;")
         seek_row.addWidget(self.time_elapsed_lbl)
 
         self.seek_slider = MinimalSeekSlider(Qt.Orientation.Horizontal)
@@ -5594,7 +5759,7 @@ class DopamineSpekWindow(QMainWindow):
         self.time_total_lbl = QLabel("0:00")
         self.time_total_lbl.setFixedWidth(38)
         self.time_total_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self.time_total_lbl.setStyleSheet("font-family: Consolas, monospace; font-size: 11px; color: #8b95a5; border: none;")
+        self.time_total_lbl.setStyleSheet("font-family: Consolas, monospace; font-size: 11px; color: #9CA3AF; border: none;")
         seek_row.addWidget(self.time_total_lbl)
         czl.addLayout(seek_row)
 
@@ -5603,7 +5768,6 @@ class DopamineSpekWindow(QMainWindow):
         bl.addWidget(center_zone, 2)
         self._update_repeat_buttons()
 
-        # Right zone: rating + volume
         right_zone = QWidget()
         right_zone.setStyleSheet("background: transparent; border: none;")
         rl = QHBoxLayout(right_zone)
@@ -5651,6 +5815,11 @@ class DopamineSpekWindow(QMainWindow):
 
         header.addWidget(self.btn_mode_spectrum)
         header.addWidget(self.btn_mode_real)
+        spek_play_btn = QPushButton("Слушать трек")
+        spek_play_btn.setObjectName("BlueBtn")
+        spek_play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        spek_play_btn.clicked.connect(lambda: self._toggle_play() if self.current_playing_path else (self._play_track(self.filtered_tracks[0], "library") if self.filtered_tracks else None))
+        header.addWidget(spek_play_btn)
         header.addStretch()
 
         self.verdict_banner = QLabel("Ожидание трека для проверки качества")
@@ -5687,7 +5856,7 @@ class DopamineSpekWindow(QMainWindow):
         self.search_input.textChanged.connect(self._refresh_table)
         search_row.addWidget(self.search_input, 1)
 
-        self.search_scope_combo = NoWheelComboBox()
+        self.search_scope_combo = DarkDropdown()
         self.search_scope_combo.addItems(["Всё", "Название", "Исполнитель", "Альбом", "Теги"])
         self.search_scope_combo.setToolTip("Область поиска")
         self.search_scope_combo.setStyleSheet(
@@ -5707,13 +5876,12 @@ class DopamineSpekWindow(QMainWindow):
         self.section_path_lbl.setStyleSheet("color: #6d798b; font-size: 12px; margin-left: 6px;")
         toolbar.addWidget(self.section_path_lbl)
 
-        # Compact dropdown switcher: Треки / Исполнители / Альбомы
         self.cat_btns: Dict[str, QPushButton] = {}
-        self.cat_combo = NoWheelComboBox()
+        self.cat_combo = DarkDropdown()
         self.cat_combo.addItem("Треки", "tracks")
         self.cat_combo.addItem("Исполнители", "artists")
         self.cat_combo.addItem("Альбомы", "albums")
-        self.cat_combo.setMinimumWidth(140)
+        self.cat_combo.setMinimumWidth(148)
         self.cat_combo.currentIndexChanged.connect(
             lambda idx: self._set_grid_category(self.cat_combo.itemData(idx) or "tracks")
         )
@@ -5734,7 +5902,7 @@ class DopamineSpekWindow(QMainWindow):
             self.scale_btns[key] = b
             toolbar.addWidget(b)
 
-        self.sort_combo = NoWheelComboBox()
+        self.sort_combo = DarkDropdown()
         self.sort_combo.addItems(["Своя сортировка", "По названию (А–Я)", "По исполнителю", "По качеству", "По размеру"])
         self.sort_combo.setCurrentIndex(1)
         self.sort_combo.setStyleSheet("background: #14171F; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 5px 10px;")
@@ -5785,7 +5953,7 @@ class DopamineSpekWindow(QMainWindow):
 
         side = QFrame()
         side.setFixedWidth(274)
-        side.setStyleSheet("background-color: #10131A; border-left: 1px solid rgba(255,255,255,0.06);")
+        side.setStyleSheet("QFrame { background-color: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
         sl = QVBoxLayout(side)
         sl.setContentsMargins(10, 10, 10, 10)
         sl.setSpacing(8)
@@ -5953,126 +6121,147 @@ class DopamineSpekWindow(QMainWindow):
         scroll.setWidget(w)
         outer_lay.addWidget(scroll)
 
-        lay.setContentsMargins(42, 28, 42, 36)
-        lay.setSpacing(6)
+        lay.setContentsMargins(28, 22, 28, 28)
+        lay.setSpacing(14)
 
-        def add_sec_title(txt: str) -> None:
-            if lay.count() > 0:
-                lay.addSpacing(18)
-            hl = QLabel(txt)
-            hl.setStyleSheet("font-size: 22px; font-weight: 400; color: #1e9cff; border: none; padding-bottom: 4px;")
-            lay.addWidget(hl)
+        title = QLabel("Настройки")
+        title.setStyleSheet("font-size: 24px; font-weight: 700; color: #F9FAFB; border: none;")
+        lay.addWidget(title)
+        sub = QLabel("Управление плеером, аудио и библиотекой")
+        sub.setStyleSheet("font-size: 12.5px; color: #9CA3AF; border: none; padding-bottom: 6px;")
+        lay.addWidget(sub)
 
-        def add_toggle_row(desc_txt: str, slot) -> ToggleSwitch:
-            lbl = QLabel(desc_txt)
+        def make_card(head_txt: str) -> Tuple[QFrame, QVBoxLayout]:
+            f = QFrame()
+            f.setStyleSheet("QFrame { background-color: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
+            fl = QVBoxLayout(f)
+            fl.setContentsMargins(18, 16, 18, 16)
+            fl.setSpacing(12)
+            hl = QLabel(head_txt)
+            hl.setStyleSheet("font-size: 14px; font-weight: 600; color: #F3F4F6; border: none;")
+            fl.addWidget(hl)
+            return f, fl
+
+        def add_switch_row(parent_lay: QVBoxLayout, label_txt: str, slot) -> ToggleSwitch:
+            row = QHBoxLayout()
+            lbl = QLabel(label_txt)
             lbl.setWordWrap(True)
-            lbl.setStyleSheet("font-size: 13px; color: #dce3ed; border: none; padding-top: 6px;")
-            lay.addWidget(lbl)
+            lbl.setStyleSheet("font-size: 12.5px; color: #D1D5DB; border: none;")
+            row.addWidget(lbl, 1)
             sw = ToggleSwitch()
             sw.toggled.connect(slot)
-            lay.addWidget(sw)
+            row.addWidget(sw, 0)
+            parent_lay.addLayout(row)
             return sw
 
-        add_sec_title("Интерфейс")
-        self.right_info_tabs_checkbox = add_toggle_row(
-            "Показывать вкладки «О треке» и «Текст» в правой панели",
+        cols = QHBoxLayout()
+        cols.setSpacing(14)
+        left_col = QVBoxLayout()
+        left_col.setSpacing(14)
+        right_col = QVBoxLayout()
+        right_col.setSpacing(14)
+
+        ui_card, uil = make_card("Внешний вид и интерфейс")
+        self.right_info_tabs_checkbox = add_switch_row(
+            uil,
+            "Показывать вкладки «О треке» и «Текст» справа",
             lambda c: (setattr(self, "show_right_info_tabs", c), self._sync_right_tabs(), self._save_state()),
         )
-        self.yt_badges_checkbox = add_toggle_row(
-            "Показывать значок YouTube рядом с названием трека",
+        self.yt_badges_checkbox = add_switch_row(
+            uil,
+            "Значок YouTube рядом с названием трека",
             lambda c: (setattr(self, "youtube_badges_enabled", c), self._save_state(), self._refresh_table()),
         )
-        self.trash_checkbox = add_toggle_row(
-            "Внутренняя корзина — удалённые треки попадают во вкладку «Корзина»",
+        self.trash_checkbox = add_switch_row(
+            uil,
+            "Внутренняя корзина (вкладка «Корзина»)",
             lambda c: (setattr(self, "trash_enabled", c), self._save_state(), self._rebuild_nav()),
         )
-
         restore_tabs_btn = QPushButton("Восстановить скрытые разделы")
-        restore_tabs_btn.setObjectName("DarkBtn")
-        restore_tabs_btn.setStyleSheet("QPushButton { background: #191d26; color: #dce3ed; border: none; border-radius: 5px; padding: 7px 14px; } QPushButton:hover { background: #232a36; }")
-        restore_tabs_btn.setFixedWidth(240)
+        restore_tabs_btn.setStyleSheet("QPushButton { background: #1A1E26; color: #E5E7EB; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 7px 14px; font-size: 12px; } QPushButton:hover { background: #232833; }")
         restore_tabs_btn.clicked.connect(self._restore_hidden_tabs)
-        lay.addSpacing(6)
-        lay.addWidget(restore_tabs_btn)
+        uil.addWidget(restore_tabs_btn)
+        left_col.addWidget(ui_card)
 
-        add_sec_title("Воспроизведение")
-        self.norm_checkbox = add_toggle_row(
-            "Нормализатор громкости — выравнивает тихие и громкие треки",
-            self._on_normalizer_toggled,
-        )
-        self.album_chain_checkbox = add_toggle_row(
-            "Цепочка альбомов — авто-переход к следующему альбому",
-            self._on_album_chain_toggled,
-        )
-        self.ll_autoremove_checkbox = add_toggle_row(
-            "Убирать альбом из «Послушать позже» при 100% прослушивании",
+        pb_card, pbl = make_card("Аудио и воспроизведение")
+        self.norm_checkbox = add_switch_row(pbl, "Нормализатор громкости", self._on_normalizer_toggled)
+        self.album_chain_checkbox = add_switch_row(pbl, "Цепочка альбомов (Album Chain)", self._on_album_chain_toggled)
+        self.ll_autoremove_checkbox = add_switch_row(
+            pbl,
+            "Убирать из «Слушать позже» при 100%",
             lambda c: (setattr(self, "listen_later_auto_remove", c), self._save_state()),
         )
-        self.battle_checkbox = add_toggle_row(
+        self.battle_checkbox = add_switch_row(
+            pbl,
             "Турнир «Битва года» в Статистике",
             lambda c: (setattr(self, "battle_of_year_enabled", c), self._save_state()),
         )
-
-        dev_lbl = QLabel("Устройство вывода звука")
-        dev_lbl.setStyleSheet("font-size: 13px; color: #dce3ed; border: none; padding-top: 10px;")
-        lay.addWidget(dev_lbl)
-        self.output_combo = NoWheelComboBox()
-        self.output_combo.setMaximumWidth(340)
+        dev_lbl = QLabel("Устройство вывода")
+        dev_lbl.setStyleSheet("font-size: 11.5px; color: #9CA3AF; border: none;")
+        pbl.addWidget(dev_lbl)
+        self.output_combo = DarkDropdown()
         self._populate_output_devices()
         self.output_combo.currentIndexChanged.connect(self._on_output_device_selected)
-        lay.addWidget(self.output_combo)
+        pbl.addWidget(self.output_combo)
+        left_col.addWidget(pb_card)
+        left_col.addStretch(1)
 
-        add_sec_title("Статистика")
-        thr_lbl = QLabel("Порог засчитывания прослушивания (меньше — считается пропуском)")
-        thr_lbl.setStyleSheet("font-size: 13px; color: #dce3ed; border: none; padding-top: 4px;")
-        lay.addWidget(thr_lbl)
+        st_card, stl = make_card("Статистика")
+        thr_lbl = QLabel("Порог засчитывания прослушивания")
+        thr_lbl.setStyleSheet("font-size: 11.5px; color: #9CA3AF; border: none;")
+        stl.addWidget(thr_lbl)
         thr_row = QHBoxLayout()
-        thr_row.setSpacing(10)
-        self.thr_mode_combo = NoWheelComboBox()
+        thr_row.setSpacing(8)
+        self.thr_mode_combo = DarkDropdown()
         self.thr_mode_combo.addItems(["% от трека", "Секунды"])
-        self.thr_mode_combo.setFixedWidth(160)
+        self.thr_mode_combo.setMinimumWidth(140)
         self.thr_mode_combo.currentIndexChanged.connect(lambda idx: (setattr(self, "stats_threshold_mode", "seconds" if idx == 1 else "percent"), self._save_state()))
         self.thr_val_spin = NoWheelSpinBox()
         self.thr_val_spin.setRange(1, 600)
         self.thr_val_spin.setValue(self.stats_threshold_value)
-        self.thr_val_spin.setFixedWidth(96)
+        self.thr_val_spin.setFixedWidth(92)
         self.thr_val_spin.valueChanged.connect(lambda v: (setattr(self, "stats_threshold_value", int(v)), self._save_state()))
-        thr_row.addWidget(self.thr_mode_combo)
+        thr_row.addWidget(self.thr_mode_combo, 1)
         thr_row.addWidget(self.thr_val_spin)
-        thr_row.addStretch(1)
-        lay.addLayout(thr_row)
+        stl.addLayout(thr_row)
+        right_col.addWidget(st_card)
 
-        add_sec_title("DirectCut")
-        dc_lbl = QLabel("Действие по умолчанию при сохранении результата")
-        dc_lbl.setStyleSheet("font-size: 13px; color: #dce3ed; border: none; padding-top: 4px;")
-        lay.addWidget(dc_lbl)
-        self.dc_save_combo = NoWheelComboBox()
+        dc_card, dcl = make_card("DirectCut")
+        dc_lbl = QLabel("Сохранение по умолчанию")
+        dc_lbl.setStyleSheet("font-size: 11.5px; color: #9CA3AF; border: none;")
+        dcl.addWidget(dc_lbl)
+        self.dc_save_combo = DarkDropdown()
         self.dc_save_combo.addItems(["Всегда спрашивать", "Заменять оригинальный файл", "Сохранять как копию"])
-        self.dc_save_combo.setMaximumWidth(280)
         self.dc_save_combo.currentIndexChanged.connect(self._on_dc_save_combo_changed)
-        lay.addWidget(self.dc_save_combo)
+        dcl.addWidget(self.dc_save_combo)
+        right_col.addWidget(dc_card)
 
-        add_sec_title("Резервная копия и библиотека")
-        bk_desc = QLabel("Сохраняет оценки, историю, теги, плейлисты, статистику SQLite и настройки в один ZIP.")
+        bk_card, bkl = make_card("Резервная копия и библиотека")
+        bk_desc = QLabel("Оценки, история, теги, плейлисты и статистика SQLite в одном ZIP.")
         bk_desc.setWordWrap(True)
-        bk_desc.setStyleSheet("font-size: 12.5px; color: #8b95a5; border: none; padding-bottom: 6px;")
-        lay.addWidget(bk_desc)
+        bk_desc.setStyleSheet("font-size: 12px; color: #9CA3AF; border: none;")
+        bkl.addWidget(bk_desc)
         bk_row = QHBoxLayout()
-        bk_row.setSpacing(10)
+        bk_row.setSpacing(8)
         btn_exp = QPushButton("Экспорт ZIP")
         btn_exp.setObjectName("BlueBtn")
         btn_exp.clicked.connect(self._export_zip_backup)
         btn_imp = QPushButton("Восстановить ZIP")
-        btn_imp.setStyleSheet("QPushButton { background: #191d26; color: #dce3ed; border: none; border-radius: 5px; padding: 7px 14px; } QPushButton:hover { background: #232a36; }")
+        btn_imp.setStyleSheet("QPushButton { background: #1A1E26; color: #E5E7EB; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 7px 14px; font-size: 12px; } QPushButton:hover { background: #232833; }")
         btn_imp.clicked.connect(self._import_zip_backup)
-        clear_lib_btn = QPushButton("Очистить список треков")
-        clear_lib_btn.setStyleSheet("QPushButton { background: rgba(239,68,68,0.14); color: #f87171; border: none; border-radius: 5px; padding: 7px 14px; } QPushButton:hover { background: rgba(239,68,68,0.24); }")
-        clear_lib_btn.clicked.connect(self._clear_library)
         bk_row.addWidget(btn_exp)
         bk_row.addWidget(btn_imp)
-        bk_row.addWidget(clear_lib_btn)
-        bk_row.addStretch(1)
-        lay.addLayout(bk_row)
+        bkl.addLayout(bk_row)
+        clear_lib_btn = QPushButton("Очистить список треков")
+        clear_lib_btn.setStyleSheet("QPushButton { background: rgba(239,68,68,0.14); color: #f87171; border: 1px solid rgba(239,68,68,0.22); border-radius: 8px; padding: 7px 14px; font-size: 12px; } QPushButton:hover { background: rgba(239,68,68,0.24); }")
+        clear_lib_btn.clicked.connect(self._clear_library)
+        bkl.addWidget(clear_lib_btn)
+        right_col.addWidget(bk_card)
+        right_col.addStretch(1)
+
+        cols.addLayout(left_col, 1)
+        cols.addLayout(right_col, 1)
+        lay.addLayout(cols)
         lay.addStretch(1)
         return outer
 
@@ -6083,7 +6272,7 @@ class DopamineSpekWindow(QMainWindow):
         lay.setSpacing(12)
 
         top = QHBoxLayout()
-        title = QLabel("Оценки (1–10)")
+        title = QLabel("Оценки")
         title.setStyleSheet("font-size: 20px; font-weight: 600;")
         top.addWidget(title)
         top.addStretch()
@@ -6113,7 +6302,7 @@ class DopamineSpekWindow(QMainWindow):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(12)
-        title = QLabel("Послушать позже")
+        title = QLabel("Слушать позже")
         title.setStyleSheet("font-size: 20px; font-weight: 600;")
         lay.addWidget(title)
 
@@ -6197,7 +6386,7 @@ class DopamineSpekWindow(QMainWindow):
             "directcut": "DIRECTCUT",
             "playlists": "ПЛЕЙЛИСТЫ",
             "ratings": "ОЦЕНКИ",
-            "listenlater": "ПОЗЖЕ",
+            "listenlater": "СЛУШАТЬ ПОЗЖЕ",
             "settings": "НАСТРОЙКИ",
         }
         if self.trash_enabled:
@@ -6538,7 +6727,7 @@ class DopamineSpekWindow(QMainWindow):
                 g_tr = groups[name]
                 card = QFrame()
                 card.setCursor(Qt.CursorShape.PointingHandCursor)
-                card.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; } QFrame:hover { border-color: #2979FF; }")
+                card.setStyleSheet("QFrame { background: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; } QFrame:hover { border-color: #2979FF; }")
                 cl = QVBoxLayout(card)
                 cl.setContentsMargins(10, 12, 10, 10)
                 cl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -6571,7 +6760,7 @@ class DopamineSpekWindow(QMainWindow):
                 t0 = g_tr[0]
                 card = QFrame()
                 card.setCursor(Qt.CursorShape.PointingHandCursor)
-                card.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; } QFrame:hover { border-color: #2979FF; }")
+                card.setStyleSheet("QFrame { background: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; } QFrame:hover { border-color: #2979FF; }")
                 cl = QVBoxLayout(card)
                 cl.setContentsMargins(10, 10, 10, 10)
                 cov = QLabel()
@@ -6885,6 +7074,8 @@ class DopamineSpekWindow(QMainWindow):
         self._apply_output_volume()
         self.player.play()
         QTimer.singleShot(80, self._apply_output_volume)
+        if getattr(self, "pip_window", None) is not None and self.pip_window.isVisible():
+            self.pip_window.sync_from_host()
         self.now_title.setText(meta.title)
         self.now_artist.setText(meta.artist)
         pix = self.cover_cache.get(meta.path) or extract_cover_pixmap(meta.path, 46)
@@ -7121,7 +7312,6 @@ class DopamineSpekWindow(QMainWindow):
         self._fade_to_volume(saved_vol)
 
     def _on_audio_outputs_changed(self) -> None:
-        # Smart Output Guard: auto-pause only when default device REALLY changed
         cur_default = QMediaDevices.defaultAudioOutput()
         new_id = bytes(cur_default.id()).decode("utf-8", errors="ignore")
         changed = bool(self.last_output_id and new_id != self.last_output_id)
@@ -7340,7 +7530,6 @@ class DopamineSpekWindow(QMainWindow):
             self._hide_mini_players()
 
     def changeEvent(self, event) -> None:
-        # Open compact square PiP Cover Mini-Player when OS minimize ("—") is clicked!
         if event.type() == QEvent.Type.WindowStateChange:
             if self.isMinimized():
                 if self.pip_window is None:
@@ -7690,15 +7879,16 @@ class DopamineSpekWindow(QMainWindow):
             atr = self._album_tracks_for_key(key)
             alb_title = entry.get("album") or (atr[0].album if atr else "Без альбома")
             alb_artist = entry.get("artist") or ((atr[0].album_artist or atr[0].artist) if atr else "")
-            card = QFrame()
-            card.setStyleSheet("QFrame { background: #14171F; border: 1px solid rgba(255,255,255,0.06); border-radius: 10px; }")
+            card = _DoubleClickCard()
+            card.setStyleSheet("QFrame { background: #14171D; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; } QFrame:hover { background: #1A1E26; }")
+            card.doubleClicked.connect(lambda k=key: (setattr(self, "selected_album_key", k), self._switch_view("album")))
             cl = QHBoxLayout(card)
-            cl.setContentsMargins(10, 10, 10, 10)
+            cl.setContentsMargins(12, 10, 12, 10)
             cl.setSpacing(12)
 
             cov = QLabel()
             cov.setFixedSize(56, 56)
-            cov.setStyleSheet("background: #1a1f27; border-radius: 6px;")
+            cov.setStyleSheet("background: #1a1f27; border-radius: 8px; border: none;")
             if atr:
                 pm = self.cover_cache.get(atr[0].path) or extract_cover_pixmap(atr[0].path, 56)
                 cov.setPixmap(pm.scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
@@ -7753,7 +7943,7 @@ class DopamineSpekWindow(QMainWindow):
         self.alb_cover.setPixmap(pm.scaled(128, 128, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
         self.alb_rating_btn.set_score(self.album_ratings.get(key, 0))
         in_ll = any(e.get("key") == key for e in self.listen_later)
-        self.alb_ll_btn.setText("В «Послушать позже»" if in_ll else "Послушать позже")
+        self.alb_ll_btn.setText("В «Слушать позже»" if in_ll else "Послушать позже")
 
         for i, m in enumerate(atr):
             row = QFrame()
@@ -7896,26 +8086,29 @@ class DopamineSpekWindow(QMainWindow):
         self._seek_gen += 1
         gen = self._seek_gen
         base_vol = max(0.0, min(1.0, (self.vol_slider.value() / 100.0) * self._norm_gain()))
-        self.audio_output.setVolume(base_vol * 0.16)
+        self.audio_output.setVolume(0.0)
 
         def do_seek() -> None:
             if gen != self._seek_gen:
                 return
             self.player.setPosition(target_ms)
-            if not self.is_muted:
-                self.audio_output.setVolume(base_vol * 0.35)
+
+        def step1() -> None:
+            if gen == self._seek_gen and not self.is_muted:
+                self.audio_output.setVolume(base_vol * 0.28)
 
         def step2() -> None:
             if gen == self._seek_gen and not self.is_muted:
-                self.audio_output.setVolume(base_vol * 0.72)
+                self.audio_output.setVolume(base_vol * 0.68)
 
         def step3() -> None:
             if gen == self._seek_gen and not self.is_muted:
                 self.audio_output.setVolume(base_vol)
 
-        QTimer.singleShot(16, do_seek)
-        QTimer.singleShot(32, step2)
-        QTimer.singleShot(48, step3)
+        QTimer.singleShot(10, do_seek)
+        QTimer.singleShot(28, step1)
+        QTimer.singleShot(44, step2)
+        QTimer.singleShot(60, step3)
 
     def _on_pos_changed(self, pos: int) -> None:
         if time.perf_counter() < self._seek_lock_until:
