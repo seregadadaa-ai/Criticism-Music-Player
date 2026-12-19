@@ -543,13 +543,6 @@ class SpectrumWidget(QWidget):
             p.setPen(QPen(QColor(215, 248, 255, alpha), 1.2 if t_idx < len(self.trails) - 1 else 2.0))
             p.drawPath(line_path)
 
-        # Вертикальная маркер-линия среза (cutoff)
-        cutoff_hz = max(20.0, min(20000.0, self.data["cutoff_khz"] * 1000.0))
-        cx = left + ((math.log10(cutoff_hz) - log_min) / (log_max - log_min)) * plot_w
-        verdict_color = QColor("#53c93a") if self.data["verdict"] == "true" else (QColor("#ef4444") if self.data["verdict"] == "fake" else QColor("#f59e0b"))
-        p.setPen(QPen(verdict_color, 1.5, Qt.PenStyle.DotLine))
-        p.drawLine(int(cx), int(top), int(cx), int(top + plot_h))
-
         p.end()
 
 
