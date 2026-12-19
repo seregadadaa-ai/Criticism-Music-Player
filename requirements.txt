@@ -1,0 +1,5 @@
+PyQt6>=6.7.0
+numpy>=1.26.0
+mutagen>=1.47.0
+imageio-ffmpeg>=0.5.1
+pyinstaller>=6.10.0
