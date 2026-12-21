@@ -191,6 +191,74 @@ def _is_soundtrack_token(raw: str) -> bool:
     return False
 
 
+_SOUNDTRACK_DISK_CACHE: Dict[str, bool] = {}
+
+
+def _is_unknown_artist(raw: str) -> bool:
+    a = (raw or "").strip().lower()
+    if not a:
+        return True
+    return a in (
+        "неизвестный исполнитель",
+        "неизвестный",
+        "unknown artist",
+        "unknown",
+        "various artists",
+        "artist",
+        "—",
+        "-",
+    ) or a.startswith("неизвестный")
+
+
+def _is_valid_album_name(raw: str) -> bool:
+    alb = (raw or "").strip().lower()
+    if not alb:
+        return False
+    if alb in ("неизвестный альбом", "без альбома", "unknown album", "unknown", "untitled", "—", "-"):
+        return False
+    if alb.startswith("неизвестный альбом") or alb.startswith("без альбома"):
+        return False
+    return True
+
+
+def _check_soundtrack_tag_on_disk(file_path: str) -> bool:
+    """Прямая проверка тегов TCON/genre/GENRE/©gen/SOUNDTRACK файла на диске (с кэшем)."""
+    if not file_path:
+        return False
+    norm = os.path.normcase(os.path.abspath(file_path))
+    if norm in _SOUNDTRACK_DISK_CACHE:
+        return _SOUNDTRACK_DISK_CACHE[norm]
+    found = False
+    if mutagen is not None and os.path.isfile(file_path):
+        try:
+            raw_audio = mutagen.File(file_path, easy=False)
+            if raw_audio is not None and getattr(raw_audio, "tags", None):
+                for k in list(raw_audio.tags.keys()):
+                    kl = str(k).lower()
+                    if (
+                        kl in ("tcon", "genre", "\xa9gen", "©gen", "soundtrack", "txxx:soundtrack", "txxx:genre")
+                        or "soundtrack" in kl
+                        or "soundrack" in kl
+                    ):
+                        val = raw_audio.tags[k]
+                        raw_vals = getattr(val, "text", None)
+                        if raw_vals is None:
+                            raw_vals = val if isinstance(val, (list, tuple)) else [val]
+                        for rv in raw_vals:
+                            s_rv = str(rv).strip()
+                            if _is_soundtrack_token(s_rv) or (
+                                kl in ("soundtrack", "txxx:soundtrack") and s_rv.lower() in ("1", "true", "yes", "да")
+                            ):
+                                found = True
+                                break
+                    if found:
+                        break
+        except Exception:
+            pass
+    _SOUNDTRACK_DISK_CACHE[norm] = found
+    return found
+
+
 def _normalize_genre(raw: str, _album: str = "") -> str:
     """Нормализует жанр 'Саундтрек' строго по тегу genre (Soundtrack / Soundrack / Саундтрек)."""
     g = (raw or "").strip()
@@ -1777,21 +1845,52 @@ def _clean_lyrics_query(artist: str, title: str) -> Tuple[str, str]:
 
 
 def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec: float = 0.0) -> Tuple[str, bool]:
-    """Ищет синхронизированный текст трека через LRCLIB API со строгим приоритетом совпадения длительности (<= 3 сек)."""
+    """Ищет синхронизированный текст трека через LRCLIB API:
+    - не ищет, если исполнитель пуст или «Неизвестный исполнитель»;
+    - принимает результат ТОЛЬКО при строгом совпадении исполнителя и названия трека;
+    - отдаёт приоритет варианту с совпадением длительности <= 3 сек."""
     raw_a = (artist or "").strip()
     raw_t = (title or "").strip()
+    if _is_unknown_artist(raw_a):
+        return "", False
     clean_a, clean_t = _clean_lyrics_query(raw_a, raw_t)
+    if _is_unknown_artist(clean_a):
+        return "", False
     primary_a = re.split(r"\s*(?:,|&|;|/|×|\band\b|\bwith\b)\s*", clean_a, maxsplit=1)[0].strip() if clean_a else ""
     t_query = clean_t or raw_t
-    if not t_query:
+    if not t_query or not primary_a:
         return "", False
     clean_alb = re.sub(r"\s*[\(\[][^)\]]*(?:remaster|deluxe|bonus|edition|disc\s*\d+|cd\s*\d+)[^)\]]*[\)\]]", "", (album or "").strip(), flags=re.I).strip()
-    if clean_alb.lower().startswith("без альбома"):
+    if not _is_valid_album_name(clean_alb):
         clean_alb = ""
+
+    def _norm_key(s: str) -> str:
+        s = (s or "").lower().replace("ё", "е")
+        return re.sub(r"[^a-zа-я0-9]+", " ", s).strip()
+
+    want_artists = {k for k in (_norm_key(clean_a), _norm_key(primary_a), _norm_key(raw_a)) if k}
+    want_title = _norm_key(t_query)
+    if not want_artists or not want_title:
+        return "", False
+
+    def _strict_match(item: dict) -> bool:
+        got_a_raw = str(item.get("artistName") or "").strip()
+        got_t_raw = str(item.get("trackName") or "").strip()
+        if not got_a_raw or not got_t_raw:
+            return False
+        got_ca, got_ct = _clean_lyrics_query(got_a_raw, got_t_raw)
+        got_pa = re.split(r"\s*(?:,|&|;|/|×|\band\b|\bwith\b)\s*", got_ca, maxsplit=1)[0].strip() if got_ca else ""
+        got_a_keys = {k for k in (_norm_key(got_a_raw), _norm_key(got_ca), _norm_key(got_pa)) if k}
+        got_t_keys = {k for k in (_norm_key(got_t_raw), _norm_key(got_ct)) if k}
+        if not (want_artists & got_a_keys):
+            return False
+        if want_title not in got_t_keys:
+            return False
+        return True
 
     target_dur = float(duration_sec or 0.0)
     has_dur = target_dur > 5.0
-    headers = {"User-Agent": "DopamineSpekPlayer/1.2 (https://lrclib.net)"}
+    headers = {"User-Agent": "DopamineSpekPlayer/1.3 (https://lrclib.net)"}
 
     def _dur_diff(item: dict) -> float:
         if not has_dur:
@@ -1802,7 +1901,6 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
                 return abs(d - target_dur)
         except Exception:
             pass
-        # Неизвестная длительность получает большой штраф, чтобы не побеждать точное совпадение
         return 9999.0
 
     def _rank_candidate(item: dict) -> Tuple[int, float]:
@@ -1826,20 +1924,21 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
     def _add_candidate(obj: dict) -> bool:
         if not isinstance(obj, dict):
             return False
+        if not _strict_match(obj):
+            return False
         s_lyr = str(obj.get("syncedLyrics") or "").strip()
         p_lyr = str(obj.get("plainLyrics") or "").strip()
         if not s_lyr and not p_lyr:
             return False
         candidates.append(obj)
-        # Немедленно возвращаем только идеальное совпадение: syncedLyrics + abs(lrc_dur - track_dur) <= 3 сек
         if s_lyr and (not has_dur or _dur_diff(obj) <= 3.0):
             return True
         return False
 
-    # 1. Точный запрос /api/get (сначала с альбомом+длительностью, потом только с длительностью, потом без неё)
+    # 1. Точный запрос /api/get
     get_variants: List[Dict[str, str]] = []
     for a_cand in dict.fromkeys([clean_a, primary_a, raw_a]):
-        if a_cand and not a_cand.lower().startswith("неизвестный"):
+        if a_cand and not _is_unknown_artist(a_cand):
             if has_dur:
                 p1: Dict[str, str] = {"track_name": t_query, "artist_name": a_cand, "duration": str(int(round(target_dur)))}
                 if clean_alb:
@@ -1860,7 +1959,7 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
         except Exception:
             continue
 
-    # 2. Поиск /api/search: собираем все подходящие варианты и выбираем лучший по совпадению длительности
+    # 2. Поиск /api/search строго с именем исполнителя И названием (без поиска только по одному названию!)
     search_queries: List[str] = []
     if clean_a and clean_t:
         search_queries.append(f"{clean_a} {clean_t}")
@@ -1868,8 +1967,6 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
         search_queries.append(f"{primary_a} {clean_t}")
     if raw_a and raw_t and f"{raw_a} {raw_t}" not in search_queries:
         search_queries.append(f"{raw_a} {raw_t}")
-    if clean_t:
-        search_queries.append(clean_t)
 
     for q in search_queries[:3]:
         try:
@@ -1881,7 +1978,6 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
                 for item in items:
                     if isinstance(item, dict):
                         _add_candidate(item)
-                # Если уже нашли syncedLyrics с точным совпадением длительности (<= 3 сек) — дальше не ищем
                 if candidates:
                     best_so_far = min(candidates, key=_rank_candidate)
                     if _rank_candidate(best_so_far)[0] == 0:
@@ -2540,14 +2636,17 @@ class LyricsOverlayWidget(QFrame):
         if path == self._bg_cover_path and self._bg_pixmap is not None:
             return
         self._bg_cover_path = path
+        raw_cov: Optional[bytes] = None
         if path and meta:
             peers = self.host._get_album_peers_fast(meta) if hasattr(self.host, "_get_album_peers_fast") else None
-            pm = extract_cover_pixmap(path, 600 if self._compact else 256, album_peers=peers)
+            raw_cov = _extract_cover_bytes_with_album_fallback(path, album_peers=peers, expected_album=meta.album)
+            pm = make_cover_pixmap(raw_cov, 600 if self._compact else 256)
         elif path:
-            pm = extract_cover_pixmap(path, 600 if self._compact else 256)
+            raw_cov = _extract_cover_bytes_with_album_fallback(path)
+            pm = make_cover_pixmap(raw_cov, 600 if self._compact else 256)
         else:
             pm = None
-        self._cover_pm = pm if (pm and not pm.isNull()) else None
+        self._cover_pm = pm if (raw_cov and pm and not pm.isNull()) else None
         if self._cover_pm is not None:
             if self._compact:
                 self.cov_lbl.setPixmap(make_square_rounded_pixmap(self._cover_pm, self.cov_lbl.width(), 16.0))
@@ -2556,7 +2655,7 @@ class LyricsOverlayWidget(QFrame):
             self._bg_pixmap = tiny
         else:
             if self._compact:
-                self.cov_lbl.setPixmap(QPixmap())
+                self.cov_lbl.setPixmap(make_square_rounded_pixmap(None, self.cov_lbl.width(), 16.0))
             self._dom_c1, self._dom_c2 = QColor(42, 68, 120), QColor(18, 28, 48)
             self._bg_pixmap = None
         self.update()
@@ -4046,31 +4145,48 @@ def _search_itunes_catalog(query: str, limit: int = 25, timeout_sec: int = 4, co
     return _filter_strict_artist_matches(out, q)
 
 
-def _fast_ytdlp_audio_opts(timeout_sec: int = 3) -> dict:
-    """Быстрые мобильные клиенты YouTube без скачивания и расшифровки медленного JS-плеера веб-версии."""
-    return {
-        "format": "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio",
+def _fast_ytdlp_audio_opts(timeout_sec: int = 8, mobile_clients: bool = False) -> dict:
+    """Надёжные опции yt_dlp для быстрого получения прямого аудиопотока."""
+    opts: dict = {
+        "format": "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio/best",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        "socket_timeout": max(2, int(timeout_sec)),
-        "retries": 1,
-        "extractor_retries": 1,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android_music", "android", "ios"],
-                "skip": ["webpage", "configs"],
-            }
-        },
+        "ignoreerrors": True,
+        "socket_timeout": max(5, int(timeout_sec)),
+        "retries": 2,
+        "extractor_retries": 2,
     }
+    if mobile_clients:
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android_music", "android", "ios", "tv_embedded", "web"],
+            }
+        }
+    return opts
 
 
-def _extract_stream_url_from_info(info: dict) -> str:
+def _extract_stream_url_from_info(info: dict, target_dur: float = 0.0) -> str:
     if not isinstance(info, dict):
         return ""
-    if "entries" in info and isinstance(info["entries"], list) and info["entries"]:
-        info = info["entries"][0] or {}
+    if "entries" in info and isinstance(info["entries"], list):
+        valid_entries = []
+        for ent in info["entries"]:
+            if not isinstance(ent, dict):
+                continue
+            d = float(ent.get("duration") or 0.0)
+            # Отсеиваем только явные длинные ролики (> 12 минут)
+            if d > 720.0:
+                continue
+            u = _extract_stream_url_from_info(ent, target_dur=0.0)
+            if u:
+                diff = abs(d - target_dur) if (target_dur > 5.0 and d > 5.0) else 0.0
+                valid_entries.append((diff, u))
+        if not valid_entries:
+            return ""
+        valid_entries.sort(key=lambda x: x[0])
+        return valid_entries[0][1]
     stream_url = str(info.get("url") or "")
     if stream_url.startswith("http"):
         return stream_url
@@ -4078,75 +4194,70 @@ def _extract_stream_url_from_info(info: dict) -> str:
     for f in reversed(fmts):
         if isinstance(f, dict) and f.get("acodec") not in (None, "none") and str(f.get("url") or "").startswith("http"):
             return str(f["url"])
+    for f in reversed(fmts):
+        if isinstance(f, dict) and str(f.get("url") or "").startswith("http"):
+            return str(f["url"])
     return ""
 
 
-def _resolve_catalog_track_stream_url(artist: str, title: str, duration_sec: float = 0.0, timeout_sec: int = 3) -> str:
-    """Гонка потоков: параллельно YouTube Music / ytsearch1 и SoundCloud scsearch1 — берём ПЕРВЫЙ рабочий поток (<1 сек)."""
+def _resolve_catalog_track_stream_url(artist: str, title: str, duration_sec: float = 0.0, timeout_sec: int = 8) -> str:
+    """Гибкий параллельный поиск аудиопотока: ytsearch3: и scsearch3: по «artist - title» (отсеиваем только > 12 мин)."""
     art = (artist or "").strip()
     ttl = (title or "").strip()
-    q_ytm = f"{art} {ttl}".strip()
-    if not q_ytm:
+    q_full = f"{art} - {ttl}".strip(" -") if art else ttl
+    if not q_full:
         return ""
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    def _try_youtube_fast() -> str:
-        # Сначала быстрый запрос videoId в YouTube Music (songs, ~0.35s)
-        vid = ""
-        try:
-            cands = _search_ytmusic_inner_api(q_ytm, limit=5, timeout_sec=3)
-            if not cands:
-                cands = _search_ytmusic_via_lib(q_ytm, limit=5)
-            best_sc = -10**9
-            for sc, m in cands:
-                if not m.online_id:
-                    continue
-                adj = sc
-                if duration_sec > 0 and m.duration_sec > 0:
-                    diff = abs(m.duration_sec - duration_sec)
-                    if diff <= 5:
-                        adj += 90
-                    elif diff <= 15:
-                        adj += 45
-                    elif diff > 45:
-                        adj -= 70
-                if adj > best_sc:
-                    best_sc = adj
-                    vid = m.online_id
-        except Exception:
-            vid = ""
-        if vid:
-            u = _extract_stream_url_fast(vid, "youtube", timeout_sec=timeout_sec)
-            if u:
-                return u
-        # Мгновенный прямой ytsearch1: через мобильный клиент без JS-парсера
+    def _try_youtube_flex() -> str:
         try:
             import yt_dlp  # type: ignore
-            q_spec = f"ytsearch1:{art} - {ttl} official audio" if art else f"ytsearch1:{ttl} official audio"
-            with yt_dlp.YoutubeDL(_fast_ytdlp_audio_opts(timeout_sec=timeout_sec)) as ydl:
-                info = ydl.extract_info(q_spec, download=False)
-            return _extract_stream_url_from_info(info)
         except Exception:
             return ""
+        # 1) Прямой ytsearch3: по запросу "{artist} - {title}" (надёжный клиент по умолчанию, затем мобильный)
+        for use_mob in (False, True):
+            try:
+                with yt_dlp.YoutubeDL(_fast_ytdlp_audio_opts(timeout_sec=timeout_sec, mobile_clients=use_mob)) as ydl:
+                    info = ydl.extract_info(f"ytsearch3:{q_full}", download=False)
+                u = _extract_stream_url_from_info(info, target_dur=duration_sec)
+                if u:
+                    return u
+            except Exception:
+                continue
+        # 2) Фолбэк через YouTube Music videoId
+        try:
+            cands = _search_ytmusic_inner_api(q_full.replace(" - ", " "), limit=5, timeout_sec=5)
+            if not cands:
+                cands = _search_ytmusic_via_lib(q_full.replace(" - ", " "), limit=5)
+            for _sc, m in cands[:3]:
+                if not m.online_id:
+                    continue
+                if m.duration_sec > 720.0:
+                    continue
+                u = _extract_stream_url_fast(m.online_id, "youtube", timeout_sec=timeout_sec)
+                if u:
+                    return u
+        except Exception:
+            pass
+        return ""
 
-    def _try_soundcloud_fast() -> str:
+    def _try_soundcloud_flex() -> str:
         try:
             import yt_dlp  # type: ignore
-            q_spec = f"scsearch1:{art} {ttl}".strip()
-            with yt_dlp.YoutubeDL(_fast_ytdlp_audio_opts(timeout_sec=timeout_sec)) as ydl:
-                info = ydl.extract_info(q_spec, download=False)
-            return _extract_stream_url_from_info(info)
+            with yt_dlp.YoutubeDL(_fast_ytdlp_audio_opts(timeout_sec=timeout_sec, mobile_clients=False)) as ydl:
+                info = ydl.extract_info(f"scsearch3:{q_full}", download=False)
+            return _extract_stream_url_from_info(info, target_dur=duration_sec)
         except Exception:
             return ""
 
     pool = ThreadPoolExecutor(max_workers=2)
     try:
         futs = [
-            pool.submit(_try_youtube_fast),
-            pool.submit(_try_soundcloud_fast),
+            pool.submit(_try_youtube_flex),
+            pool.submit(_try_soundcloud_flex),
         ]
-        for fut in as_completed(futs, timeout=max(6, timeout_sec + 4)):
+        for fut in as_completed(futs, timeout=max(14, timeout_sec + 7)):
             try:
                 res = fut.result()
                 if res and res.startswith("http"):
@@ -4523,14 +4634,19 @@ class YtDlpStreamUrlThread(QThread):
         self.duration_sec = float(duration_sec or 0.0)
 
     def run(self) -> None:
+        try:
+            import yt_dlp  # type: ignore  # noqa: F401
+        except Exception:
+            self.urlError.emit(self.track_path, "__MISSING_YTDLP__")
+            return
         if self.online_source in ("deezer", "itunes"):
-            stream_url = _resolve_catalog_track_stream_url(self.artist, self.title, self.duration_sec, timeout_sec=3)
+            stream_url = _resolve_catalog_track_stream_url(self.artist, self.title, self.duration_sec, timeout_sec=8)
         else:
-            stream_url = _extract_stream_url_fast(self.source_id, self.online_source, timeout_sec=3)
+            stream_url = _extract_stream_url_fast(self.source_id, self.online_source, timeout_sec=8)
         if stream_url:
             self.urlReady.emit(self.track_path, stream_url)
         else:
-            self.urlError.emit(self.track_path, "Не удалось найти точную студийную аудиодорожку")
+            self.urlError.emit(self.track_path, "Не удалось получить аудиопоток — попробуйте другой вариант трека.")
 
 
 class YtDlpInstallThread(QThread):
@@ -4572,14 +4688,19 @@ class YtDlpInstallThread(QThread):
         except Exception as exc:
             self.done.emit(False, f"Ошибка установки yt-dlp: {exc}")
 
+# Стандартные публичные ключи Telegram Desktop (пользователю не нужно ничего регистрировать вручную)
+_TG_DESKTOP_API_ID = 2040
+_TG_DESKTOP_API_HASH = "b18441a1ff607e10a989891a5462e627"
+
+
 class TelethonInstallThread(QThread):
-    """Тихая фоновая установка telethon и qrcode (без окна консоли)."""
+    """Тихая фоновая установка telethon (и опционально qrcode) без окна консоли."""
     done = pyqtSignal(bool, str)
 
     def run(self) -> None:
         try:
             if getattr(sys, "frozen", False):
-                self.done.emit(False, "В готовом .exe telethon и qrcode должны быть встроены при сборке (добавлены в requirements.txt и build.yml).")
+                self.done.emit(False, "Модуль Telegram не найден в сборке. Пересоберите портативный плеер.")
                 return
             proc = subprocess.run(
                 [sys.executable, "-m", "pip", "install", "-U", "telethon", "qrcode"],
@@ -4591,12 +4712,11 @@ class TelethonInstallThread(QThread):
                 **_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
-                self.done.emit(True, "Telethon и QR-модуль успешно установлены. Можно войти по QR-коду.")
+                self.done.emit(True, "Готово! Нажмите «Показать QR-код» или войдите по номеру телефона.")
             else:
-                msg = (proc.stderr or proc.stdout or "Ошибка pip").strip().splitlines()[-1]
-                self.done.emit(False, f"Не удалось установить telethon: {msg}")
+                self.done.emit(False, "Не удалось установить модуль Telegram. Проверьте подключение к интернету.")
         except Exception as exc:
-            self.done.emit(False, f"Ошибка установки telethon: {exc}")
+            self.done.emit(False, f"Ошибка подготовки модуля Telegram: {exc}")
 
 
 def _is_telethon_available() -> bool:
@@ -5193,7 +5313,14 @@ class _DeezerTgBackend:
         sess_base = str(self.session_path)
         if sess_base.endswith(".session"):
             sess_base = sess_base[:-8]
-        self._client = TelegramClient(sess_base, self._api_id, self._api_hash)
+        self._client = TelegramClient(
+            sess_base,
+            self._api_id,
+            self._api_hash,
+            device_model="Dopamine Spek Player",
+            system_version="Windows",
+            app_version="1.3",
+        )
         await self._client.connect()
         return self._client
 
@@ -5653,44 +5780,32 @@ class DeezerTgPanel(QWidget):
         top_auth_row.addWidget(self.tab_phone_btn)
         ll.addLayout(top_auth_row)
 
-        creds_row = QHBoxLayout()
-        creds_row.setSpacing(8)
-        self.api_id_edit = QLineEdit()
-        self.api_id_edit.setPlaceholderText("API ID (my.telegram.org)")
-        self.api_id_edit.setStyleSheet(inp_css)
-        self.api_hash_edit = QLineEdit()
-        self.api_hash_edit.setPlaceholderText("API Hash (сохраняется на диске)")
-        self.api_hash_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_hash_edit.setStyleSheet(inp_css)
-        creds_row.addWidget(self.api_id_edit, 1)
-        creds_row.addWidget(self.api_hash_edit, 2)
-        ll.addLayout(creds_row)
-
         self.auth_stack = QStackedWidget()
         self.auth_stack.setStyleSheet("background: transparent; border: none;")
 
-        # Page 0: Вход по QR-коду
+        # Page 0: Вход по QR-коду (без лишних полей API ID / API Hash и пустых белых квадратов)
         qr_page = QWidget()
         qr_lay = QHBoxLayout(qr_page)
         qr_lay.setContentsMargins(0, 2, 0, 0)
         qr_lay.setSpacing(16)
 
-        qr_box = QFrame()
-        qr_box.setFixedSize(196, 196)
-        qr_box.setStyleSheet("QFrame { background: #FFFFFF; border-radius: 12px; border: 2px solid #E2E8F0; }")
-        qr_box_l = QVBoxLayout(qr_box)
-        qr_box_l.setContentsMargins(4, 4, 4, 4)
-        self.qr_img_lbl = QLabel("Нажмите\n«Показать QR-код»")
+        self.qr_box = QFrame()
+        self.qr_box.setFixedSize(200, 200)
+        self.qr_box.setStyleSheet("QFrame { background: #FFFFFF; border-radius: 12px; border: 2px solid #E2E8F0; }")
+        self.qr_box.setVisible(False)
+        qr_box_l = QVBoxLayout(self.qr_box)
+        qr_box_l.setContentsMargins(6, 6, 6, 6)
+        self.qr_img_lbl = QLabel("")
         self.qr_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.qr_img_lbl.setStyleSheet("color: #475569; font-size: 12px; font-weight: 600; background: #FFFFFF; border: none;")
+        self.qr_img_lbl.setStyleSheet("background: #FFFFFF; border: none;")
         qr_box_l.addWidget(self.qr_img_lbl)
-        qr_lay.addWidget(qr_box, 0)
+        qr_lay.addWidget(self.qr_box, 0)
 
         qr_info = QVBoxLayout()
         qr_info.setSpacing(6)
         qr_steps = QLabel(
-            "1. Заполните API ID и API Hash (один раз).\n"
-            "2. Нажмите «Показать QR-код» и отсканируйте камерой в Telegram:\n"
+            "1. Нажмите «Показать QR-код».\n"
+            "2. Отсканируйте камерой в Telegram:\n"
             "    Настройки → Устройства → Подключить устройство.\n"
             "3. Токен автоматически обновляется каждые ~30 сек."
         )
@@ -5802,7 +5917,7 @@ class DeezerTgPanel(QWidget):
         s_row.addWidget(self.dl_selected_btn, 0)
         root.addLayout(s_row)
 
-        self.status_lbl = QLabel("Готово. Введите API ID и API Hash, затем нажмите «Показать QR-код» для быстрого входа.")
+        self.status_lbl = QLabel("Готово. Нажмите «Показать QR-код» для быстрого входа или переключитесь на вход по номеру телефона.")
         self.status_lbl.setWordWrap(True)
         self.status_lbl.setStyleSheet("background: #131C2E; border: 1px solid rgba(59,130,246,0.28); border-radius: 9px; padding: 7px 12px; font-size: 12px; color: #CBD5E1;")
         root.addWidget(self.status_lbl)
@@ -5889,18 +6004,13 @@ class DeezerTgPanel(QWidget):
             self._backend.cancel_qr_login()
 
     def on_activated(self) -> None:
-        self.api_id_edit.setText(str(getattr(self.host, "deezer_tg_api_id", "") or ""))
-        self.api_hash_edit.setText(str(getattr(self.host, "deezer_tg_api_hash", "") or ""))
         self.phone_edit.setText(str(getattr(self.host, "deezer_tg_phone", "") or ""))
         if not _is_telethon_available():
             self._start_silent_install()
             return
         if not self._session_checked:
             self._session_checked = True
-            raw_id = self.api_id_edit.text().strip()
-            api_hash = self.api_hash_edit.text().strip()
-            if raw_id.isdigit() and api_hash:
-                self._backend.check_session(int(raw_id), api_hash)
+            self._backend.check_session(_TG_DESKTOP_API_ID, _TG_DESKTOP_API_HASH)
 
     def on_deactivated(self) -> None:
         """Правило нулевой нагрузки: при уходе с вкладки останавливаем ожидание QR-токена."""
@@ -5911,24 +6021,19 @@ class DeezerTgPanel(QWidget):
     def _start_silent_install(self) -> None:
         if self._install_thread and self._install_thread.isRunning():
             return
-        self._on_status("Тихая фоновая установка Telethon и QR-модуля (без консольного окна)...", False)
+        self._on_status("Подготовка модуля Telegram...", False)
         th = TelethonInstallThread(self)
         self._install_thread = th
 
         def _done(ok: bool, msg: str) -> None:
             self._on_status(msg, not ok)
             if ok:
-                raw_id = self.api_id_edit.text().strip()
-                api_hash = self.api_hash_edit.text().strip()
-                if raw_id.isdigit() and api_hash:
-                    self._backend.check_session(int(raw_id), api_hash)
+                self._backend.check_session(_TG_DESKTOP_API_ID, _TG_DESKTOP_API_HASH)
 
         th.done.connect(_done)
         th.start()
 
     def _save_creds(self) -> None:
-        self.host.deezer_tg_api_id = self.api_id_edit.text().strip()
-        self.host.deezer_tg_api_hash = self.api_hash_edit.text().strip()
         self.host.deezer_tg_phone = self.phone_edit.text().strip()
         self.host._save_state()
 
@@ -5936,25 +6041,21 @@ class DeezerTgPanel(QWidget):
         if not _is_telethon_available():
             self._start_silent_install()
             return
-        raw_id = self.api_id_edit.text().strip()
-        api_hash = self.api_hash_edit.text().strip()
-        if not raw_id.isdigit() or not api_hash:
-            self._on_status("Заполните API ID (число) и API Hash с my.telegram.org.", True)
-            return
-        self._save_creds()
         self.qr_2fa_box.setVisible(False)
         self.qr_show_btn.setText("Обновить QR-код")
         self.qr_countdown_lbl.setText("Генерация QR-кода...")
-        self._backend.start_qr_login(int(raw_id), api_hash)
+        self._backend.start_qr_login(_TG_DESKTOP_API_ID, _TG_DESKTOP_API_HASH)
 
     def _on_qr_updated(self, url: str, expires_sec: int) -> None:
         pm = _render_qr_pixmap(url, target_px=188)
         if pm is not None and not pm.isNull():
+            self.qr_box.setVisible(True)
             self.qr_img_lbl.setPixmap(pm)
             self.qr_img_lbl.setText("")
         else:
-            self.qr_img_lbl.setPixmap(QPixmap())
-            self.qr_img_lbl.setText("Ошибка\nрендера QR")
+            self.qr_box.setVisible(False)
+            self._on_status("Не удалось отрисовать QR-код. Воспользуйтесь входом по номеру телефона.", True)
+            return
         self._qr_countdown_left = max(1, int(expires_sec or 30))
         self.qr_countdown_lbl.setText(f"Ожидаем сканирования · обновление через {self._qr_countdown_left}с")
         if not self._qr_timer.isActive():
@@ -5980,6 +6081,7 @@ class DeezerTgPanel(QWidget):
 
     def _on_qr_expired(self, msg: str) -> None:
         self._qr_timer.stop()
+        self.qr_box.setVisible(False)
         self.qr_countdown_lbl.setText("Нажмите «Показать QR-код» для новой попытки.")
         self._on_status(msg, True)
 
@@ -5994,14 +6096,12 @@ class DeezerTgPanel(QWidget):
         if not _is_telethon_available():
             self._start_silent_install()
             return
-        raw_id = self.api_id_edit.text().strip()
-        api_hash = self.api_hash_edit.text().strip()
         phone = self.phone_edit.text().strip()
-        if not raw_id.isdigit() or not api_hash or not phone:
-            self._on_status("Заполните корректно API ID (число), API Hash и номер телефона.", True)
+        if not phone:
+            self._on_status("Введите номер телефона в международном формате (например: +79...).", True)
             return
         self._save_creds()
-        self._backend.send_code(int(raw_id), api_hash, phone)
+        self._backend.send_code(_TG_DESKTOP_API_ID, _TG_DESKTOP_API_HASH, phone)
 
     def _on_sign_in(self) -> None:
         code = self.code_edit.text().strip()
@@ -6642,23 +6742,19 @@ def extract_cover_bytes(file_path: str) -> Optional[bytes]:
         pass
     if data:
         _lru_put(_COVER_BYTES_LRU, sig, data, limit=_LRU_LIMIT)
-        # Кэшируем обложку для папки альбома, чтобы другие треки без тега могли её подхватить
-        parent_key = os.path.normcase(os.path.dirname(os.path.abspath(file_path)))
-        if parent_key and parent_key not in _ALBUM_COVER_BYTES_CACHE:
-            _ALBUM_COVER_BYTES_CACHE[parent_key] = data
     return data
 
 
-def _extract_cover_bytes_with_album_fallback(file_path: str, album_peers: Optional[List[str]] = None) -> Optional[bytes]:
+def _extract_cover_bytes_with_album_fallback(
+    file_path: str,
+    album_peers: Optional[List[str]] = None,
+    expected_album: str = "",
+) -> Optional[bytes]:
+    # 1) Строго встроенная обложка самого файла
     raw = extract_cover_bytes(file_path)
     if raw:
         return raw
-    if album_peers:
-        for peer in album_peers:
-            if peer and peer != file_path:
-                pr = extract_cover_bytes(peer)
-                if pr:
-                    return pr
+    # 2) Только явный файл обложки альбома в папке (cover/folder/front/album), НЕ кэшируем чужие встроенные теги!
     if file_path:
         parent_key = os.path.normcase(os.path.dirname(os.path.abspath(file_path)))
         cached_dir = _ALBUM_COVER_BYTES_CACHE.get(parent_key)
@@ -6675,6 +6771,27 @@ def _extract_cover_bytes_with_album_fallback(file_path: str, album_peers: Option
                         return raw_f
         except Exception:
             pass
+    # 3) Другой трек СТРОГО ЭТОГО ЖЕ валидного альбома (никогда не брать для «Неизвестного альбома» / пустого тега!)
+    norm_exp_alb = (expected_album or "").strip().lower()
+    if not norm_exp_alb and file_path:
+        try:
+            m_self = read_track_meta(file_path)
+            norm_exp_alb = (m_self.album or "").strip().lower()
+        except Exception:
+            norm_exp_alb = ""
+    if album_peers and _is_valid_album_name(norm_exp_alb):
+        for peer in album_peers:
+            if not peer or peer == file_path:
+                continue
+            try:
+                m_peer = read_track_meta(peer)
+                if (m_peer.album or "").strip().lower() != norm_exp_alb:
+                    continue
+            except Exception:
+                continue
+            pr = extract_cover_bytes(peer)
+            if pr:
+                return pr
     return None
 
 
@@ -11632,15 +11749,17 @@ class PiPCoverWindow(QDialog):
         p = h.current_playing_path
         if p != getattr(self, "_cover_path", ""):
             self._cover_path = p
+            raw_p: Optional[bytes] = None
             if p and meta:
-                _ak_p = make_album_key(meta.album_artist or meta.artist, meta.album)
-                _peers_p = [t.path for t in h.tracks if make_album_key(t.album_artist or t.artist, t.album) == _ak_p]
-                hd_pm = extract_cover_pixmap(p, 800, album_peers=_peers_p)
+                _peers_p = h._get_album_peers_fast(meta) if hasattr(h, "_get_album_peers_fast") else [meta.path]
+                raw_p = _extract_cover_bytes_with_album_fallback(p, album_peers=_peers_p, expected_album=meta.album)
+                hd_pm = make_cover_pixmap(raw_p, 800)
             elif p:
-                hd_pm = extract_cover_pixmap(p, 800)
+                raw_p = _extract_cover_bytes_with_album_fallback(p)
+                hd_pm = make_cover_pixmap(raw_p, 800)
             else:
                 hd_pm = None
-            self._cover_pm = hd_pm if (hd_pm and not hd_pm.isNull()) else None
+            self._cover_pm = hd_pm if (raw_p and hd_pm and not hd_pm.isNull()) else None
         self._update_cover_pixmap()
         playing = h.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         self.play_btn.set_kind("pause" if playing else "play")
@@ -11662,6 +11781,8 @@ class PiPCoverWindow(QDialog):
         if hasattr(self, "rep_off_btn"):
             self.rep_off_btn.set_active(not rep_on)
             self.rep_off_btn.set_dimmed(rep_on)
+        if hasattr(self, "lyr_btn") and hasattr(h, "_is_current_track_soundtrack"):
+            self.lyr_btn.setVisible(bool(getattr(h, "auto_lyrics_enabled", False)) and not h._is_current_track_soundtrack())
         cur_score = h.track_ratings.get(h.current_playing_path, 0) if h.current_playing_path else 0
         self.rating_btn.set_score(cur_score)
         if self._mode == "queue":
@@ -12828,7 +12949,7 @@ class StatsPanel(QWidget):
         try:
             conn = sqlite3.connect(str(self.host._stats_db_path))
             all_rows = conn.execute(
-                "SELECT track_path, artist, album, title, duration, played_at FROM play_events ORDER BY played_at ASC"
+                "SELECT track_path, artist, album, title, duration, played_at, COALESCE(genre, '') FROM play_events ORDER BY played_at ASC"
             ).fetchall()
             conn.close()
             all_rows = [r for r in all_rows if not self.host._is_track_skipped(r[0] or "")]
@@ -12923,9 +13044,17 @@ class StatsPanel(QWidget):
         alb_path_map: Dict[str, str] = {}
         alb_key_map: Dict[str, str] = {}
         for r in rows:
-            tp, art, alb, ttl, dur, ts = r
+            tp, art, alb, ttl, dur, ts = r[0], r[1], r[2], r[3], r[4], r[5]
+            ev_genre = str(r[6] if len(r) > 6 else "") or ""
             meta = by_path.get(tp)
-            genre = _normalize_genre(meta.genre if meta else "", (alb or (meta.album if meta else "")))
+            if (
+                _is_soundtrack_token(ev_genre)
+                or (meta is not None and (getattr(meta, "is_soundtrack", False) or _is_soundtrack_token(meta.genre)))
+                or _check_soundtrack_tag_on_disk(tp)
+            ):
+                genre = "Саундтрек"
+            else:
+                genre = _normalize_genre((meta.genre if meta else "") or ev_genre, (alb or (meta.album if meta else "")))
             g_counts[genre] += float(dur or 1)
             yr_str = (meta.year if meta else "") or ""
             m_yr = re.search(r"(19|20)\d{2}", yr_str)
@@ -13405,23 +13534,28 @@ class StatsPanel(QWidget):
             try:
                 conn_st = sqlite3.connect(str(self.host._stats_db_path))
                 all_plays_st = conn_st.execute(
-                    "SELECT track_path, title, artist, album, duration FROM play_events ORDER BY played_at DESC LIMIT 2000"
+                    "SELECT track_path, title, artist, album, duration, COALESCE(genre, '') FROM play_events ORDER BY played_at DESC LIMIT 2000"
                 ).fetchall()
                 conn_st.close()
             except Exception:
                 all_plays_st = []
             st_groups: Dict[str, dict] = {}
-            for tp, ttl, art, alb, dur in all_plays_st:
+            for tp, ttl, art, alb, dur, ev_genre in all_plays_st:
                 meta_st = by_path.get(tp)
-                if not meta_st or (not getattr(meta_st, "is_soundtrack", False) and _normalize_genre(meta_st.genre) != "Саундтрек"):
+                is_st = (
+                    _is_soundtrack_token(ev_genre or "")
+                    or (meta_st is not None and (getattr(meta_st, "is_soundtrack", False) or _is_soundtrack_token(meta_st.genre)))
+                    or _check_soundtrack_tag_on_disk(tp)
+                )
+                if not is_st:
                     continue
-                d_val = float(dur or meta_st.duration_sec or 0.0)
+                d_val = float(dur or (meta_st.duration_sec if meta_st else 0.0) or 0.0)
                 st_total_sec += d_val
                 g_entry = st_groups.setdefault(tp, {
                     "path": tp,
-                    "title": meta_st.title or ttl or os.path.basename(tp),
-                    "artist": meta_st.artist or art or "",
-                    "album": meta_st.album or alb or "Саундтрек",
+                    "title": (meta_st.title if meta_st else "") or ttl or os.path.basename(tp),
+                    "artist": (meta_st.artist if meta_st else "") or art or "",
+                    "album": (meta_st.album if meta_st else "") or alb or "Саундтрек",
                     "plays": 0,
                     "dur": 0.0,
                 })
@@ -17526,14 +17660,35 @@ class DopamineSpekWindow(QMainWindow):
         self._artists_by_key_idx = artists_map
         self._tracks_idx_len = len(self.tracks)
 
+    def _is_meta_soundtrack(self, meta: Optional[TrackMeta]) -> bool:
+        if meta is None:
+            return False
+        if getattr(meta, "is_soundtrack", False) or _is_soundtrack_token(getattr(meta, "genre", "") or ""):
+            return True
+        if _check_soundtrack_tag_on_disk(meta.path):
+            meta.is_soundtrack = True
+            return True
+        return False
+
+    def _is_current_track_soundtrack(self) -> bool:
+        if getattr(self, "_current_track_from_soundtrack", False):
+            return True
+        p = self.current_playing_path or ""
+        if not p:
+            return False
+        meta = self._get_track_by_path(p)
+        return self._is_meta_soundtrack(meta)
+
     def _sync_lyrics_buttons_visibility(self) -> None:
-        vis = bool(getattr(self, "auto_lyrics_enabled", False))
+        vis = bool(getattr(self, "auto_lyrics_enabled", False)) and not self._is_current_track_soundtrack()
         if hasattr(self, "main_lyrics_btn"):
             self.main_lyrics_btn.setVisible(vis)
         if getattr(self, "pip_window", None) is not None and hasattr(self.pip_window, "lyr_btn"):
             self.pip_window.lyr_btn.setVisible(vis)
         if not vis and self.active_tab == "lyrics":
             self._close_lyrics_overlay()
+        if not vis and getattr(self, "pip_window", None) is not None and getattr(self.pip_window, "_mode", "") == "lyrics":
+            self.pip_window.set_mode("cover")
 
     def _browse_local_music_folder(self) -> None:
         cur = self.local_folder_edit.text().strip() if hasattr(self, "local_folder_edit") else ""
@@ -17804,7 +17959,7 @@ class DopamineSpekWindow(QMainWindow):
                 try:
                     conn = sqlite3.connect(str(self._stats_db_path))
                     conn.executemany(
-                        "INSERT INTO play_events (track_path, artist, album, title, duration, played_at, tag_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO play_events (track_path, artist, album, title, duration, played_at, tag_key, genre) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         batch,
                     )
                     conn.commit()
@@ -17826,6 +17981,8 @@ class DopamineSpekWindow(QMainWindow):
         return self._track_by_path_idx.get(path)
 
     def _get_album_peers_fast(self, meta: TrackMeta) -> List[str]:
+        if not _is_valid_album_name(meta.album):
+            return [meta.path]
         if getattr(self, "_tracks_idx_len", -1) != len(self.tracks):
             self._rebuild_library_indexes()
         ak = make_album_key(meta.album_artist or meta.artist, meta.album)
@@ -17866,7 +18023,11 @@ class DopamineSpekWindow(QMainWindow):
                 def _on_stream_err(tp: str, err_txt: str) -> None:
                     if self.current_playing_path == tp:
                         self._set_now_labels(meta.title, meta.artist)
-                        self._set_online_status(f"Не удалось воспроизвести «{meta.artist} — {meta.title}»: {err_txt}", show_install=True, visible=True, is_error=True)
+                        if err_txt == "__MISSING_YTDLP__":
+                            self._set_online_status("Тихая установка yt-dlp в фоне... Повторите воспроизведение через несколько секунд.", show_install=False, visible=True, is_error=False)
+                            self._start_silent_ytdlp_setup()
+                        else:
+                            self._set_online_status(f"Не удалось воспроизвести «{meta.artist} — {meta.title}»: {err_txt}", show_install=False, visible=True, is_error=True)
                 self._online_stream_thread.urlReady.connect(_on_stream_ready)
                 self._online_stream_thread.urlError.connect(_on_stream_err)
                 self._online_stream_thread.start()
@@ -17878,6 +18039,8 @@ class DopamineSpekWindow(QMainWindow):
         _tok = self._pop_guard_token
         self.current_playing_path = meta.path
         self.play_source = source
+        self._current_track_from_soundtrack = (source == "soundtrack") or self._is_meta_soundtrack(meta)
+        self._sync_lyrics_buttons_visibility()
         # Глушим щелчок (click/pop) при обрыве буфера: 0.0 -> stop -> setSource -> play -> плавный возврат через 25 мс
         self.audio_output.setVolume(0.0)
         if self.player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
@@ -17908,13 +18071,14 @@ class DopamineSpekWindow(QMainWindow):
         QTimer.singleShot(220, self._preload_next_track_url)
         self._set_now_labels(meta.title, meta.artist)
         _peers_cur = self._get_album_peers_fast(meta)
-        pix = extract_cover_pixmap(meta.path, 96, album_peers=_peers_cur)
+        _raw_cur = _extract_cover_bytes_with_album_fallback(meta.path, album_peers=_peers_cur, expected_album=meta.album)
+        pix = make_cover_pixmap(_raw_cur, 96)
         self.cover_cache[meta.path] = pix
         self.now_cover.setPixmap(
             make_square_rounded_pixmap(pix, 48, 8.0)
         )
         if hasattr(self, "rp_cover"):
-            big_pm = extract_cover_pixmap(meta.path, 240, album_peers=_peers_cur)
+            big_pm = make_cover_pixmap(_raw_cur, 240)
             self.rp_cover.setPixmap(big_pm.scaled(168, 168, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
             self.rp_info_lbl.setText(
                 f"<b>{meta.title}</b><br>{meta.artist}<br>{meta.album or '—'}<br><br>"
@@ -17981,8 +18145,9 @@ class DopamineSpekWindow(QMainWindow):
         try:
             now_ts = int(time.time())
             tk = make_track_tag_key(meta.artist, meta.album, meta.title)
+            ev_genre = "Саундтрек" if self._is_meta_soundtrack(meta) else (meta.genre or "")
             self._enqueue_play_event_async(
-                (meta.path, meta.artist, meta.album, meta.title, float(meta.duration_sec or 0), now_ts, tk)
+                (meta.path, meta.artist, meta.album, meta.title, float(meta.duration_sec or 0), now_ts, tk, ev_genre)
             )
             # Мгновенно обновляем in-memory кэш прослушиваний без синхронного SELECT на UI-потоке
             if not meta.is_online:
@@ -18649,6 +18814,8 @@ class DopamineSpekWindow(QMainWindow):
             cols = [r[1] for r in conn.execute("PRAGMA table_info(play_events)").fetchall()]
             if "tag_key" not in cols:
                 conn.execute("ALTER TABLE play_events ADD COLUMN tag_key TEXT")
+            if "genre" not in cols:
+                conn.execute("ALTER TABLE play_events ADD COLUMN genre TEXT")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS rating_history (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                 "kind TEXT, target TEXT, old_score INTEGER, new_score INTEGER, changed_at INTEGER)"
@@ -18962,6 +19129,9 @@ class DopamineSpekWindow(QMainWindow):
         if not p:
             return
         meta = self._get_track_by_path(p)
+        # Для саундтреков поиск текста полностью отключён
+        if self._is_current_track_soundtrack():
+            return
         raw, _is_sync = self._get_lyrics_entry(p)
         if raw and not force_online:
             if getattr(self, "lyrics_display_mode", "original") in ("translation", "dual"):
@@ -18970,12 +19140,17 @@ class DopamineSpekWindow(QMainWindow):
         # Строгое правило нулевой нагрузки: без force_online и при выключенном тумблере — НИКАКИХ сетевых запросов
         if not force_online and not getattr(self, "auto_lyrics_enabled", False):
             return
+        artist = meta.artist if meta else ""
+        # Запрещаем сетевой поиск, если исполнитель отсутствует / «Неизвестный исполнитель»
+        if _is_unknown_artist(artist):
+            if force_online:
+                self._set_lyrics_status_all("Укажите исполнителя в тегах файла для поиска точного текста.")
+            return
         if p in self._lyrics_inflight:
             return
         self._lyrics_inflight.add(p)
         self._set_lyrics_status_all("Поиск синхронизированного текста...")
         self._sync_other_lyrics_views()
-        artist = meta.artist if meta else ""
         title = meta.title if meta else Path(p).stem
         album = meta.album if meta else ""
         dur_s = float(meta.duration_sec if meta else 0.0)
