@@ -3241,37 +3241,75 @@ class OnlineLibraryDB:
                         in_listen_later INTEGER DEFAULT 0,
                         rating INTEGER DEFAULT 0,
                         skipped INTEGER DEFAULT 0,
+                        in_library INTEGER DEFAULT 0,
                         added_at INTEGER DEFAULT 0
                     )
                     """
                 )
+                try:
+                    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(online_tracks)").fetchall()}
+                    if "in_library" not in cols:
+                        conn.execute("ALTER TABLE online_tracks ADD COLUMN in_library INTEGER DEFAULT 0")
+                except Exception:
+                    pass
                 conn.commit()
                 conn.close()
                 self._initialized = True
             except Exception:
                 pass
 
-    def upsert_track(self, meta: TrackMeta) -> None:
+    def upsert_track(self, meta: TrackMeta, in_library: Optional[bool] = None) -> None:
         if not meta.online_id:
             return
         self.ensure_init()
         with self._lock:
             try:
                 conn = sqlite3.connect(str(self.db_path))
-                conn.execute(
-                    """
-                    INSERT INTO online_tracks (source_id, source, title, artist, album, cover_url, duration_sec, year, genre, added_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(source_id) DO UPDATE SET
-                        title=excluded.title, artist=excluded.artist, album=excluded.album,
-                        cover_url=excluded.cover_url, duration_sec=excluded.duration_sec
-                    """,
-                    (
-                        meta.online_id, meta.online_source or "youtube",
-                        meta.title, meta.artist, meta.album, meta.cover_url,
-                        float(meta.duration_sec or 0.0), meta.year, meta.genre, int(time.time()),
-                    ),
-                )
+                lib_flag = 1 if in_library else 0
+                if in_library is None:
+                    conn.execute(
+                        """
+                        INSERT INTO online_tracks (source_id, source, title, artist, album, cover_url, duration_sec, year, genre, added_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(source_id) DO UPDATE SET
+                            title=excluded.title, artist=excluded.artist, album=excluded.album,
+                            cover_url=excluded.cover_url, duration_sec=excluded.duration_sec
+                        """,
+                        (
+                            meta.online_id, meta.online_source or "youtube",
+                            meta.title, meta.artist, meta.album, meta.cover_url,
+                            float(meta.duration_sec or 0.0), meta.year, meta.genre, int(time.time()),
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO online_tracks (source_id, source, title, artist, album, cover_url, duration_sec, year, genre, in_library, added_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(source_id) DO UPDATE SET
+                            title=excluded.title, artist=excluded.artist, album=excluded.album,
+                            cover_url=excluded.cover_url, duration_sec=excluded.duration_sec,
+                            in_library=excluded.in_library
+                        """,
+                        (
+                            meta.online_id, meta.online_source or "youtube",
+                            meta.title, meta.artist, meta.album, meta.cover_url,
+                            float(meta.duration_sec or 0.0), meta.year, meta.genre, lib_flag, int(time.time()),
+                        ),
+                    )
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
+
+    def mark_in_library(self, source_id: str, in_library: bool = True) -> None:
+        if not source_id:
+            return
+        self.ensure_init()
+        with self._lock:
+            try:
+                conn = sqlite3.connect(str(self.db_path))
+                conn.execute("UPDATE online_tracks SET in_library = ? WHERE source_id = ?", (1 if in_library else 0, source_id))
                 conn.commit()
                 conn.close()
             except Exception:
@@ -3315,18 +3353,23 @@ class OnlineLibraryDB:
             except Exception:
                 return ""
 
-    def list_tracks(self) -> List[TrackMeta]:
+    def list_tracks(self, only_saved: bool = False) -> List[TrackMeta]:
         self.ensure_init()
         out: List[TrackMeta] = []
         with self._lock:
             try:
                 conn = sqlite3.connect(str(self.db_path))
-                rows = conn.execute(
-                    "SELECT source_id, source, title, artist, album, cover_url, duration_sec, year, genre, cached_path, added_at "
-                    "FROM online_tracks ORDER BY added_at DESC"
-                ).fetchall()
+                sql = (
+                    "SELECT source_id, source, title, artist, album, cover_url, duration_sec, year, genre, cached_path, in_library, added_at "
+                    "FROM online_tracks "
+                )
+                if only_saved:
+                    sql += "WHERE in_library = 1 "
+                sql += "ORDER BY added_at DESC"
+                rows = conn.execute(sql).fetchall()
                 conn.close()
-                for sid, src_n, title, artist, album, cov, dur, yr, gen, cp, added in rows:
+                for sid, src_n, title, artist, album, cov, dur, yr, gen, cp, in_lib, added in rows:
+                    is_saved = bool(in_lib)
                     out.append(TrackMeta(
                         path=f"online://{src_n}:{sid}",
                         title=title or sid,
@@ -3336,7 +3379,7 @@ class OnlineLibraryDB:
                         year=yr or "",
                         genre=gen or "",
                         track_number="",
-                        comment="cached" if (cp and os.path.isfile(cp)) else "stream",
+                        comment="saved" if is_saved else ("cached" if (cp and os.path.isfile(cp)) else "stream"),
                         fmt="STREAM",
                         bitrate_kbps=160,
                         sample_rate=48000,
@@ -3367,14 +3410,187 @@ def _find_ytdlp_cli() -> Optional[List[str]]:
     return None
 
 
-def _parse_ytdlp_entry_to_meta(d: dict) -> Optional[TrackMeta]:
+_JUNK_TITLE_RE = re.compile(
+    r"\s*[\(\[](?:"
+    r"official\s+(?:music\s+)?video|official\s+audio|official\s+lyric(?:s)?\s+video|"
+    r"official\s+visualizer|music\s+video|lyric(?:s)?\s+video|audio\s+only|visualizer|"
+    r"audio|video|hd|4k|hq|8k|mv|m/v|официальн(?:ый|ое)\s+(?:клип|видео|аудио)|"
+    r"премьера\s+клипа|клип|лирик\s*видео|премьера\s+песни|премьера\s+трека|официально"
+    r")[\)\]]",
+    re.IGNORECASE,
+)
+_TOPIC_SUFFIX_RE = re.compile(r"\s*-\s*topic$", re.IGNORECASE)
+_VEVO_SUFFIX_RE = re.compile(r"vevo$", re.IGNORECASE)
+_VIDEO_PENALTY_RE = re.compile(
+    r"(?:official\s+music\s+video|official\s+video|music\s+video|клип|премьера\s+клипа|"
+    r"live\s+at|live\s+in|concert|концерт|лайв|cover|кавер|reaction|реакция|karaoke|караоке|"
+    r"sped\s*up|slowed\s*\+?\s*reverb|nightcore|8d\s*audio|shorts|tiktok|1\s*hour|10\s*hours)",
+    re.IGNORECASE,
+)
+
+
+def _clean_artist_name(raw_artist: str) -> str:
+    a = str(raw_artist or "").strip()
+    a = _TOPIC_SUFFIX_RE.sub("", a).strip()
+    a = _VEVO_SUFFIX_RE.sub("", a).strip()
+    return a or "YouTube Music"
+
+
+def _clean_studio_track_title(raw_title: str, raw_artist: str = "") -> Tuple[str, str]:
+    t = str(raw_title or "").strip()
+    a = _clean_artist_name(raw_artist)
+    prev = None
+    while prev != t:
+        prev = t
+        t = _JUNK_TITLE_RE.sub("", t).strip()
+    t = re.sub(r"\s+\|\s+.*$", "", t).strip()
+    t = re.sub(r"\s{2,}", " ", t).strip(" -–—")
+    # Если заголовок вида "Исполнитель - Название" и канал не совпал — аккуратно разделяем
+    for sep in (" — ", " – ", " - "):
+        if sep in t:
+            left, right = t.split(sep, 1)
+            left, right = left.strip(), right.strip()
+            if left and right and len(left) <= 48 and len(right) <= 90:
+                if a.lower() in ("youtube", "youtube music", "soundcloud", "") or left.lower() == a.lower():
+                    a = left
+                    t = right
+                    break
+                if _TOPIC_SUFFIX_RE.search(str(raw_artist or "")):
+                    # У - Topic каналов title уже чистый
+                    break
+                a = left
+                t = right
+                break
+    return (t or str(raw_title or "").strip()), (a or "YouTube Music")
+
+
+def _score_studio_candidate(entry: dict, query: str, source_tag: str) -> int:
+    title_l = str(entry.get("title") or "").lower()
+    chan_l = str(entry.get("uploader") or entry.get("channel") or entry.get("artist") or "").lower()
+    q_l = (query or "").strip().lower()
+    score = 0
+    # Высокий приоритет официальным студийным источникам
+    if "- topic" in chan_l or chan_l.endswith("topic"):
+        score += 120
+    if source_tag == "soundcloud":
+        score += 45
+    if "provided to youtube" in str(entry.get("description") or "").lower():
+        score += 90
+    if "official audio" in title_l or "(audio)" in title_l or "[audio]" in title_l:
+        score += 40
+    # Совпадение слов запроса (кириллица + латиница)
+    q_tokens = [tok for tok in re.split(r"[\s,;:.!?\-–—/]+", q_l) if len(tok) >= 2]
+    hay = f"{title_l} {chan_l}"
+    if q_tokens:
+        hits = sum(1 for tok in q_tokens if tok in hay)
+        score += int(hits * 22)
+        if hits == len(q_tokens):
+            score += 35
+    # Штрафы за клипы, концерты, шортсы и любительские каверы
+    if _VIDEO_PENALTY_RE.search(title_l):
+        # Не штрафуем live/slowed/cover, если пользователь сам их искал
+        penalize = True
+        for allow_kw in ("live", "лайв", "концерт", "cover", "кавер", "slowed", "sped up", "клип"):
+            if allow_kw in q_l and allow_kw in title_l:
+                penalize = False
+                break
+        if penalize:
+            score -= 85
+    dur = float(entry.get("duration") or 0.0)
+    if 0 < dur < 45:
+        score -= 60
+    elif 90 <= dur <= 420:
+        score += 20
+    elif dur > 900:
+        score -= 70
+    return score
+
+
+def _is_ytdlp_available() -> bool:
+    try:
+        import yt_dlp  # type: ignore  # noqa: F401
+        return True
+    except Exception:
+        return _find_ytdlp_cli() is not None
+
+
+def _source_url_for_online(source_id: str, online_source: str = "youtube") -> str:
+    sid = str(source_id or "").strip()
+    if sid.startswith("http://") or sid.startswith("https://"):
+        return sid
+    if online_source == "soundcloud":
+        return sid
+    return f"https://www.youtube.com/watch?v={sid}"
+
+
+def _extract_stream_url_fast(source_id: str, online_source: str = "youtube", timeout_sec: int = 8) -> str:
+    """Быстрое извлечение прямого аудио-потока в процессе (yt_dlp module -> CLI fallback)."""
+    url = _source_url_for_online(source_id, online_source)
+    if not url:
+        return ""
+    try:
+        import yt_dlp  # type: ignore
+        opts = {
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": True,
+            "socket_timeout": timeout_sec,
+            "retries": 1,
+            "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        stream_url = str((info or {}).get("url") or "")
+        if stream_url.startswith("http"):
+            return stream_url
+        fmts = (info or {}).get("formats") or []
+        for f in reversed(fmts):
+            if isinstance(f, dict) and f.get("acodec") not in (None, "none") and str(f.get("url") or "").startswith("http"):
+                return str(f["url"])
+    except Exception:
+        pass
+    cmd = _find_ytdlp_cli()
+    if not cmd:
+        return ""
+    try:
+        proc = subprocess.run(
+            cmd + ["-f", "bestaudio[ext=m4a]/bestaudio/best", "--get-url", "--no-playlist", "--no-warnings", "--socket-timeout", str(timeout_sec), url],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(12, timeout_sec + 8),
+            **_silent_subprocess_kwargs(),
+        )
+        lines = (proc.stdout or "").strip().splitlines()
+        stream_url = lines[0].strip() if lines else ""
+        if stream_url.startswith("http"):
+            return stream_url
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_ytdlp_entry_to_meta(d: dict, source_tag: str = "youtube") -> Optional[TrackMeta]:
     if not isinstance(d, dict):
         return None
-    vid = str(d.get("id") or "").strip()
-    if not vid:
-        return None
-    title = str(d.get("title") or vid).strip()
-    artist = str(d.get("uploader") or d.get("channel") or d.get("artist") or "YouTube").strip()
+    raw_id = str(d.get("id") or "").strip()
+    web_url = str(d.get("webpage_url") or d.get("url") or "").strip()
+    if source_tag == "soundcloud":
+        sid = web_url if web_url.startswith("http") else raw_id
+        if not sid:
+            return None
+        path_id = raw_id or str(abs(hash(sid)))
+    else:
+        sid = raw_id
+        if not sid:
+            return None
+        path_id = sid
+    raw_title = str(d.get("title") or sid).strip()
+    raw_artist = str(d.get("artist") or d.get("uploader") or d.get("channel") or "YouTube Music").strip()
+    clean_title, clean_artist = _clean_studio_track_title(raw_title, raw_artist)
     dur = float(d.get("duration") or 0.0)
     thumbs = d.get("thumbnails") or []
     cov_url = ""
@@ -3383,34 +3599,37 @@ def _parse_ytdlp_entry_to_meta(d: dict) -> Optional[TrackMeta]:
         if best_t and best_t.get("url"):
             cov_url = str(best_t["url"])
     if not cov_url:
-        cov_url = str(d.get("thumbnail") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+        cov_url = str(d.get("thumbnail") or (f"https://i.ytimg.com/vi/{sid}/hqdefault.jpg" if source_tag == "youtube" else ""))
+    is_topic = "- topic" in raw_artist.lower()
+    alb_label = "Studio Audio" if (is_topic or source_tag == "soundcloud") else "Онлайн-поиск"
     return TrackMeta(
-        path=f"online://youtube:{vid}",
-        title=title,
-        artist=artist,
-        album="Онлайн-поиск",
-        album_artist=artist,
+        path=f"online://{source_tag}:{path_id}",
+        title=clean_title,
+        artist=clean_artist,
+        album=alb_label,
+        album_artist=clean_artist,
         year="",
         genre="",
         track_number="",
         comment="stream_search",
         fmt="STREAM",
-        bitrate_kbps=160,
+        bitrate_kbps=160 if source_tag == "youtube" else 128,
         sample_rate=48000,
         size_bytes=0,
         duration_sec=dur,
         is_online=True,
-        online_source="youtube",
-        online_id=vid,
+        online_source=source_tag,
+        online_id=sid,
         cover_url=cov_url,
     )
 
 
-def _download_online_audio_bg(source_id: str, out_dir: Path) -> str:
+def _download_online_audio_bg(source_id: str, out_dir: Path, online_source: str = "youtube") -> str:
     """Скачивает аудио в фоне для локального кэша (yt_dlp module -> CLI fallback)."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_tpl = str(out_dir / f"{source_id}.%(ext)s")
-    url = f"https://www.youtube.com/watch?v={source_id}"
+    safe_key = re.sub(r"[^a-zA-Z0-9_-]", "_", source_id)[-48:]
+    out_tpl = str(out_dir / f"{safe_key}.%(ext)s")
+    url = _source_url_for_online(source_id, online_source)
     try:
         import yt_dlp  # type: ignore
         opts = {
@@ -3418,6 +3637,7 @@ def _download_online_audio_bg(source_id: str, out_dir: Path) -> str:
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
+            "socket_timeout": 12,
             "outtmpl": out_tpl,
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -3431,7 +3651,7 @@ def _download_online_audio_bg(source_id: str, out_dir: Path) -> str:
                 timeout=90,
                 **_silent_subprocess_kwargs(),
             )
-    for cand in out_dir.glob(f"{source_id}.*"):
+    for cand in out_dir.glob(f"{safe_key}.*"):
         if cand.is_file():
             return str(cand)
     return ""
@@ -3442,7 +3662,7 @@ class _OnlineCoverSignals(QObject):
 
 
 class YtDlpSearchThread(QThread):
-    """Фоновый поиск треков без рекламы: сначала в-процессный yt_dlp (работает в .exe!), затем CLI yt-dlp."""
+    """Быстрый студийный поиск треков без клипов (кириллица + латиница, in-process yt_dlp -> CLI fallback)."""
     resultsReady = pyqtSignal(str, list)
     searchError = pyqtSignal(str, bool)  # (error_text, is_missing_ytdlp)
 
@@ -3450,86 +3670,115 @@ class YtDlpSearchThread(QThread):
         super().__init__(parent)
         self.query = (query or "").strip()
 
+    def _run_ytdlp_query(self, yt_dlp_mod, search_spec: str, source_tag: str) -> List[Tuple[int, dict, str]]:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+            "noplaylist": True,
+            "socket_timeout": 8,
+            "retries": 1,
+        }
+        out: List[Tuple[int, dict, str]] = []
+        try:
+            with yt_dlp_mod.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(search_spec, download=False)
+            entries = (info or {}).get("entries") or [] if isinstance(info, dict) else []
+            for e in entries:
+                if isinstance(e, dict) and (e.get("id") or e.get("url")):
+                    out.append((_score_studio_candidate(e, self.query, source_tag), e, source_tag))
+        except Exception:
+            pass
+        return out
+
+    def _finalize_ranked(self, scored: List[Tuple[int, dict, str]]) -> List[TrackMeta]:
+        scored.sort(key=lambda x: x[0], reverse=True)
+        seen_keys: set = set()
+        items: List[TrackMeta] = []
+        for _sc, entry, src_tag in scored:
+            m = _parse_ytdlp_entry_to_meta(entry, source_tag=src_tag)
+            if m is None:
+                continue
+            dedupe_k = f"{m.artist.lower().strip()}||{m.title.lower().strip()}"
+            if dedupe_k in seen_keys or m.path in seen_keys:
+                continue
+            seen_keys.add(dedupe_k)
+            seen_keys.add(m.path)
+            items.append(m)
+            if len(items) >= 20:
+                break
+        return items
+
     def run(self) -> None:
         if not self.query:
             return
-        # 1) Предпочтительно: Python-модуль yt_dlp напрямую в процессе (работает внутри PyInstaller .exe без консоли!)
         module_available = False
+        last_err = ""
         try:
             import yt_dlp  # type: ignore
+            from concurrent.futures import ThreadPoolExecutor
             module_available = True
-            opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "extract_flat": "in_playlist",
-                "skip_download": True,
-                "noplaylist": True,
-            }
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(f"ytsearch15:{self.query}", download=False)
-            entries = (info or {}).get("entries") or [] if isinstance(info, dict) else []
-            items: List[TrackMeta] = []
-            for e in entries:
-                m = _parse_ytdlp_entry_to_meta(e)
-                if m is not None:
-                    items.append(m)
+            scored: List[Tuple[int, dict, str]] = []
+            # Параллельно ищем официальные студийные аудио на YouTube и SoundCloud (полная поддержка кириллицы)
+            specs = [
+                (f"ytsearch18:{self.query} audio", "youtube"),
+                (f"scsearch8:{self.query}", "soundcloud"),
+            ]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [pool.submit(self._run_ytdlp_query, yt_dlp, sp, st) for sp, st in specs]
+                for fut in futs:
+                    try:
+                        scored.extend(fut.result(timeout=12))
+                    except Exception:
+                        pass
+            # Если слишком мало совпадений — дополнительный прямой запрос без суффикса audio
+            if len(scored) < 4:
+                scored.extend(self._run_ytdlp_query(yt_dlp, f"ytsearch15:{self.query}", "youtube"))
+            items = self._finalize_ranked(scored)
             self.resultsReady.emit(self.query, items)
             return
         except ImportError:
             module_available = False
         except Exception as mod_exc:
-            # Если модуль есть, но вернул сетевую ошибку — всё равно пробуем CLI fallback, затем сообщаем ошибку
             last_err = str(mod_exc)
-        else:
-            last_err = ""
 
-        # 2) Запасной вариант: внешний yt-dlp.exe (или python -m yt_dlp только вне frozen .exe)
+        # Запасной вариант: внешний yt-dlp.exe (или python -m yt_dlp вне frozen .exe)
         cmd = _find_ytdlp_cli()
         if not cmd:
             if module_available:
                 self.searchError.emit(last_err or "Ошибка поиска YouTube", False)
             else:
-                self.searchError.emit("Библиотека yt-dlp не установлена. Нажмите «Установить / обновить yt-dlp».", True)
+                self.searchError.emit("Выполняется фоновая установка yt-dlp...", True)
             return
         try:
             proc = subprocess.run(
-                cmd + [f"ytsearch15:{self.query}", "--dump-single-json", "--flat-playlist", "--no-warnings", "--quiet"],
+                cmd + [f"ytsearch18:{self.query} audio", "--dump-single-json", "--flat-playlist", "--no-warnings", "--quiet", "--socket-timeout", "8"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=25,
+                timeout=20,
                 **_silent_subprocess_kwargs(),
             )
-            items = []
+            scored_cli: List[Tuple[int, dict, str]] = []
             out_txt = (proc.stdout or "").strip()
             if out_txt.startswith("{"):
                 try:
                     data = json.loads(out_txt)
                     for e in (data.get("entries") or []):
-                        m = _parse_ytdlp_entry_to_meta(e)
-                        if m is not None:
-                            items.append(m)
+                        if isinstance(e, dict):
+                            scored_cli.append((_score_studio_candidate(e, self.query, "youtube"), e, "youtube"))
                 except Exception:
                     pass
-            else:
-                for raw_line in out_txt.splitlines():
-                    ln = raw_line.strip()
-                    if not ln.startswith("{"):
-                        continue
-                    try:
-                        m = _parse_ytdlp_entry_to_meta(json.loads(ln))
-                        if m is not None:
-                            items.append(m)
-                    except Exception:
-                        continue
+            items = self._finalize_ranked(scored_cli)
             if items or proc.returncode == 0:
                 self.resultsReady.emit(self.query, items)
             else:
                 err_txt = (proc.stderr or "").strip().splitlines()[-1] if (proc.stderr or "").strip() else "Ошибка выполнения yt-dlp"
                 self.searchError.emit(err_txt, False)
         except FileNotFoundError:
-            self.searchError.emit("Библиотека yt-dlp не установлена. Нажмите «Установить / обновить yt-dlp».", True)
+            self.searchError.emit("Выполняется фоновая установка yt-dlp...", True)
         except Exception as exc:
             self.searchError.emit(str(exc), False)
 
@@ -3539,52 +3788,18 @@ class YtDlpStreamUrlThread(QThread):
     urlReady = pyqtSignal(str, str)
     urlError = pyqtSignal(str, str)
 
-    def __init__(self, track_path: str, source_id: str, parent=None) -> None:
+    def __init__(self, track_path: str, source_id: str, parent=None, online_source: str = "youtube") -> None:
         super().__init__(parent)
         self.track_path = track_path
         self.source_id = source_id
+        self.online_source = online_source or "youtube"
 
     def run(self) -> None:
-        url = f"https://www.youtube.com/watch?v={self.source_id}"
-        try:
-            import yt_dlp  # type: ignore
-            opts = {
-                "format": "bestaudio[ext=m4a]/bestaudio",
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "skip_download": True,
-            }
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-            stream_url = str((info or {}).get("url") or "")
-            if stream_url.startswith("http"):
-                self.urlReady.emit(self.track_path, stream_url)
-                return
-        except Exception:
-            pass
-        cmd = _find_ytdlp_cli()
-        if not cmd:
-            self.urlError.emit(self.track_path, "yt-dlp не найден для извлечения потока")
-            return
-        try:
-            proc = subprocess.run(
-                cmd + ["-f", "bestaudio[ext=m4a]/bestaudio", "--get-url", "--no-playlist", "--no-warnings", url],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=22,
-                **_silent_subprocess_kwargs(),
-            )
-            lines = (proc.stdout or "").strip().splitlines()
-            stream_url = lines[0].strip() if lines else ""
-            if stream_url.startswith("http"):
-                self.urlReady.emit(self.track_path, stream_url)
-            else:
-                self.urlError.emit(self.track_path, "Не удалось получить прямой аудио-поток")
-        except Exception as exc:
-            self.urlError.emit(self.track_path, str(exc))
+        stream_url = _extract_stream_url_fast(self.source_id, self.online_source, timeout_sec=8)
+        if stream_url:
+            self.urlReady.emit(self.track_path, stream_url)
+        else:
+            self.urlError.emit(self.track_path, "Не удалось получить прямой аудио-поток")
 
 
 class YtDlpInstallThread(QThread):
@@ -10900,6 +11115,9 @@ class DopamineSpekWindow(QMainWindow):
         self._online_stream_thread: Optional[YtDlpStreamUrlThread] = None
         self._online_install_thread: Optional[YtDlpInstallThread] = None
         self._online_stream_cache: Dict[str, str] = {}
+        self._online_search_cache: Dict[str, List[TrackMeta]] = {}
+        self._online_saved_ids: set = set()
+        self._online_preload_inflight: set = set()
         self._online_search_results: List[TrackMeta] = []
         self._online_search_in_progress: bool = False
         self._online_search_query_last: str = ""
@@ -12286,14 +12504,14 @@ class DopamineSpekWindow(QMainWindow):
         uil.addWidget(restore_tabs_btn)
         left_col.addWidget(ui_card)
 
-        src_card, srcl = make_card("Источник музыки и онлайн-режим")
-        lmf_lbl = QLabel("Папка с локальной музыкой")
+        local_card, locall = make_card("Папка с локальной музыкой")
+        lmf_lbl = QLabel("Путь к папке с локальной музыкой")
         lmf_lbl.setStyleSheet("font-size: 11.5px; color: #9CA3AF; border: none;")
-        srcl.addWidget(lmf_lbl)
+        locall.addWidget(lmf_lbl)
         lmf_row = QHBoxLayout()
         lmf_row.setSpacing(8)
         self.local_folder_edit = QLineEdit(self.local_music_folder)
-        self.local_folder_edit.setPlaceholderText("Путь к папке с локальными треками...")
+        self.local_folder_edit.setPlaceholderText("Путь к папке с локальными треками (например D:\Music)...")
         self.local_folder_edit.setStyleSheet(
             "QLineEdit { background: #0B111E; color: #F1F5F9; border: 1px solid rgba(255,255,255,0.10); "
             "border-radius: 7px; padding: 6px 9px; font-size: 12px; }"
@@ -12309,18 +12527,25 @@ class DopamineSpekWindow(QMainWindow):
         lmf_btn.clicked.connect(self._browse_local_music_folder)
         lmf_row.addWidget(self.local_folder_edit, 1)
         lmf_row.addWidget(lmf_btn, 0)
-        srcl.addLayout(lmf_row)
+        locall.addLayout(lmf_row)
         self.local_folder_edit.editingFinished.connect(self._on_local_folder_edited)
+        local_hint = QLabel("Независимый локальный источник: треки из этой папки всегда доступны в разделе «Треки» при выключенном онлайн-режиме.")
+        local_hint.setWordWrap(True)
+        local_hint.setStyleSheet("font-size: 11px; color: #64748B; border: none;")
+        locall.addWidget(local_hint)
+        left_col.addWidget(local_card)
+
+        online_card, onlinel = make_card("Онлайн-режим (стриминг без рекламы)")
         self.online_mode_checkbox = add_switch_row(
-            srcl,
-            "Онлайн-режим (стриминг музыки из интернета без рекламы через yt-dlp)",
+            onlinel,
+            "Онлайн-режим (поиск и стриминг студийных треков без рекламы)",
             self._on_online_mode_toggled,
         )
-        online_hint = QLabel("По умолчанию выключен (0% нагрузки). При включении сохраняет карточки в library.db и тихо кэширует треки после 2 прослушиваний.")
+        online_hint = QLabel("По умолчанию выключен (0% нагрузки). При включении тихо проверяет и обновляет yt-dlp в фоне. Кнопка «+ В Треки» сохраняет трек в library.db навсегда.")
         online_hint.setWordWrap(True)
         online_hint.setStyleSheet("font-size: 11px; color: #64748B; border: none;")
-        srcl.addWidget(online_hint)
-        left_col.addWidget(src_card)
+        onlinel.addWidget(online_hint)
+        left_col.addWidget(online_card)
 
         pb_card, pbl = make_card("Аудио и воспроизведение")
         self.norm_checkbox = add_switch_row(pbl, "Нормализация громкости", self._on_normalizer_toggled)
@@ -12891,7 +13116,8 @@ class DopamineSpekWindow(QMainWindow):
         if not hasattr(self, "table"):
             return
         vw = max(480, self.table.viewport().width())
-        fixed_sum = 98 + 82 + 68 + (50 if self.youtube_clips_enabled else 0) + 8
+        col4_w = 112 if getattr(self, "online_mode_enabled", False) else 82
+        fixed_sum = 98 + col4_w + 68 + (50 if self.youtube_clips_enabled else 0) + 8
         avail = max(300, vw - fixed_sum)
         # Пропорции ~32% / 22% / 26% от общей ширины таблицы (нормализация на свободное пространство)
         w0 = max(220, int(avail * (32.0 / 80.0)))
@@ -12901,7 +13127,7 @@ class DopamineSpekWindow(QMainWindow):
         self.table.setColumnWidth(1, w1)
         self.table.setColumnWidth(2, w2)
         self.table.setColumnWidth(3, 98)
-        self.table.setColumnWidth(4, 82)
+        self.table.setColumnWidth(4, col4_w)
         self.table.setColumnWidth(5, 50)
         self.table.setColumnWidth(6, 68)
 
@@ -13313,11 +13539,26 @@ class DopamineSpekWindow(QMainWindow):
                     pool = list(self._online_search_results)
                     self.section_path_lbl.setText(f"Онлайн-поиск · {q_now}")
                 else:
-                    pool = [t for t in self.tracks if getattr(t, "is_online", False) and not self._is_in_listen_later(t)]
+                    saved_ids = getattr(self, "_online_saved_ids", set())
+                    pool = [
+                        t for t in self.tracks
+                        if getattr(t, "is_online", False)
+                        and (getattr(t, "comment", "") != "stream_search" or t.path in saved_ids)
+                        and not self._is_in_listen_later(t)
+                    ]
                     self.section_path_lbl.setText("Онлайн-медиатека (library.db)")
             else:
-                # В локальном режиме онлайн-треки скрыты, всегда показываются файлы с диска (в т.ч. D:\Music)
-                pool = [t for t in self.tracks if not getattr(t, "is_online", False) and not self._is_in_listen_later(t)]
+                # В локальном режиме показываются файлы с диска + сохранённые онлайн-треки («Добавить в раздел Треки»)
+                saved_ids = getattr(self, "_online_saved_ids", set())
+                pool = [
+                    t for t in self.tracks
+                    if (
+                        not getattr(t, "is_online", False)
+                        or getattr(t, "comment", "") == "saved"
+                        or t.path in saved_ids
+                    )
+                    and not self._is_in_listen_later(t)
+                ]
                 self.section_path_lbl.setText(getattr(self, "local_music_folder", "") or "")
 
         # Sidebar filter: Recently Added / Recently Played
@@ -13463,8 +13704,9 @@ class DopamineSpekWindow(QMainWindow):
                 qual_item = QTableWidgetItem(qual_str)
                 qual_item.setForeground(QColor("#94A3B8"))
                 qual_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-                size_item = QTableWidgetItem(format_size_bytes(t.size_bytes))
-                size_item.setForeground(QColor("#94A3B8"))
+                is_on_row = bool(getattr(t, "is_online", False)) and bool(getattr(self, "online_mode_enabled", False))
+                size_item = QTableWidgetItem("" if is_on_row else ("STREAM" if getattr(t, "is_online", False) else format_size_bytes(t.size_bytes)))
+                size_item.setForeground(QColor("#60A5FA" if getattr(t, "is_online", False) else "#94A3B8"))
                 size_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
                 dur_item = QTableWidgetItem(format_time_sec(t.duration_sec))
                 dur_item.setForeground(QColor("#94A3B8"))
@@ -13474,6 +13716,23 @@ class DopamineSpekWindow(QMainWindow):
                 self.table.setItem(r, 2, album_item)
                 self.table.setItem(r, 3, qual_item)
                 self.table.setItem(r, 4, size_item)
+                if is_on_row:
+                    saved_now = (t.path in getattr(self, "_online_saved_ids", set())) or getattr(t, "comment", "") == "saved"
+                    add_btn = QPushButton("В Треках ✓" if saved_now else "+ В Треки")
+                    add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    if saved_now:
+                        add_btn.setStyleSheet(
+                            "QPushButton { background: rgba(16,185,129,0.16); color: #6EE7B7; border: 1px solid rgba(16,185,129,0.40); "
+                            "border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 600; margin: 4px 2px; }"
+                        )
+                    else:
+                        add_btn.setStyleSheet(
+                            "QPushButton { background: rgba(59,130,246,0.18); color: #93C5FD; border: 1px solid rgba(59,130,246,0.45); "
+                            "border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 600; margin: 4px 2px; }"
+                            "QPushButton:hover { background: #2563EB; color: #FFFFFF; }"
+                        )
+                    add_btn.clicked.connect(lambda _=False, _m=t, _b=add_btn: self._save_online_track_to_library(_m, _b))
+                    self.table.setCellWidget(r, 4, add_btn)
                 # Без тяжёлых setCellWidget: лёгкий QTableWidgetItem с готовой иконкой из кэша
                 yt_url = self.youtube_links.get(t.path, "") if self.youtube_clips_enabled else ""
                 yt_item = QTableWidgetItem("")
@@ -13780,11 +14039,88 @@ class DopamineSpekWindow(QMainWindow):
         self.online_install_btn.setVisible(bool(show_install))
         self.online_status_bar.show()
 
+    def _save_online_track_to_library(self, meta: TrackMeta, btn: Optional[QPushButton] = None) -> None:
+        if not getattr(meta, "is_online", False):
+            return
+        meta.comment = "saved"
+        self._online_saved_ids.add(meta.path)
+        self._online_db.upsert_track(meta, in_library=True)
+        existing = self._track_by_path_idx.get(meta.path)
+        if existing is None:
+            self.tracks.append(meta)
+        else:
+            existing.comment = "saved"
+        self._rebuild_library_indexes()
+        self._library_dirty = True
+        self._table_dirty = True
+        self._view_dirty = {"tracks": True, "artists": True, "albums": True}
+        if btn is not None:
+            try:
+                btn.setText("В Треках ✓")
+                btn.setStyleSheet(
+                    "QPushButton { background: rgba(16,185,129,0.16); color: #6EE7B7; border: 1px solid rgba(16,185,129,0.40); "
+                    "border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 600; margin: 4px 2px; }"
+                )
+            except Exception:
+                pass
+        self._set_online_status(
+            f"Добавлено в раздел «Треки»: {meta.artist} — {meta.title}",
+            show_install=False,
+            visible=True,
+            is_error=False,
+        )
+
+    def _start_silent_ytdlp_setup(self, auto_retry_query: str = "") -> None:
+        if self._online_install_thread and self._online_install_thread.isRunning():
+            return
+        self._set_online_status(
+            "Подготовка yt-dlp в фоновом потоке (без всплывающих окон)...",
+            show_install=False,
+            visible=True,
+            is_error=False,
+        )
+        th = YtDlpInstallThread(self)
+        self._online_install_thread = th
+
+        def _on_done(ok: bool, msg: str) -> None:
+            if not getattr(self, "online_mode_enabled", False):
+                return
+            if ok:
+                self._set_online_status(
+                    "yt-dlp готов. Введите название трека или исполнителя и нажмите Enter.",
+                    show_install=False,
+                    visible=True,
+                    is_error=False,
+                )
+                retry_q = auto_retry_query or self.search_input.text().strip()
+                if retry_q:
+                    self._start_online_search(retry_q, force=True)
+            else:
+                self._set_online_status(msg, show_install=True, visible=True, is_error=True)
+
+        th.done.connect(_on_done)
+        th.start()
+
     def _start_online_search(self, query: str, force: bool = False) -> None:
         if not getattr(self, "online_mode_enabled", False):
             return
         q = (query or "").strip()
         if not q:
+            return
+        cache_key = q.lower()
+        # Мгновенный возврат из кэша памяти (0 мс)
+        if not force and cache_key in self._online_search_cache:
+            cached_items = list(self._online_search_cache[cache_key])
+            self._online_search_query_last = q
+            self._online_search_results = cached_items
+            self._online_search_in_progress = False
+            self._set_online_status(
+                f"Найдено {len(cached_items)} студийных треков (кэш) — нажмите «+ В Треки» для сохранения в раздел «Треки».",
+                show_install=False,
+                visible=True,
+                is_error=False,
+            )
+            self._refresh_table()
             return
         if not force and q == getattr(self, "_online_search_query_last", "") and self._online_search_results:
             return
@@ -13797,7 +14133,7 @@ class DopamineSpekWindow(QMainWindow):
                 pass
         self._online_search_query_last = q
         self._online_search_in_progress = True
-        self._set_online_status(f"Поиск в сети: «{q}»...", show_install=False, visible=True, is_error=False)
+        self._set_online_status(f"Студийный поиск: «{q}»...", show_install=False, visible=True, is_error=False)
         thread = YtDlpSearchThread(q, self)
         self._online_search_thread = thread
 
@@ -13808,6 +14144,9 @@ class DopamineSpekWindow(QMainWindow):
                 return
             self._online_search_in_progress = False
             self._online_search_results = list(items)
+            if len(self._online_search_cache) > 60:
+                self._online_search_cache.pop(next(iter(self._online_search_cache)))
+            self._online_search_cache[req_q.strip().lower()] = list(items)
             # Регистрируем в индексе по path, чтобы _play_track и клик по строке работали в O(1)
             existing = {t.path for t in self.tracks}
             for it in items:
@@ -13819,14 +14158,14 @@ class DopamineSpekWindow(QMainWindow):
             self._table_dirty = True
             if items:
                 self._set_online_status(
-                    f"Найдено {len(items)} треков — кликните для воспроизведения без рекламы или ПКМ → «Добавить в библиотеку».",
+                    f"Найдено {len(items)} студийных треков — кликните для воспроизведения или «+ В Треки» для сохранения.",
                     show_install=False,
                     visible=True,
                     is_error=False,
                 )
             else:
                 self._set_online_status(
-                    f"По запросу «{req_q}» ничего не найдено. Попробуйте другой запрос или обновите yt-dlp.",
+                    f"По запросу «{req_q}» ничего не найдено. Попробуйте другой запрос.",
                     show_install=True,
                     visible=True,
                     is_error=False,
@@ -13839,9 +14178,12 @@ class DopamineSpekWindow(QMainWindow):
             if not getattr(self, "online_mode_enabled", False):
                 return
             self._online_search_in_progress = False
+            if is_missing:
+                self._start_silent_ytdlp_setup(auto_retry_query=q)
+                return
             self._set_online_status(
                 f"Ошибка онлайн-поиска: {err_msg}",
-                show_install=True if (is_missing or True) else False,
+                show_install=True,
                 visible=True,
                 is_error=True,
             )
@@ -14096,7 +14438,7 @@ class DopamineSpekWindow(QMainWindow):
         in_ll_track = any(e.get("key") == tk for e in self.listen_later)
         menu = make_dark_menu(self)
         act_play = QAction("▶ Слушать", menu)
-        act_add_db = QAction("Добавить в библиотеку (library.db)", menu) if getattr(meta, "is_online", False) else None
+        act_add_db = QAction("Добавить в раздел Треки", menu) if getattr(meta, "is_online", False) else None
         act_edit = QAction("Поставить обложку / Редактор тегов...", menu)
         act_utags = QAction("Свои теги для поиска...", menu)
         act_yt = QAction("Ссылка YouTube...", menu)
@@ -14132,9 +14474,7 @@ class DopamineSpekWindow(QMainWindow):
 
         chosen = menu.exec(global_pos)
         if act_add_db is not None and chosen is act_add_db:
-            meta.comment = "saved"
-            self._online_db.upsert_track(meta)
-            self._set_online_status(f"Добавлено в library.db: {meta.title} — {meta.artist}", show_install=False, visible=True)
+            self._save_online_track_to_library(meta)
         elif chosen is act_play:
             self._play_track(meta, "library")
         elif chosen is act_edit:
@@ -14551,7 +14891,32 @@ class DopamineSpekWindow(QMainWindow):
             idx = next((i for i, q in enumerate(pool) if q.path == self.current_playing_path), -1)
             next_meta = pool[(idx + 1) % len(pool)]
             self._preloaded_next_path = next_meta.path
-            self._preloaded_next_url = QUrl.fromLocalFile(next_meta.path)
+            if getattr(next_meta, "is_online", False) and next_meta.online_id:
+                cached_fp = self._online_db.get_cached_path(next_meta.online_id)
+                if cached_fp:
+                    self._preloaded_next_url = QUrl.fromLocalFile(cached_fp)
+                elif next_meta.path in self._online_stream_cache:
+                    self._preloaded_next_url = QUrl(self._online_stream_cache[next_meta.path])
+                elif next_meta.path not in self._online_preload_inflight:
+                    self._preloaded_next_url = None
+                    self._online_preload_inflight.add(next_meta.path)
+                    _tp = next_meta.path
+                    _sid = next_meta.online_id
+                    _src = getattr(next_meta, "online_source", "youtube") or "youtube"
+
+                    def _bg_preload() -> None:
+                        try:
+                            s_url = _extract_stream_url_fast(_sid, _src, timeout_sec=8)
+                            if s_url:
+                                self._online_stream_cache[_tp] = s_url
+                                if self._preloaded_next_path == _tp:
+                                    self._preloaded_next_url = QUrl(s_url)
+                        finally:
+                            self._online_preload_inflight.discard(_tp)
+
+                    threading.Thread(target=_bg_preload, daemon=True).start()
+            else:
+                self._preloaded_next_url = QUrl.fromLocalFile(next_meta.path)
         except Exception:
             pass
 
@@ -14653,16 +15018,22 @@ class DopamineSpekWindow(QMainWindow):
             self.search_input.clear()
             self.search_input.blockSignals(False)
         self._set_online_status("", show_install=False, visible=False)
-        # Если в Настройках указан путь — убеждаемся, что локальные треки загружены
+        # Всегда восстанавливаем локальные треки из выбранной папки (и сохраняем в «Треках» добавленные онлайн-треки)
         if hasattr(self, "local_folder_edit"):
             ed_val = self.local_folder_edit.text().strip()
             if ed_val and ed_val != getattr(self, "local_music_folder", ""):
                 self.local_music_folder = os.path.normpath(ed_val)
+        scan_list: List[str] = []
         lf = getattr(self, "local_music_folder", "")
         if lf and os.path.isdir(lf):
             if lf not in self.tracked_folders:
                 self.tracked_folders.append(lf)
-            self._start_bg_folder_scan([lf])
+            scan_list.append(lf)
+        for tf in list(self.tracked_folders):
+            if tf and os.path.isdir(tf) and tf not in scan_list:
+                scan_list.append(tf)
+        if scan_list:
+            self._start_bg_folder_scan(scan_list)
         self._library_dirty = True
         self._table_dirty = True
         self._view_dirty = {"tracks": True, "artists": True, "albums": True}
@@ -14672,23 +15043,28 @@ class DopamineSpekWindow(QMainWindow):
         if not getattr(self, "online_mode_enabled", False):
             return
         self._online_db.ensure_init()
-        if not self._online_update_checked:
-            self._online_update_checked = True
-            threading.Thread(target=_check_ytdlp_update_bg, daemon=True).start()
         online_items = self._online_db.list_tracks()
         existing = {t.path for t in self.tracks}
         for ot in online_items:
+            if ot.comment == "saved":
+                self._online_saved_ids.add(ot.path)
             if ot.path not in existing:
                 self.tracks.append(ot)
                 existing.add(ot.path)
         self._rebuild_library_indexes()
         self._library_dirty = True
         self._table_dirty = True
-        self._set_online_status(
-            "Онлайн-режим включён. Введите название трека или исполнителя и нажмите Enter.",
-            show_install=False,
-            visible=True,
-        )
+        if not _is_ytdlp_available():
+            self._start_silent_ytdlp_setup()
+        else:
+            if not self._online_update_checked:
+                self._online_update_checked = True
+                threading.Thread(target=_check_ytdlp_update_bg, daemon=True).start()
+            self._set_online_status(
+                "Онлайн-режим готов. Введите название трека или исполнителя (кириллица или латиница) и нажмите Enter.",
+                show_install=False,
+                visible=True,
+            )
         self._refresh_table()
 
     def _start_bg_folder_scan(self, folders: List[str]) -> None:
@@ -14817,7 +15193,12 @@ class DopamineSpekWindow(QMainWindow):
                 next_url = None
                 self._online_db.upsert_track(meta)
                 self._set_now_labels(meta.title, f"{meta.artist} · буферизация...")
-                self._online_stream_thread = YtDlpStreamUrlThread(meta.path, meta.online_id, self)
+                self._online_stream_thread = YtDlpStreamUrlThread(
+                    meta.path,
+                    meta.online_id,
+                    self,
+                    online_source=getattr(meta, "online_source", "youtube") or "youtube",
+                )
                 def _on_stream_ready(tp: str, s_url: str) -> None:
                     self._online_stream_cache[tp] = s_url
                     if self.current_playing_path == tp:
@@ -15782,9 +16163,13 @@ class DopamineSpekWindow(QMainWindow):
         self._sync_lyrics_buttons_visibility()
         if hasattr(self, "local_folder_edit"):
             new_lf = self.local_folder_edit.text().strip()
-            if new_lf != getattr(self, "local_music_folder", ""):
-                self.local_music_folder = os.path.normpath(new_lf) if new_lf else ""
-                if self.local_music_folder and os.path.isdir(self.local_music_folder):
+            norm_lf = os.path.normpath(new_lf) if new_lf else ""
+            changed_lf = (norm_lf != getattr(self, "local_music_folder", ""))
+            self.local_music_folder = norm_lf
+            if self.local_music_folder and os.path.isdir(self.local_music_folder):
+                if self.local_music_folder not in self.tracked_folders:
+                    self.tracked_folders.append(self.local_music_folder)
+                if changed_lf or not getattr(self, "online_mode_enabled", False):
                     self._start_bg_folder_scan([self.local_music_folder])
         if hasattr(self, "online_mode_checkbox"):
             prev_online = bool(getattr(self, "online_mode_enabled", False))
@@ -18322,7 +18707,7 @@ class DopamineSpekWindow(QMainWindow):
 
     def _build_state_payload(self) -> dict:
         return {
-            "tracks": [t.path for t in self.tracks],
+            "tracks": [t.path for t in self.tracks if not getattr(t, "is_online", False)],
             "playlists": self.playlists,
             "custom_sections": self.custom_sections,
             "custom_orders": self.custom_orders,
@@ -18598,6 +18983,18 @@ class DopamineSpekWindow(QMainWindow):
                 if folder:
                     scan_dirs.add(folder)
             # Не блокируем старт окна — досканируем папки в фоновом потоке
+            # Подгружаем сохранённые пользователем онлайн-треки («Добавить в раздел Треки») из library.db
+            try:
+                saved_online = self._online_db.list_tracks(only_saved=True)
+                existing_p = {t.path for t in self.tracks}
+                for st in saved_online:
+                    st.comment = "saved"
+                    self._online_saved_ids.add(st.path)
+                    if st.path not in existing_p:
+                        self.tracks.append(st)
+                        existing_p.add(st.path)
+            except Exception:
+                pass
             self._rebuild_library_indexes()
             self._sync_lyrics_buttons_visibility()
             self._apply_online_mode_ui()
