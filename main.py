@@ -135,6 +135,31 @@ try:
 except ImportError:
     imageio_ffmpeg = None
 
+# Явные опциональные импорты верхнего уровня для гарантированного включения PyInstaller в портативный .exe
+_TELETHON_IMPORT_ERR = ""
+try:
+    import telethon  # type: ignore  # noqa: F401
+    from telethon import TelegramClient as _TG_CLIENT_REF  # type: ignore  # noqa: F401
+    import telethon.tl.functions.auth  # type: ignore  # noqa: F401
+    import telethon.errors  # type: ignore  # noqa: F401
+    import telethon.crypto  # type: ignore  # noqa: F401
+    import telethon.network  # type: ignore  # noqa: F401
+    import telethon.sessions  # type: ignore  # noqa: F401
+    _TELETHON_OK = True
+except Exception as _tg_exc:
+    _TELETHON_OK = False
+    _TELETHON_IMPORT_ERR = str(_tg_exc)
+
+try:
+    import qrcode  # type: ignore  # noqa: F401
+except Exception:
+    qrcode = None
+
+try:
+    from PIL import Image as _PIL_IMAGE_REF  # type: ignore  # noqa: F401
+except Exception:
+    _PIL_IMAGE_REF = None
+
 
 SUPPORTED_EXTS = {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".opus", ".wma", ".amr", ".3gp"}
 MIME_TRACKS = "application/x-dopamine-track-paths"
@@ -3989,28 +4014,32 @@ def _source_url_for_online(source_id: str, online_source: str = "youtube") -> st
 
 
 def _filter_strict_artist_matches(items: List[Tuple[int, TrackMeta]], query: str) -> List[Tuple[int, TrackMeta]]:
-    """Если введён конкретный исполнитель (например «Сплин» или «Кино») — оставляем строго его официальные треки."""
+    """Поднимает точные совпадения исполнителя (например Jubilee, Сплин, Кино) в самый верх без потери остальных треков."""
     ql = (query or "").strip().lower()
     if not ql or not items:
         return items
-    exact_art = [
-        (sc, m) for sc, m in items
-        if (m.artist or "").strip().lower() == ql
-    ]
-    if len(exact_art) >= 3:
-        return exact_art
-    # Также поддерживаем случаи вроде «Сплин, ...» или «Кино & ...»
-    starts_art = [
-        (sc, m) for sc, m in items
-        if re.split(r"[,&/]|\bfeat\.?\b|\bft\.?\b", (m.artist or "").strip().lower())[0].strip() == ql
-    ]
-    if len(starts_art) >= 3:
-        return starts_art
-    return items
+    boosted: List[Tuple[int, TrackMeta]] = []
+    for sc, m in items:
+        al = (m.artist or "").strip().lower()
+        tl = (m.title or "").strip().lower()
+        head = re.split(r"[,&/]|\bfeat\.?\b|\bft\.?\b", al)[0].strip()
+        if al == ql:
+            boosted.append((sc + 180, m))
+        elif head == ql or ql in al:
+            boosted.append((sc + 110, m))
+        elif ql in tl:
+            boosted.append((sc + 40, m))
+        else:
+            boosted.append((sc, m))
+    boosted.sort(key=lambda x: x[0], reverse=True)
+    return boosted
 
 
-def _search_deezer_catalog(query: str, limit: int = 30, timeout_sec: int = 5) -> List[Tuple[int, TrackMeta]]:
-    """Мгновенный поиск официальных студийных треков через Deezer API (0.2–0.4 сек, без видео и мусора)."""
+_BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+
+def _search_deezer_catalog(query: str, limit: int = 25, timeout_sec: int = 6) -> List[Tuple[int, TrackMeta]]:
+    """Мгновенный поиск официальных студийных треков через Deezer API (без видео и мусора)."""
     q = (query or "").strip()
     if not q:
         return []
@@ -4020,12 +4049,12 @@ def _search_deezer_catalog(query: str, limit: int = 30, timeout_sec: int = 5) ->
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "DopamineSpekPlayer/1.0",
+                "User-Agent": _BROWSER_UA,
                 "Accept": "application/json",
                 "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with urllib.request.urlopen(req, timeout=max(4, int(timeout_sec))) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         rows = data.get("data") or [] if isinstance(data, dict) else []
         for d in rows:
@@ -4074,7 +4103,7 @@ def _search_deezer_catalog(query: str, limit: int = 30, timeout_sec: int = 5) ->
     return _filter_strict_artist_matches(out, q)
 
 
-def _search_itunes_catalog(query: str, limit: int = 25, timeout_sec: int = 4, country: str = "RU") -> List[Tuple[int, TrackMeta]]:
+def _search_itunes_catalog(query: str, limit: int = 25, timeout_sec: int = 6, country: str = "RU") -> List[Tuple[int, TrackMeta]]:
     """Мгновенный поиск официальных студийных треков через iTunes Search API (RU / US)."""
     q = (query or "").strip()
     if not q:
@@ -4085,16 +4114,17 @@ def _search_itunes_catalog(query: str, limit: int = 25, timeout_sec: int = 4, co
     try:
         url = (
             f"https://itunes.apple.com/search?term={urllib.parse.quote(q)}"
-            f"&media=music&entity=song&limit={int(limit)}&country={cc}&lang={lang}"
+            f"&media=music&entity=song&country={cc}&limit={int(limit)}&lang={lang}"
         )
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "DopamineSpekPlayer/1.0",
+                "User-Agent": _BROWSER_UA,
                 "Accept": "application/json",
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with urllib.request.urlopen(req, timeout=max(4, int(timeout_sec))) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         rows = data.get("results") or [] if isinstance(data, dict) else []
         for d in rows:
@@ -4145,23 +4175,23 @@ def _search_itunes_catalog(query: str, limit: int = 25, timeout_sec: int = 4, co
     return _filter_strict_artist_matches(out, q)
 
 
-def _fast_ytdlp_audio_opts(timeout_sec: int = 8, mobile_clients: bool = False) -> dict:
-    """Надёжные опции yt_dlp для быстрого получения прямого аудиопотока."""
+def _fast_ytdlp_audio_opts(timeout_sec: int = 8, mobile_clients: bool = True) -> dict:
+    """Надёжные опции yt_dlp для Windows Media Foundation (m4a/mp3 + android/ios клиенты без жёстких фильтров)."""
     opts: dict = {
-        "format": "bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[ext=mp3][protocol^=http][protocol!*=m3u8]/bestaudio[protocol^=http][protocol!*=m3u8][protocol!*=dash]/bestaudio[ext=m4a]/bestaudio/best",
+        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
         "ignoreerrors": True,
-        "socket_timeout": max(5, int(timeout_sec)),
+        "socket_timeout": max(6, int(timeout_sec)),
         "retries": 2,
         "extractor_retries": 2,
     }
     if mobile_clients:
         opts["extractor_args"] = {
             "youtube": {
-                "player_client": ["android_music", "android", "ios", "tv_embedded", "web"],
+                "player_client": ["android", "ios"],
             }
         }
     return opts
@@ -4220,8 +4250,12 @@ def _extract_stream_url_from_info(info: dict, target_dur: float = 0.0) -> str:
         if ac != "none":
             if vc == "none":
                 score = abr
-                if ext in ("m4a", "mp4", "mp3", "aac"):
-                    score += 500.0
+                if ext in ("m4a", "mp3"):
+                    score += 1200.0
+                elif ext in ("mp4", "aac"):
+                    score += 700.0
+                elif ext in ("webm", "opus"):
+                    score -= 300.0
                 preferred_audio.append((score, fu))
             else:
                 any_audio.append((abr, fu))
@@ -4330,8 +4364,8 @@ def _extract_stream_url_fast(source_id: str, online_source: str = "youtube", tim
     try:
         proc = subprocess.run(
             cmd + [
-                "-f", "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio",
-                "--extractor-args", "youtube:player_client=android_music,android,ios;skip=webpage,configs",
+                "-f", "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
+                "--extractor-args", "youtube:player_client=android,ios",
                 "--get-url", "--no-playlist", "--no-warnings",
                 "--socket-timeout", str(max(2, int(timeout_sec))),
                 url,
@@ -4401,6 +4435,47 @@ def _parse_ytdlp_entry_to_meta(d: dict, source_tag: str = "youtube") -> Optional
         online_id=sid,
         cover_url=cov_url,
     )
+
+
+def _get_temp_stream_cache_dir() -> Path:
+    d = Path(tempfile.gettempdir()) / "dopamine_stream_cache"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        d = get_app_dir() / ".online_cache"
+        d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _ensure_windows_playable_audio(file_path: str) -> str:
+    """Если скачан webm/opus (часто не играет в Windows Media Foundation) — быстро перепаковывает/конвертирует в m4a/mp3 через bundled ffmpeg."""
+    if not file_path or not os.path.isfile(file_path):
+        return ""
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext in (".m4a", ".mp3", ".mp4", ".wav", ".flac", ".aac"):
+        return file_path
+    if imageio_ffmpeg is None:
+        return file_path
+    try:
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        out_mp3 = os.path.splitext(file_path)[0] + "_wmf.mp3"
+        if os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 16384:
+            return out_mp3
+        subprocess.run(
+            [ff, "-y", "-v", "error", "-i", file_path, "-vn", "-acodec", "libmp3lame", "-b:a", "192k", out_mp3],
+            capture_output=True,
+            timeout=90,
+            **_silent_subprocess_kwargs(),
+        )
+        if os.path.isfile(out_mp3) and os.path.getsize(out_mp3) > 16384:
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
+            return out_mp3
+    except Exception:
+        pass
+    return file_path
 
 
 def _download_online_audio_bg(
@@ -4481,7 +4556,7 @@ def _download_online_audio_bg(
         for cand_fp in out_dir.glob(f"{safe_key}.*"):
             if cand_fp.is_file() and cand_fp.suffix.lower() not in (".part", ".ytdl", ".tmp"):
                 if cand_fp.stat().st_size > 16384:
-                    return str(cand_fp)
+                    return _ensure_windows_playable_audio(str(cand_fp))
     # Чистим обрывки
     for leftover in out_dir.glob(f"{safe_key}.*.part"):
         try:
@@ -4555,7 +4630,7 @@ class YtDlpSearchThread(QThread):
             seen.add(dk)
             seen.add(m.path)
             out.append(m)
-            if len(out) >= 30:
+            if len(out) >= 40:
                 break
         return out
 
@@ -4564,23 +4639,28 @@ class YtDlpSearchThread(QThread):
             return
         from concurrent.futures import ThreadPoolExecutor
 
-        # 1) ПАРАЛЛЕЛЬНЫЙ поиск сразу по 3 музыкальным базам за ~0.3 сек:
-        #    iTunes RU (включая Jubilee и русских артистов) + iTunes US + Deezer API
+        # 1) ПАРАЛЛЕЛЬНЫЙ поиск сразу по iTunes RU + iTunes US + Deezer API (limit=25)
         combined_scored: List[Tuple[int, TrackMeta]] = []
         with ThreadPoolExecutor(max_workers=3) as pool:
-            f_it_ru = pool.submit(_search_itunes_catalog, self.query, 25, 4, "RU")
-            f_it_us = pool.submit(_search_itunes_catalog, self.query, 25, 4, "US")
-            f_dz = pool.submit(_search_deezer_catalog, self.query, 25, 4)
+            f_it_ru = pool.submit(_search_itunes_catalog, self.query, 25, 6, "RU")
+            f_it_us = pool.submit(_search_itunes_catalog, self.query, 25, 6, "US")
+            f_dz = pool.submit(_search_deezer_catalog, self.query, 25, 6)
             for fut in (f_it_ru, f_it_us, f_dz):
                 try:
-                    res = fut.result(timeout=5)
+                    res = fut.result(timeout=7)
                     if res:
                         combined_scored.extend(res)
                 except Exception:
                     continue
 
+        # Выдаём мгновенно, только если есть >= 10 точных/релевантных совпадений; иначе добираем YouTube Music (ytsearch15:)
+        ql_low = self.query.lower()
+        exact_cnt = sum(
+            1 for _sc, m in combined_scored
+            if ql_low in (m.artist or "").lower() or ql_low in (m.title or "").lower()
+        )
         merged = self._dedupe_ranked_metas(combined_scored)
-        if len(merged) >= 5:
+        if len(merged) >= 10 and exact_cnt >= 5:
             self.resultsReady.emit(self.query, merged)
             return
 
@@ -4718,13 +4798,18 @@ class YtDlpStreamUrlThread(QThread):
             self.urlError.emit(self.track_path, "__MISSING_YTDLP__")
             return
         if self.online_source in ("deezer", "itunes"):
-            stream_url = _resolve_catalog_track_stream_url(self.artist, self.title, self.duration_sec, timeout_sec=8)
+            stream_url = _resolve_catalog_track_stream_url(self.artist, self.title, self.duration_sec, timeout_sec=9)
         else:
-            stream_url = _extract_stream_url_fast(self.source_id, self.online_source, timeout_sec=8)
+            stream_url = _extract_stream_url_fast(self.source_id, self.online_source, timeout_sec=9)
         if stream_url:
+            ul = stream_url.lower()
+            # webm/opus часто молчит на 0:00 в Windows Media Foundation -> сразу запускаем фоновую буферизацию в %TEMP%
+            if any(bad in ul for bad in ("mime=audio%2fwebm", "mime=audio/webm", ".webm", ".opus")):
+                self.urlError.emit(self.track_path, "__BUFFER_TEMP__")
+                return
             self.urlReady.emit(self.track_path, stream_url)
         else:
-            self.urlError.emit(self.track_path, "Не удалось получить аудиопоток — попробуйте другой вариант трека.")
+            self.urlError.emit(self.track_path, "Не удалось получить аудиопоток — пробую буферизацию в %TEMP%.")
 
 
 class _OnlineCacheFallbackThread(QThread):
@@ -5654,7 +5739,8 @@ class TelethonInstallThread(QThread):
     def run(self) -> None:
         try:
             if getattr(sys, "frozen", False):
-                self.done.emit(False, "Модуль Telegram не найден в сборке. Пересоберите портативный плеер.")
+                detail = f" ({_TELETHON_IMPORT_ERR})" if _TELETHON_IMPORT_ERR else ""
+                self.done.emit(False, f"Модуль Telegram не найден в сборке{detail}. Пересоберите портативный плеер через GitHub Actions с обновлёнными requirements.txt и build.yml.")
                 return
             proc = subprocess.run(
                 [sys.executable, "-m", "pip", "install", "-U", "telethon", "qrcode[pil]"],
@@ -5674,10 +5760,17 @@ class TelethonInstallThread(QThread):
 
 
 def _is_telethon_available() -> bool:
+    global _TELETHON_OK, _TELETHON_IMPORT_ERR
+    if _TELETHON_OK:
+        return True
     try:
         import telethon  # type: ignore  # noqa: F401
+        from telethon import TelegramClient  # type: ignore  # noqa: F401
+        _TELETHON_OK = True
+        _TELETHON_IMPORT_ERR = ""
         return True
-    except Exception:
+    except Exception as exc:
+        _TELETHON_IMPORT_ERR = str(exc)
         return False
 
 
@@ -14712,6 +14805,10 @@ class DopamineSpekWindow(QMainWindow):
         self._online_search_req_id: int = 0
         self._online_stream_fallback_tried: set = set()
         self._online_buffering_path: str = ""
+        self._online_watch_timer = QTimer(self)
+        self._online_watch_timer.setSingleShot(True)
+        self._online_watch_timer.setInterval(3000)
+        self._online_watch_timer.timeout.connect(self._on_online_stream_watchdog)
         self._online_install_thread: Optional[YtDlpInstallThread] = None
         self._online_stream_cache: Dict[str, str] = {}
         self._online_search_cache: Dict[str, List[TrackMeta]] = {}
@@ -18992,6 +19089,7 @@ class DopamineSpekWindow(QMainWindow):
         prev_dur = int(self.player.duration() or 0) if (prev_path and prev_path != meta.path) else 0
         if getattr(self, "_fade_timer", None) and self._fade_timer.isActive():
             self._fade_timer.stop()
+        self._online_watch_timer.stop()
         self._online_buffering_path = ""
         if prev_path != meta.path:
             self._online_stream_fallback_tried.discard(meta.path)
@@ -19029,6 +19127,7 @@ class DopamineSpekWindow(QMainWindow):
                         self.player.setSource(QUrl(s_url))
                         self.player.play()
                         self._apply_output_volume()
+                        self._online_watch_timer.start()
                         QTimer.singleShot(25, lambda t=_rtok: self._restore_volume_after_switch(t))
                         self._set_now_labels(_m.title, _m.artist)
                         self._set_online_status(f"Воспроизведение: {_m.artist} — {_m.title}", show_install=False, visible=True, is_error=False)
@@ -22492,7 +22591,7 @@ class DopamineSpekWindow(QMainWindow):
             visible=True,
             is_error=False,
         )
-        cache_dir = get_app_dir() / ".online_cache"
+        cache_dir = _get_temp_stream_cache_dir()
         dl_th = _OnlineCacheFallbackThread(meta, cache_dir, self)
         self._online_dl_threads.add(dl_th)
         dl_th.finished.connect(lambda th=dl_th: self._online_dl_threads.discard(th))
@@ -22507,12 +22606,14 @@ class DopamineSpekWindow(QMainWindow):
                 self._online_buffering_path = ""
                 self._pop_guard_token = getattr(self, "_pop_guard_token", 0) + 1
                 _rtok = self._pop_guard_token
+                self._online_watch_timer.stop()
                 self.player.setSource(QUrl.fromLocalFile(fp))
                 self.player.play()
                 self._apply_output_volume()
+                self.play_btn.set_kind("pause")
                 QTimer.singleShot(25, lambda t=_rtok: self._restore_volume_after_switch(t))
                 self._set_now_labels(_m.title, _m.artist)
-                self._set_online_status(f"Воспроизведение из кэша: {_m.artist} — {_m.title}", show_install=False, visible=True, is_error=False)
+                self._set_online_status(f"Воспроизведение (буфер %TEMP%): {_m.artist} — {_m.title}", show_install=False, visible=True, is_error=False)
 
         def _on_failed(tp: str, err_msg: str, _m: TrackMeta = meta) -> None:
             if self.current_playing_path == tp:
@@ -22523,6 +22624,32 @@ class DopamineSpekWindow(QMainWindow):
         dl_th.ready.connect(_on_ready)
         dl_th.failed.connect(_on_failed)
         dl_th.start()
+
+    def _on_online_stream_watchdog(self) -> None:
+        cp = self.current_playing_path
+        if not cp:
+            return
+        meta = self._get_track_by_path(cp)
+        if meta is None or not getattr(meta, "is_online", False) or not meta.online_id:
+            return
+        if cp in self._online_stream_fallback_tried:
+            return
+        pos_ms = int(self.player.position() or 0)
+        st = self.player.playbackState()
+        ms = self.player.mediaStatus()
+        # Если за 3 сек звук так и не сдвинулся с 0:00 (частый баг WMF с googlevideo/HTTPS) -> буферизируем в %TEMP%
+        if pos_ms < 250 and (
+            st != QMediaPlayer.PlaybackState.PlayingState
+            or ms in (
+                QMediaPlayer.MediaStatus.NoMedia,
+                QMediaPlayer.MediaStatus.InvalidMedia,
+                QMediaPlayer.MediaStatus.StalledMedia,
+                QMediaPlayer.MediaStatus.LoadingMedia,
+            )
+        ):
+            self._online_stream_cache.pop(cp, None)
+            self._online_stream_fallback_tried.add(cp)
+            self._start_online_playback_cache_fallback(meta)
 
     def _on_player_error(self, error, error_string: str) -> None:
         cp = self.current_playing_path
