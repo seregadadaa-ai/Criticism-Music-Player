@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import json
 import math
@@ -19,7 +21,7 @@ from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from PyQt6.QtCore import (
@@ -2036,7 +2038,7 @@ class LyricsOverlayWidget(QFrame):
             self.refresh_lyrics(force=True)
             self.host._sync_other_lyrics_views(except_widget=self)
 
-    def _update_backdrop(self, path: str, meta: Optional[TrackMeta]) -> None:
+    def _update_backdrop(self, path: str, meta: Optional["TrackMeta"]) -> None:
         if path == self._bg_cover_path and self._bg_pixmap is not None:
             return
         self._bg_cover_path = path
@@ -6881,7 +6883,7 @@ class MiniPlayerWindow(QDialog):
         elif chosen is act_dec:
             self.host._dec_queue_repeat(path)
         elif chosen is act_artist:
-            t = self.host._get_track_by_path(path)
+            t = next((x for x in self.host.tracks if x.path == path), None)
             if t and getattr(t, "artist", ""):
                 self.host._open_artist_page(t.artist)
                 if hasattr(self.host, "_restore_from_mini"):
@@ -13646,6 +13648,11 @@ class DopamineSpekWindow(QMainWindow):
                         banner_lbl.setGeometry(0, 0, hw, hh)
                         banner_lbl.lower()
                         banner_lbl.show()
+                        scrim_lbl = getattr(self, "_artist_hero_scrim", None)
+                        if scrim_lbl is not None:
+                            scrim_lbl.setGeometry(0, 0, hw, hh)
+                            scrim_lbl.show()
+                            banner_lbl.stackUnder(scrim_lbl)
                 except RuntimeError:
                     pass
 
@@ -15405,6 +15412,11 @@ class DopamineSpekWindow(QMainWindow):
             "border-radius: 14px; border: none;"
         )
         hero_scrim.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._artist_hero_scrim = hero_scrim
+        if online_banner and not online_banner.isNull():
+            hero_scrim.show()
+        else:
+            hero_scrim.hide()
 
         back_btn = QPushButton(self._get_back_button_text(), hero)
         back_btn.setFixedHeight(32)
