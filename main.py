@@ -3423,10 +3423,278 @@ _TOPIC_SUFFIX_RE = re.compile(r"\s*-\s*topic$", re.IGNORECASE)
 _VEVO_SUFFIX_RE = re.compile(r"vevo$", re.IGNORECASE)
 _VIDEO_PENALTY_RE = re.compile(
     r"(?:official\s+music\s+video|official\s+video|music\s+video|клип|премьера\s+клипа|"
-    r"live\s+at|live\s+in|concert|концерт|лайв|cover|кавер|reaction|реакция|karaoke|караоке|"
-    r"sped\s*up|slowed\s*\+?\s*reverb|nightcore|8d\s*audio|shorts|tiktok|1\s*hour|10\s*hours)",
+    r"pre[-\s]?release|announcement|анонс|trailer|трейлер|teaser|тизер|"
+    r"live\s+at|live\s+in|\blive\b|concert|концерт|лайв|cover|кавер|reaction|реакция|karaoke|караоке|"
+    r"sped\s*up|slowed\s*\+?\s*reverb|nightcore|8d\s*audio|\b8d\b|shorts|tiktok|1\s*hour|10\s*hours|"
+    r"full\s+album|целый\s+альбом|podcast|подкаст|interview|интервью)",
     re.IGNORECASE,
 )
+_HARD_DROP_RE = re.compile(
+    r"(?:\b8d\s*audio\b|\b8d\b|pre[-\s]?release\s*event|announcement|trailer|teaser|"
+    r"reaction|реакция|karaoke|караоке|full\s+concert|полный\s+концерт|1\s*hour|10\s*hours|"
+    r"\blive\s+at\b|\blive\s+in\b|трейлер|тизер|анонс)",
+    re.IGNORECASE,
+)
+_MAX_SONG_DURATION_SEC = 720.0  # Строгий лимит 12 минут для студийных треков
+
+
+def _normalize_folder_path(raw_path: str) -> str:
+    s = str(raw_path or "").strip().strip('"').strip("'").strip()
+    if not s:
+        return ""
+    try:
+        return os.path.normpath(s)
+    except Exception:
+        return s
+
+
+def _parse_duration_text(txt: str) -> float:
+    parts = [p for p in str(txt or "").strip().split(":") if p.isdigit()]
+    if not parts:
+        return 0.0
+    try:
+        if len(parts) == 2:
+            return float(int(parts[0]) * 60 + int(parts[1]))
+        if len(parts) == 3:
+            return float(int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2]))
+    except Exception:
+        pass
+    return 0.0
+
+
+def _is_junk_song_title(title: str, query: str, duration_sec: float) -> bool:
+    if duration_sec > _MAX_SONG_DURATION_SEC:
+        return True
+    if 0 < duration_sec < 25:
+        return True
+    tl = str(title or "").lower()
+    ql = str(query or "").lower()
+    if _HARD_DROP_RE.search(tl):
+        for allow_kw in ("live", "лайв", "концерт", "8d", "cover", "кавер", "karaoke", "караоке", "trailer"):
+            if allow_kw in ql and allow_kw in tl:
+                return False
+        return True
+    return False
+
+
+def _score_ytmusic_song(title: str, artist: str, album: str, duration_sec: float, query: str, is_song_source: bool = True) -> int:
+    tl = (title or "").lower()
+    al = (artist or "").lower()
+    ql = (query or "").strip().lower()
+    score = 120 if is_song_source else 0
+    if al == ql or ql in al:
+        score += 110
+    if tl == ql:
+        score += 95
+    elif ql in tl:
+        score += 55
+    q_tokens = [tok for tok in re.split(r"[\s,;:.!?\-–—/]+", ql) if len(tok) >= 2]
+    hay = f"{al} {tl} {(album or '').lower()}"
+    if q_tokens:
+        hits = sum(1 for tok in q_tokens if tok in hay)
+        score += hits * 32
+        if hits == len(q_tokens):
+            score += 65
+        elif hits == 0:
+            score -= 100
+    if _VIDEO_PENALTY_RE.search(tl):
+        penalize = True
+        for allow_kw in ("live", "лайв", "концерт", "cover", "кавер", "slowed", "sped up", "клип"):
+            if allow_kw in ql and allow_kw in tl:
+                penalize = False
+                break
+        if penalize:
+            score -= 120
+    if 90 <= duration_sec <= 420:
+        score += 25
+    elif duration_sec > 540:
+        score -= 35
+    return score
+
+
+def _search_ytmusic_via_lib(query: str, limit: int = 20) -> List[Tuple[int, TrackMeta]]:
+    """Tier 1: ytmusicapi (только официальные студийные песни filter='songs')."""
+    out: List[Tuple[int, TrackMeta]] = []
+    try:
+        from ytmusicapi import YTMusic  # type: ignore
+    except Exception:
+        return out
+    try:
+        ytm = YTMusic(language="ru")
+        raw = ytm.search(query, filter="songs", limit=limit) or []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            vid = str(item.get("videoId") or "").strip()
+            if not vid:
+                continue
+            title = str(item.get("title") or "").strip()
+            artists_list = item.get("artists") or []
+            artist = ", ".join(str(a.get("name") or "").strip() for a in artists_list if isinstance(a, dict) and a.get("name")).strip() or "YouTube Music"
+            alb_d = item.get("album")
+            album = str(alb_d.get("name") or "YouTube Music").strip() if isinstance(alb_d, dict) else "YouTube Music"
+            dur = float(item.get("duration_seconds") or _parse_duration_text(str(item.get("duration") or "")))
+            if _is_junk_song_title(title, query, dur):
+                continue
+            thumbs = item.get("thumbnails") or []
+            cov_url = str(thumbs[-1].get("url") or "") if (isinstance(thumbs, list) and thumbs and isinstance(thumbs[-1], dict)) else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            clean_t, clean_a = _clean_studio_track_title(title, artist)
+            meta = TrackMeta(
+                path=f"online://youtube:{vid}",
+                title=clean_t,
+                artist=clean_a,
+                album=album,
+                album_artist=clean_a,
+                year="",
+                genre="",
+                track_number="",
+                comment="stream_search",
+                fmt="STREAM",
+                bitrate_kbps=160,
+                sample_rate=48000,
+                size_bytes=0,
+                duration_sec=dur,
+                is_online=True,
+                online_source="youtube",
+                online_id=vid,
+                cover_url=cov_url,
+            )
+            out.append((_score_ytmusic_song(clean_t, clean_a, album, dur, query, is_song_source=True), meta))
+    except Exception:
+        pass
+    return out
+
+
+def _extract_ytmusic_runs_text(node: dict) -> str:
+    runs = node.get("runs") if isinstance(node, dict) else None
+    if isinstance(runs, list):
+        return "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict)).strip()
+    return str(node.get("simpleText") or "").strip() if isinstance(node, dict) else ""
+
+
+def _search_ytmusic_inner_api(query: str, limit: int = 20, timeout_sec: int = 6) -> List[Tuple[int, TrackMeta]]:
+    """Tier 2: Прямой быстрый запрос в music.youtube.com/youtubei/v1/search (filter=songs, без доп. пакетов)."""
+    out: List[Tuple[int, TrackMeta]] = []
+    payload = {
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "1.20241101.01.00",
+                "hl": "ru",
+                "gl": "RU",
+            }
+        },
+        "query": query,
+        "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D",  # YouTube Music: ТОЛЬКО песни (Songs)
+    }
+    try:
+        req = urllib.request.Request(
+            "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                "Origin": "https://music.youtube.com",
+                "Referer": "https://music.youtube.com/",
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return out
+
+    # Рекурсивно находим все musicResponsiveListItemRenderer (официальные строки песен)
+    renderers: List[dict] = []
+    stack = [data]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if "musicResponsiveListItemRenderer" in cur and isinstance(cur["musicResponsiveListItemRenderer"], dict):
+                renderers.append(cur["musicResponsiveListItemRenderer"])
+            else:
+                for v in cur.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+        elif isinstance(cur, list):
+            for it in cur:
+                if isinstance(it, (dict, list)):
+                    stack.append(it)
+
+    for r in renderers:
+        try:
+            vid = ""
+            pl_item = r.get("playlistItemData") or {}
+            if isinstance(pl_item, dict):
+                vid = str(pl_item.get("videoId") or "").strip()
+            if not vid:
+                ov = r.get("overlay", {}).get("musicItemThumbnailOverlayRenderer", {}).get("content", {}).get("musicPlayButtonRenderer", {})
+                vid = str(ov.get("playNavigationEndpoint", {}).get("watchEndpoint", {}).get("videoId") or "").strip()
+            if not vid:
+                continue
+            flex_cols = r.get("flexColumns") or []
+            title = ""
+            subtitle_parts: List[str] = []
+            if flex_cols and isinstance(flex_cols[0], dict):
+                t_node = flex_cols[0].get("musicResponsiveListItemFlexColumnRenderer", {}).get("text", {})
+                title = _extract_ytmusic_runs_text(t_node)
+            if len(flex_cols) > 1 and isinstance(flex_cols[1], dict):
+                s_node = flex_cols[1].get("musicResponsiveListItemFlexColumnRenderer", {}).get("text", {})
+                raw_runs = s_node.get("runs") or []
+                buf = "".join(str(x.get("text") or "") for x in raw_runs if isinstance(x, dict))
+                subtitle_parts = [part.strip() for part in buf.split("•") if part.strip()]
+            if not title:
+                continue
+            dur = 0.0
+            artist = "YouTube Music"
+            album = "YouTube Music"
+            # Парсим subtitle_parts: обычно [Тип ("Песня"), ] Исполнитель • Альбом • Длительность
+            cleaned_parts: List[str] = []
+            for sp in subtitle_parts:
+                if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", sp):
+                    dur = _parse_duration_text(sp)
+                elif sp.lower() in ("песня", "song", "сингл", "single", "видео", "video"):
+                    continue
+                elif re.search(r"просмотр|plays|views|слушател", sp.lower()):
+                    continue
+                else:
+                    cleaned_parts.append(sp)
+            if cleaned_parts:
+                artist = cleaned_parts[0]
+            if len(cleaned_parts) >= 2:
+                album = cleaned_parts[1]
+            if _is_junk_song_title(title, query, dur):
+                continue
+            thumbs = r.get("thumbnail", {}).get("musicThumbnailRenderer", {}).get("thumbnail", {}).get("thumbnails", [])
+            cov_url = str(thumbs[-1].get("url") or "") if (isinstance(thumbs, list) and thumbs and isinstance(thumbs[-1], dict)) else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            clean_t, clean_a = _clean_studio_track_title(title, artist)
+            meta = TrackMeta(
+                path=f"online://youtube:{vid}",
+                title=clean_t,
+                artist=clean_a,
+                album=album,
+                album_artist=clean_a,
+                year="",
+                genre="",
+                track_number="",
+                comment="stream_search",
+                fmt="STREAM",
+                bitrate_kbps=160,
+                sample_rate=48000,
+                size_bytes=0,
+                duration_sec=dur,
+                is_online=True,
+                online_source="youtube",
+                online_id=vid,
+                cover_url=cov_url,
+            )
+            out.append((_score_ytmusic_song(clean_t, clean_a, album, dur, query, is_song_source=True), meta))
+            if len(out) >= limit * 2:
+                break
+        except Exception:
+            continue
+    return out
 
 
 def _clean_artist_name(raw_artist: str) -> str:
@@ -3521,6 +3789,243 @@ def _source_url_for_online(source_id: str, online_source: str = "youtube") -> st
     if online_source == "soundcloud":
         return sid
     return f"https://www.youtube.com/watch?v={sid}"
+
+
+
+
+def _filter_strict_artist_matches(items: List[Tuple[int, TrackMeta]], query: str) -> List[Tuple[int, TrackMeta]]:
+    """Если введён конкретный исполнитель (например «Сплин» или «Кино») — оставляем строго его официальные треки."""
+    ql = (query or "").strip().lower()
+    if not ql or not items:
+        return items
+    exact_art = [
+        (sc, m) for sc, m in items
+        if (m.artist or "").strip().lower() == ql
+    ]
+    if len(exact_art) >= 3:
+        return exact_art
+    # Также поддерживаем случаи вроде «Сплин, ...» или «Кино & ...»
+    starts_art = [
+        (sc, m) for sc, m in items
+        if re.split(r"[,&/]|\bfeat\.?\b|\bft\.?\b", (m.artist or "").strip().lower())[0].strip() == ql
+    ]
+    if len(starts_art) >= 3:
+        return starts_art
+    return items
+
+
+def _search_deezer_catalog(query: str, limit: int = 30, timeout_sec: int = 5) -> List[Tuple[int, TrackMeta]]:
+    """Мгновенный поиск официальных студийных треков через Deezer API (0.2–0.4 сек, без видео и мусора)."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    out: List[Tuple[int, TrackMeta]] = []
+    try:
+        url = f"https://api.deezer.com/search?q={urllib.parse.quote(q)}&limit={int(limit)}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "DopamineSpekPlayer/1.0",
+                "Accept": "application/json",
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        rows = data.get("data") or [] if isinstance(data, dict) else []
+        for d in rows:
+            if not isinstance(d, dict):
+                continue
+            tid = str(d.get("id") or "").strip()
+            title = str(d.get("title") or "").strip()
+            if not tid or not title:
+                continue
+            art_obj = d.get("artist") if isinstance(d.get("artist"), dict) else {}
+            alb_obj = d.get("album") if isinstance(d.get("album"), dict) else {}
+            artist = str(art_obj.get("name") or "Deezer").strip()
+            album = str(alb_obj.get("title") or "Deezer").strip()
+            cov_url = str(alb_obj.get("cover_big") or alb_obj.get("cover_medium") or alb_obj.get("cover") or "").strip()
+            dur = float(d.get("duration") or 0.0)
+            if dur <= 0 or dur > _MAX_SONG_DURATION_SEC:
+                continue
+            sc = _score_ytmusic_song(title, artist, album, dur, q, is_song_source=True)
+            # Бонус студийному рангу Deezer (если не ремикс/караоке, которые не искали)
+            if re.search(r"\b(remix|ремикс|karaoke|караоке|instrumental|инструментал|cover|кавер|tribute)\b", title.lower()):
+                if not any(kw in q.lower() for kw in ("remix", "ремикс", "karaoke", "караоке", "instrumental", "cover", "кавер")):
+                    sc -= 55
+            meta = TrackMeta(
+                path=f"online://deezer:{tid}",
+                title=title,
+                artist=artist,
+                album=album,
+                album_artist=artist,
+                year="",
+                genre="",
+                track_number="",
+                comment="stream_search",
+                fmt="DEEZER",
+                bitrate_kbps=320,
+                sample_rate=44100,
+                size_bytes=0,
+                duration_sec=dur,
+                is_online=True,
+                online_source="deezer",
+                online_id=tid,
+                cover_url=cov_url,
+            )
+            out.append((sc, meta))
+    except Exception:
+        return []
+    return _filter_strict_artist_matches(out, q)
+
+
+def _search_itunes_catalog(query: str, limit: int = 30, timeout_sec: int = 5) -> List[Tuple[int, TrackMeta]]:
+    """Быстрый фолбэк-поиск официальных студийных треков через iTunes Search API."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    out: List[Tuple[int, TrackMeta]] = []
+    try:
+        url = (
+            f"https://itunes.apple.com/search?term={urllib.parse.quote(q)}"
+            f"&media=music&entity=song&limit={int(limit)}&country=RU&lang=ru_ru"
+        )
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "DopamineSpekPlayer/1.0",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        rows = data.get("results") or [] if isinstance(data, dict) else []
+        for d in rows:
+            if not isinstance(d, dict):
+                continue
+            tid = str(d.get("trackId") or "").strip()
+            title = str(d.get("trackName") or "").strip()
+            if not tid or not title:
+                continue
+            artist = str(d.get("artistName") or "Apple Music").strip()
+            album = str(d.get("collectionName") or "Single").strip()
+            rel_date = str(d.get("releaseDate") or "")
+            year = rel_date[:4] if len(rel_date) >= 4 and rel_date[:4].isdigit() else ""
+            genre = str(d.get("primaryGenreName") or "").strip()
+            dur = float(d.get("trackTimeMillis") or 0.0) / 1000.0
+            if dur <= 0 or dur > _MAX_SONG_DURATION_SEC:
+                continue
+            cov = str(d.get("artworkUrl100") or d.get("artworkUrl60") or "").strip()
+            if cov:
+                cov = cov.replace("100x100bb", "600x600bb").replace("60x60bb", "600x600bb")
+            sc = _score_ytmusic_song(title, artist, album, dur, q, is_song_source=True)
+            if re.search(r"\b(remix|ремикс|karaoke|караоке|instrumental|инструментал|cover|кавер|tribute)\b", title.lower()):
+                if not any(kw in q.lower() for kw in ("remix", "ремикс", "karaoke", "караоке", "instrumental", "cover", "кавер")):
+                    sc -= 55
+            meta = TrackMeta(
+                path=f"online://itunes:{tid}",
+                title=title,
+                artist=artist,
+                album=album,
+                album_artist=artist,
+                year=year,
+                genre=genre,
+                track_number="",
+                comment="stream_search",
+                fmt="ITUNES",
+                bitrate_kbps=256,
+                sample_rate=44100,
+                size_bytes=0,
+                duration_sec=dur,
+                is_online=True,
+                online_source="itunes",
+                online_id=tid,
+                cover_url=cov,
+            )
+            out.append((sc, meta))
+    except Exception:
+        return []
+    return _filter_strict_artist_matches(out, q)
+
+
+def _resolve_catalog_track_stream_url(artist: str, title: str, duration_sec: float = 0.0, timeout_sec: int = 8) -> str:
+    """Этап 2: по нажатию Play находит точную официальную студийную аудиодорожку (YouTube Music topic / official audio) без рекламы."""
+    art = (artist or "").strip()
+    ttl = (title or "").strip()
+    q_ytm = f"{art} {ttl}".strip()
+    if not q_ytm:
+        return ""
+
+    def _pick_best_vid(candidates: List[Tuple[int, TrackMeta]]) -> str:
+        best_vid = ""
+        best_sc = -10**9
+        for sc, m in candidates:
+            if not m.online_id:
+                continue
+            adj = sc
+            if duration_sec > 0 and m.duration_sec > 0:
+                diff = abs(m.duration_sec - duration_sec)
+                if diff <= 5:
+                    adj += 90
+                elif diff <= 15:
+                    adj += 45
+                elif diff > 45:
+                    adj -= 70
+            if adj > best_sc:
+                best_sc = adj
+                best_vid = m.online_id
+        return best_vid
+
+    # 1) Ищем точный official studio videoId в YouTube Music (filter=songs)
+    vid = _pick_best_vid(_search_ytmusic_via_lib(q_ytm, limit=8))
+    if not vid:
+        vid = _pick_best_vid(_search_ytmusic_inner_api(q_ytm, limit=8, timeout_sec=5))
+    if vid:
+        s_url = _extract_stream_url_fast(vid, "youtube", timeout_sec=timeout_sec)
+        if s_url:
+            return s_url
+
+    # 2) Запасной поиск точной студийной аудиодорожки через yt_dlp
+    search_q = f'ytsearch6:"{art}" - "{ttl}" official audio' if art else f"ytsearch6:{ttl} official audio"
+    try:
+        import yt_dlp  # type: ignore
+        flat_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+            "noplaylist": True,
+            "socket_timeout": timeout_sec,
+            "retries": 1,
+        }
+        with yt_dlp.YoutubeDL(flat_opts) as ydl:
+            info = ydl.extract_info(search_q, download=False)
+        entries = (info or {}).get("entries") or [] if isinstance(info, dict) else []
+        best_id = ""
+        best_sc = -10**9
+        for e in entries:
+            if not isinstance(e, dict) or not e.get("id"):
+                continue
+            dur = float(e.get("duration") or 0.0)
+            if _is_junk_song_title(str(e.get("title") or ""), q_ytm, dur):
+                continue
+            sc = _score_studio_candidate(e, q_ytm, "youtube")
+            if duration_sec > 0 and dur > 0:
+                diff = abs(dur - duration_sec)
+                if diff <= 5:
+                    sc += 90
+                elif diff <= 15:
+                    sc += 45
+                elif diff > 45:
+                    sc -= 70
+            if sc > best_sc:
+                best_sc = sc
+                best_id = str(e["id"])
+        if best_id:
+            return _extract_stream_url_fast(best_id, "youtube", timeout_sec=timeout_sec)
+    except Exception:
+        pass
+    return ""
 
 
 def _extract_stream_url_fast(source_id: str, online_source: str = "youtube", timeout_sec: int = 8) -> str:
@@ -3624,12 +4129,28 @@ def _parse_ytdlp_entry_to_meta(d: dict, source_tag: str = "youtube") -> Optional
     )
 
 
-def _download_online_audio_bg(source_id: str, out_dir: Path, online_source: str = "youtube") -> str:
-    """Скачивает аудио в фоне для локального кэша (yt_dlp module -> CLI fallback)."""
+def _download_online_audio_bg(
+    source_id: str,
+    out_dir: Path,
+    online_source: str = "youtube",
+    artist: str = "",
+    title: str = "",
+    duration_sec: float = 0.0,
+) -> str:
+    """Скачивает аудио в фоне для локального кэша (поддерживает Deezer/iTunes через точный студийный поток)."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    safe_key = re.sub(r"[^a-zA-Z0-9_-]", "_", source_id)[-48:]
+    safe_key = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{online_source}_{source_id}")[-48:]
     out_tpl = str(out_dir / f"{safe_key}.%(ext)s")
-    url = _source_url_for_online(source_id, online_source)
+    if online_source in ("deezer", "itunes"):
+        art_t = f"{artist} {title}".strip()
+        cand = _search_ytmusic_via_lib(art_t, limit=5) or _search_ytmusic_inner_api(art_t, limit=5, timeout_sec=5)
+        if cand:
+            cand.sort(key=lambda pair: pair[0] - (abs(pair[1].duration_sec - duration_sec) if duration_sec > 0 and pair[1].duration_sec > 0 else 0), reverse=True)
+            url = _source_url_for_online(cand[0][1].online_id, "youtube")
+        else:
+            return ""
+    else:
+        url = _source_url_for_online(source_id, online_source)
     try:
         import yt_dlp  # type: ignore
         opts = {
@@ -3710,68 +4231,104 @@ class YtDlpSearchThread(QThread):
                 break
         return items
 
+    def _dedupe_ranked_metas(self, scored_metas: List[Tuple[int, TrackMeta]]) -> List[TrackMeta]:
+        scored_metas.sort(key=lambda x: x[0], reverse=True)
+        seen: set = set()
+        out: List[TrackMeta] = []
+        for _sc, m in scored_metas:
+            dk = f"{m.artist.lower().strip()}||{m.title.lower().strip()}"
+            if dk in seen or m.path in seen:
+                continue
+            seen.add(dk)
+            seen.add(m.path)
+            out.append(m)
+            if len(out) >= 30:
+                break
+        return out
+
     def run(self) -> None:
         if not self.query:
             return
+        # 1) Мгновенный поиск официальных студийных треков через Deezer API (0.2–0.4 сек, без видео и мусора)
+        dz_hits = _search_deezer_catalog(self.query, limit=30, timeout_sec=5)
+        if dz_hits:
+            self.resultsReady.emit(self.query, self._dedupe_ranked_metas(dz_hits))
+            return
+
+        # 2) Быстрый фолбэк: iTunes Search API (0.3–0.5 сек, официальные студийные треки и обложки)
+        it_hits = _search_itunes_catalog(self.query, limit=30, timeout_sec=5)
+        if it_hits:
+            self.resultsReady.emit(self.query, self._dedupe_ranked_metas(it_hits))
+            return
+
+        # 3) Резервный вариант: YouTube Music (filter="songs")
+        ytm_hits = _search_ytmusic_via_lib(self.query, limit=20)
+        if ytm_hits:
+            self.resultsReady.emit(self.query, self._dedupe_ranked_metas(ytm_hits))
+            return
+
+        inner_hits = _search_ytmusic_inner_api(self.query, limit=20, timeout_sec=6)
+        if inner_hits:
+            self.resultsReady.emit(self.query, self._dedupe_ranked_metas(inner_hits))
+            return
+
+        # 3) Запасной вариант: быстрый in-process yt_dlp со строгим фильтром 12 мин и мусорных заголовков
         module_available = False
         last_err = ""
         try:
             import yt_dlp  # type: ignore
-            from concurrent.futures import ThreadPoolExecutor
             module_available = True
-            scored: List[Tuple[int, dict, str]] = []
-            # Параллельно ищем официальные студийные аудио на YouTube и SoundCloud (полная поддержка кириллицы)
-            specs = [
-                (f"ytsearch18:{self.query} audio", "youtube"),
-                (f"scsearch8:{self.query}", "soundcloud"),
-            ]
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futs = [pool.submit(self._run_ytdlp_query, yt_dlp, sp, st) for sp, st in specs]
-                for fut in futs:
-                    try:
-                        scored.extend(fut.result(timeout=12))
-                    except Exception:
-                        pass
-            # Если слишком мало совпадений — дополнительный прямой запрос без суффикса audio
-            if len(scored) < 4:
-                scored.extend(self._run_ytdlp_query(yt_dlp, f"ytsearch15:{self.query}", "youtube"))
-            items = self._finalize_ranked(scored)
-            self.resultsReady.emit(self.query, items)
-            return
+            raw_scored = self._run_ytdlp_query(yt_dlp, f"ytsearch15:{self.query} audio", "youtube")
+            filtered_metas: List[Tuple[int, TrackMeta]] = []
+            for _sc, e, src_tag in raw_scored:
+                dur = float(e.get("duration") or 0.0)
+                if _is_junk_song_title(str(e.get("title") or ""), self.query, dur):
+                    continue
+                m = _parse_ytdlp_entry_to_meta(e, source_tag=src_tag)
+                if m is not None:
+                    filtered_metas.append((_score_ytmusic_song(m.title, m.artist, m.album, dur, self.query, is_song_source=False), m))
+            if filtered_metas:
+                self.resultsReady.emit(self.query, self._dedupe_ranked_metas(filtered_metas))
+                return
         except ImportError:
             module_available = False
         except Exception as mod_exc:
             last_err = str(mod_exc)
 
-        # Запасной вариант: внешний yt-dlp.exe (или python -m yt_dlp вне frozen .exe)
         cmd = _find_ytdlp_cli()
         if not cmd:
             if module_available:
-                self.searchError.emit(last_err or "Ошибка поиска YouTube", False)
+                self.searchError.emit(last_err or "По запросу ничего не найдено в YouTube Music", False)
             else:
                 self.searchError.emit("Выполняется фоновая установка yt-dlp...", True)
             return
         try:
             proc = subprocess.run(
-                cmd + [f"ytsearch18:{self.query} audio", "--dump-single-json", "--flat-playlist", "--no-warnings", "--quiet", "--socket-timeout", "8"],
+                cmd + [f"ytsearch15:{self.query} audio", "--dump-single-json", "--flat-playlist", "--no-warnings", "--quiet", "--socket-timeout", "6"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=20,
+                timeout=14,
                 **_silent_subprocess_kwargs(),
             )
-            scored_cli: List[Tuple[int, dict, str]] = []
+            filtered_cli: List[Tuple[int, TrackMeta]] = []
             out_txt = (proc.stdout or "").strip()
             if out_txt.startswith("{"):
                 try:
                     data = json.loads(out_txt)
                     for e in (data.get("entries") or []):
-                        if isinstance(e, dict):
-                            scored_cli.append((_score_studio_candidate(e, self.query, "youtube"), e, "youtube"))
+                        if not isinstance(e, dict):
+                            continue
+                        dur = float(e.get("duration") or 0.0)
+                        if _is_junk_song_title(str(e.get("title") or ""), self.query, dur):
+                            continue
+                        m = _parse_ytdlp_entry_to_meta(e, source_tag="youtube")
+                        if m is not None:
+                            filtered_cli.append((_score_ytmusic_song(m.title, m.artist, m.album, dur, self.query, is_song_source=False), m))
                 except Exception:
                     pass
-            items = self._finalize_ranked(scored_cli)
+            items = self._dedupe_ranked_metas(filtered_cli)
             if items or proc.returncode == 0:
                 self.resultsReady.emit(self.query, items)
             else:
@@ -3784,22 +4341,37 @@ class YtDlpSearchThread(QThread):
 
 
 class YtDlpStreamUrlThread(QThread):
-    """Извлекает прямой аудио-URL для мгновенного стриминга без скачивания MP3 (модуль yt_dlp -> CLI fallback)."""
+    """Извлекает прямой аудио-URL по нажатию Play: для Deezer/iTunes находит точную официальную студийную аудиодорожку."""
     urlReady = pyqtSignal(str, str)
     urlError = pyqtSignal(str, str)
 
-    def __init__(self, track_path: str, source_id: str, parent=None, online_source: str = "youtube") -> None:
+    def __init__(
+        self,
+        track_path: str,
+        source_id: str,
+        parent=None,
+        online_source: str = "youtube",
+        artist: str = "",
+        title: str = "",
+        duration_sec: float = 0.0,
+    ) -> None:
         super().__init__(parent)
         self.track_path = track_path
         self.source_id = source_id
         self.online_source = online_source or "youtube"
+        self.artist = artist or ""
+        self.title = title or ""
+        self.duration_sec = float(duration_sec or 0.0)
 
     def run(self) -> None:
-        stream_url = _extract_stream_url_fast(self.source_id, self.online_source, timeout_sec=8)
+        if self.online_source in ("deezer", "itunes"):
+            stream_url = _resolve_catalog_track_stream_url(self.artist, self.title, self.duration_sec, timeout_sec=8)
+        else:
+            stream_url = _extract_stream_url_fast(self.source_id, self.online_source, timeout_sec=8)
         if stream_url:
             self.urlReady.emit(self.track_path, stream_url)
         else:
-            self.urlError.emit(self.track_path, "Не удалось получить прямой аудио-поток")
+            self.urlError.emit(self.track_path, "Не удалось найти точную студийную аудиодорожку")
 
 
 class YtDlpInstallThread(QThread):
@@ -3840,6 +4412,640 @@ class YtDlpInstallThread(QThread):
             self.done.emit(False, "Установите пакет yt-dlp командой: pip install -U yt-dlp")
         except Exception as exc:
             self.done.emit(False, f"Ошибка установки yt-dlp: {exc}")
+
+class TelethonInstallThread(QThread):
+    """Тихая фоновая установка telethon (без окна консоли)."""
+    done = pyqtSignal(bool, str)
+
+    def run(self) -> None:
+        try:
+            if getattr(sys, "frozen", False):
+                self.done.emit(False, "В готовом .exe telethon должен быть встроен при сборке (добавлен в requirements.txt и build.yml).")
+                return
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-U", "telethon"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                **_silent_subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                self.done.emit(True, "Telethon успешно установлен. Можно войти в Telegram.")
+            else:
+                msg = (proc.stderr or proc.stdout or "Ошибка pip").strip().splitlines()[-1]
+                self.done.emit(False, f"Не удалось установить telethon: {msg}")
+        except Exception as exc:
+            self.done.emit(False, f"Ошибка установки telethon: {exc}")
+
+
+def _is_telethon_available() -> bool:
+    try:
+        import telethon  # type: ignore  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+class _DeezerTgSignals(QObject):
+    statusChanged = pyqtSignal(str, bool)       # (text, is_error)
+    authStateChanged = pyqtSignal(bool, str)    # (authorized, display_name)
+    codeSent = pyqtSignal(str)                  # info text
+    resultsReady = pyqtSignal(list)             # list of dicts
+    downloadFinished = pyqtSignal(str, str)     # (saved_path, display_title)
+
+
+class _DeezerTgBackend:
+    """Фоновый Telethon-клиент в отдельном потоке с asyncio loop (нулевая нагрузка пока выключен)."""
+
+    BOT_USERNAME = "DeezerMusicBot"
+
+    def __init__(self, session_path: Path, signals: _DeezerTgSignals) -> None:
+        self.session_path = session_path
+        self.signals = signals
+        self._loop = None
+        self._thread: Optional[threading.Thread] = None
+        self._client = None
+        self._api_id: int = 0
+        self._api_hash: str = ""
+        self._phone: str = ""
+        self._phone_code_hash: str = ""
+        self._inline_results: list = []
+        self._last_bot_msg = None
+        self._ready = threading.Event()
+
+    def _ensure_loop(self) -> None:
+        if self._thread and self._thread.is_alive() and self._loop is not None:
+            return
+        self._ready.clear()
+
+        def _runner() -> None:
+            import asyncio
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            self._loop = loop
+            self._ready.set()
+            try:
+                loop.run_forever()
+            finally:
+                try:
+                    pending = asyncio.all_tasks(loop)
+                    for t in pending:
+                        t.cancel()
+                    if pending:
+                        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                except Exception:
+                    pass
+                loop.close()
+
+        self._thread = threading.Thread(target=_runner, daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=5)
+
+    def _submit(self, coro) -> None:
+        import asyncio
+        self._ensure_loop()
+        if self._loop is not None:
+            asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+    def stop(self) -> None:
+        if self._loop is None:
+            return
+        try:
+            import asyncio
+            if self._client is not None:
+                fut = asyncio.run_coroutine_threadsafe(self._client.disconnect(), self._loop)
+                try:
+                    fut.result(timeout=2)
+                except Exception:
+                    pass
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        except Exception:
+            pass
+
+    async def _ensure_client(self, api_id: int, api_hash: str):
+        from telethon import TelegramClient  # type: ignore
+        if self._client is not None and self._api_id == api_id and self._api_hash == api_hash:
+            if not self._client.is_connected():
+                await self._client.connect()
+            return self._client
+        if self._client is not None:
+            try:
+                await self._client.disconnect()
+            except Exception:
+                pass
+        self._api_id = int(api_id)
+        self._api_hash = str(api_hash).strip()
+        sess_base = str(self.session_path)
+        if sess_base.endswith(".session"):
+            sess_base = sess_base[:-8]
+        self._client = TelegramClient(sess_base, self._api_id, self._api_hash)
+        await self._client.connect()
+        return self._client
+
+    def check_session(self, api_id: int, api_hash: str) -> None:
+        if not api_id or not api_hash or not _is_telethon_available():
+            return
+        self._submit(self._coro_check_session(api_id, api_hash))
+
+    async def _coro_check_session(self, api_id: int, api_hash: str) -> None:
+        try:
+            client = await self._ensure_client(api_id, api_hash)
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                label = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'username', '') and ('@' + me.username) or ''}".strip() or "Telegram"
+                self.signals.authStateChanged.emit(True, label)
+                self.signals.statusChanged.emit("Сессия Telegram активна. Можно искать и скачивать треки.", False)
+            else:
+                self.signals.authStateChanged.emit(False, "")
+        except Exception as exc:
+            self.signals.authStateChanged.emit(False, "")
+            self.signals.statusChanged.emit(f"Ошибка проверки сессии: {exc}", True)
+
+    def send_code(self, api_id: int, api_hash: str, phone: str) -> None:
+        self._submit(self._coro_send_code(api_id, api_hash, phone))
+
+    async def _coro_send_code(self, api_id: int, api_hash: str, phone: str) -> None:
+        try:
+            self.signals.statusChanged.emit("Отправка кода подтверждения в Telegram...", False)
+            client = await self._ensure_client(api_id, api_hash)
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                label = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'username', '') and ('@' + me.username) or ''}".strip() or "Telegram"
+                self.signals.authStateChanged.emit(True, label)
+                self.signals.statusChanged.emit("Вы уже авторизованы!", False)
+                return
+            self._phone = phone.strip()
+            sent = await client.send_code_request(self._phone)
+            self._phone_code_hash = sent.phone_code_hash
+            self.signals.codeSent.emit("Код отправлен в приложение Telegram (или SMS). Введите его ниже и нажмите «Войти».")
+            self.signals.statusChanged.emit("Код отправлен в Telegram.", False)
+        except Exception as exc:
+            self.signals.statusChanged.emit(f"Не удалось отправить код: {exc}", True)
+
+    def sign_in(self, code: str, password: str = "") -> None:
+        self._submit(self._coro_sign_in(code, password))
+
+    async def _coro_sign_in(self, code: str, password: str) -> None:
+        try:
+            from telethon.errors import SessionPasswordNeededError  # type: ignore
+            if self._client is None:
+                self.signals.statusChanged.emit("Сначала нажмите «Отправить код».", True)
+                return
+            self.signals.statusChanged.emit("Вход в аккаунт Telegram...", False)
+            try:
+                await self._client.sign_in(phone=self._phone, code=code.strip(), phone_code_hash=self._phone_code_hash)
+            except SessionPasswordNeededError:
+                if not password.strip():
+                    self.signals.statusChanged.emit("Включена двухфакторная аутентификация (2FA). Введите облачный пароль и нажмите «Войти».", True)
+                    return
+                await self._client.sign_in(password=password.strip())
+            me = await self._client.get_me()
+            label = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'username', '') and ('@' + me.username) or ''}".strip() or "Telegram"
+            self.signals.authStateChanged.emit(True, label)
+            self.signals.statusChanged.emit("Успешный вход! Сессия tg_deezer.session сохранена.", False)
+        except Exception as exc:
+            self.signals.statusChanged.emit(f"Ошибка входа: {exc}", True)
+
+    def logout(self) -> None:
+        self._submit(self._coro_logout())
+
+    async def _coro_logout(self) -> None:
+        try:
+            if self._client is not None:
+                await self._client.log_out()
+                self._client = None
+        except Exception:
+            pass
+        try:
+            if self.session_path.exists():
+                self.session_path.unlink()
+        except Exception:
+            pass
+        self.signals.authStateChanged.emit(False, "")
+        self.signals.statusChanged.emit("Вы вышли из аккаунта Telegram.", False)
+
+    def search(self, query: str) -> None:
+        self._submit(self._coro_search(query))
+
+    async def _coro_search(self, query: str) -> None:
+        import asyncio
+        try:
+            if self._client is None or not await self._client.is_user_authorized():
+                self.signals.statusChanged.emit("Сначала выполните вход в Telegram.", True)
+                return
+            q = query.strip()
+            self.signals.statusChanged.emit(f"Поиск «{q}» через @{self.BOT_USERNAME}...", False)
+            items: List[dict] = []
+            # 1) Быстрый inline-поиск @DeezerMusicBot <запрос>
+            try:
+                inline = await self._client.inline_query(self.BOT_USERNAME, q)
+                self._inline_results = list(inline or [])
+                for idx, res in enumerate(self._inline_results[:20]):
+                    ttl = str(getattr(res, "title", "") or f"Результат {idx + 1}").strip()
+                    desc = str(getattr(res, "description", "") or "").strip()
+                    items.append({"kind": "inline", "idx": idx, "title": ttl, "desc": desc or "320 kbps / FLAC"})
+            except Exception:
+                self._inline_results = []
+
+            # 2) Fallback: отправка запроса напрямую в чат бота и чтение кнопок клавиатуры
+            if not items:
+                bot_entity = await self._client.get_entity(self.BOT_USERNAME)
+                sent_msg = await self._client.send_message(bot_entity, q)
+                reply = None
+                for _ in range(18):
+                    await asyncio.sleep(0.5)
+                    msgs = await self._client.get_messages(bot_entity, limit=4)
+                    for m in msgs:
+                        if m.id > sent_msg.id and (m.reply_markup or m.audio or m.document):
+                            reply = m
+                            break
+                    if reply is not None:
+                        break
+                if reply is not None:
+                    self._last_bot_msg = reply
+                    if reply.reply_markup and hasattr(reply.reply_markup, "rows"):
+                        for ri, row in enumerate(reply.reply_markup.rows):
+                            for ci, btn in enumerate(row.buttons):
+                                btxt = str(getattr(btn, "text", "") or "").strip()
+                                if not btxt or btxt in ("<", ">", "<<", ">>", "×", "X", "⬅️", "➡️", "◀️", "▶️"):
+                                    continue
+                                items.append({"kind": "button", "row": ri, "col": ci, "title": btxt, "desc": "@DeezerMusicBot"})
+                    elif reply.audio or reply.document:
+                        items.append({"kind": "direct_msg", "msg_id": reply.id, "title": f"Готовый аудиофайл: {q}", "desc": "Нажмите «Скачать»"})
+            self.signals.resultsReady.emit(items)
+            if items:
+                self.signals.statusChanged.emit(f"Найдено {len(items)} позиций в @{self.BOT_USERNAME}. Нажмите «Скачать».", False)
+            else:
+                self.signals.statusChanged.emit(f"@{self.BOT_USERNAME} не вернул результатов по запросу «{q}».", True)
+        except Exception as exc:
+            self.signals.statusChanged.emit(f"Ошибка поиска в @{self.BOT_USERNAME}: {exc}", True)
+
+    def download_item(self, item: dict, dest_dir: str) -> None:
+        self._submit(self._coro_download(item, dest_dir))
+
+    async def _wait_for_bot_audio(self, bot_entity, after_id: int, timeout_s: int = 60):
+        import asyncio
+        elapsed = 0.0
+        clicked_quality = False
+        while elapsed < timeout_s:
+            await asyncio.sleep(0.8)
+            elapsed += 0.8
+            msgs = await self._client.get_messages(bot_entity, limit=6)
+            for m in msgs:
+                if m.id <= after_id:
+                    continue
+                if m.audio or (m.document and str(getattr(m.document, "mime_type", "") or "").startswith("audio")):
+                    return m
+                if not clicked_quality and m.reply_markup and hasattr(m.reply_markup, "rows"):
+                    # Если бот спросил качество — автоматически выбираем FLAC, затем 320
+                    preferred = None
+                    for ri, row in enumerate(m.reply_markup.rows):
+                        for ci, btn in enumerate(row.buttons):
+                            bt = str(getattr(btn, "text", "") or "").lower()
+                            if "flac" in bt:
+                                preferred = (m, ri, ci)
+                                break
+                            if "320" in bt and preferred is None:
+                                preferred = (m, ri, ci)
+                        if preferred is not None and "flac" in str(getattr(preferred[0].reply_markup.rows[preferred[1]].buttons[preferred[2]], "text", "") or "").lower():
+                            break
+                    if preferred is not None:
+                        clicked_quality = True
+                        try:
+                            await preferred[0].click(preferred[1], preferred[2])
+                        except Exception:
+                            pass
+        return None
+
+    async def _coro_download(self, item: dict, dest_dir: str) -> None:
+        try:
+            target_dir = Path(dest_dir) if dest_dir else (get_app_dir() / "Downloads")
+            target_dir.mkdir(parents=True, exist_ok=True)
+            bot_entity = await self._client.get_entity(self.BOT_USERNAME)
+            last_msgs = await self._client.get_messages(bot_entity, limit=1)
+            after_id = last_msgs[0].id if last_msgs else 0
+            title = str(item.get("title") or "Трек")
+            self.signals.statusChanged.emit(f"Запрос файла «{title}» у @{self.BOT_USERNAME}...", False)
+
+            audio_msg = None
+            kind = item.get("kind")
+            if kind == "inline":
+                idx = int(item.get("idx", 0))
+                if 0 <= idx < len(self._inline_results):
+                    res = self._inline_results[idx]
+                    await res.click(bot_entity)
+                    audio_msg = await self._wait_for_bot_audio(bot_entity, after_id, timeout_s=65)
+            elif kind == "button" and self._last_bot_msg is not None:
+                await self._last_bot_msg.click(int(item.get("row", 0)), int(item.get("col", 0)))
+                audio_msg = await self._wait_for_bot_audio(bot_entity, after_id, timeout_s=65)
+            elif kind == "direct_msg":
+                m = await self._client.get_messages(bot_entity, ids=int(item.get("msg_id", 0)))
+                if m and (m.audio or m.document):
+                    audio_msg = m
+
+            if audio_msg is None:
+                self.signals.statusChanged.emit(f"Тайм-аут ожидания аудиофайла «{title}» от @{self.BOT_USERNAME}.", True)
+                return
+
+            self.signals.statusChanged.emit(f"Скачивание «{title}» в {target_dir}...", False)
+            saved_path = await self._client.download_media(audio_msg, file=str(target_dir))
+            if saved_path and os.path.isfile(saved_path):
+                self.signals.downloadFinished.emit(str(os.path.normpath(saved_path)), title)
+            else:
+                self.signals.statusChanged.emit("Не удалось сохранить аудиофайл на диск.", True)
+        except Exception as exc:
+            self.signals.statusChanged.emit(f"Ошибка скачивания: {exc}", True)
+
+
+class DeezerTgPanel(QWidget):
+    """Вкладка DEEZER TG: однократный вход в Telegram и скачивание 320 kbps / FLAC через @DeezerMusicBot."""
+
+    def __init__(self, host: "DopamineSpekWindow", parent=None) -> None:
+        super().__init__(parent)
+        self.host = host
+        self._signals = _DeezerTgSignals(self)
+        self._signals.statusChanged.connect(self._on_status)
+        self._signals.authStateChanged.connect(self._on_auth_state)
+        self._signals.codeSent.connect(self._on_code_sent)
+        self._signals.resultsReady.connect(self._on_results_ready)
+        self._signals.downloadFinished.connect(self._on_download_finished)
+        self._backend = _DeezerTgBackend(get_app_dir() / "tg_deezer.session", self._signals)
+        self._install_thread: Optional[TelethonInstallThread] = None
+        self._authorized: bool = False
+        self._session_checked: bool = False
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 12)
+        root.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        ttl = QLabel("DEEZER TG — @DeezerMusicBot (320 kbps / FLAC)")
+        ttl.setStyleSheet("font-size: 18px; font-weight: 700; color: #F8FAFC; border: none;")
+        sub = QLabel("Скачивает напрямую в локальную папку музыки и сразу добавляет трек в раздел «Треки».")
+        sub.setStyleSheet("font-size: 12px; color: #94A3B8; border: none;")
+        title_box.addWidget(ttl)
+        title_box.addWidget(sub)
+        hdr.addLayout(title_box, 1)
+
+        self.auth_badge = QLabel("Не подключён")
+        self.auth_badge.setStyleSheet("background: rgba(148,163,184,0.14); color: #CBD5E1; border: 1px solid rgba(148,163,184,0.28); border-radius: 10px; padding: 5px 12px; font-size: 12px; font-weight: 600;")
+        hdr.addWidget(self.auth_badge)
+        self.logout_btn = QPushButton("Выйти")
+        self.logout_btn.setVisible(False)
+        self.logout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.logout_btn.setStyleSheet("QPushButton { background: #1E293B; color: #FCA5A5; border: 1px solid rgba(239,68,68,0.35); border-radius: 8px; padding: 5px 12px; font-size: 12px; font-weight: 600; } QPushButton:hover { background: rgba(239,68,68,0.22); }")
+        self.logout_btn.clicked.connect(self._on_logout_clicked)
+        hdr.addWidget(self.logout_btn)
+        root.addLayout(hdr)
+
+        inp_css = (
+            "QLineEdit { background: #0B111E; color: #F1F5F9; border: 1px solid rgba(255,255,255,0.10); "
+            "border-radius: 8px; padding: 7px 10px; font-size: 12.5px; }"
+            "QLineEdit:focus { border: 1px solid #3B82F6; }"
+        )
+        btn_pri_css = (
+            "QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 8px; "
+            "padding: 7px 16px; font-size: 12.5px; font-weight: 700; }"
+            "QPushButton:hover { background: #3B82F6; }"
+        )
+        btn_sec_css = (
+            "QPushButton { background: #1E293B; color: #E2E8F0; border: 1px solid rgba(255,255,255,0.10); "
+            "border-radius: 8px; padding: 7px 14px; font-size: 12.5px; font-weight: 600; }"
+            "QPushButton:hover { background: #2A3A52; }"
+        )
+
+        # Карточка однократного входа
+        self.login_card = QFrame()
+        self.login_card.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.07); border-radius: 12px; }")
+        ll = QVBoxLayout(self.login_card)
+        ll.setContentsMargins(14, 12, 14, 12)
+        ll.setSpacing(8)
+        lt = QLabel("Однократный вход в Telegram (сессия сохраняется в tg_deezer.session)")
+        lt.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC; border: none;")
+        ll.addWidget(lt)
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        self.api_id_edit = QLineEdit()
+        self.api_id_edit.setPlaceholderText("API ID (my.telegram.org)")
+        self.api_id_edit.setStyleSheet(inp_css)
+        self.api_hash_edit = QLineEdit()
+        self.api_hash_edit.setPlaceholderText("API Hash")
+        self.api_hash_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_hash_edit.setStyleSheet(inp_css)
+        self.phone_edit = QLineEdit()
+        self.phone_edit.setPlaceholderText("Номер телефона (+79...)")
+        self.phone_edit.setStyleSheet(inp_css)
+        self.send_code_btn = QPushButton("Отправить код")
+        self.send_code_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_code_btn.setStyleSheet(btn_sec_css)
+        self.send_code_btn.clicked.connect(self._on_send_code)
+        row1.addWidget(self.api_id_edit, 1)
+        row1.addWidget(self.api_hash_edit, 2)
+        row1.addWidget(self.phone_edit, 1)
+        row1.addWidget(self.send_code_btn, 0)
+        ll.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        self.code_edit = QLineEdit()
+        self.code_edit.setPlaceholderText("Код из Telegram")
+        self.code_edit.setStyleSheet(inp_css)
+        self.pass2fa_edit = QLineEdit()
+        self.pass2fa_edit.setPlaceholderText("Пароль 2FA (если включён)")
+        self.pass2fa_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pass2fa_edit.setStyleSheet(inp_css)
+        self.signin_btn = QPushButton("Войти")
+        self.signin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.signin_btn.setStyleSheet(btn_pri_css)
+        self.signin_btn.clicked.connect(self._on_sign_in)
+        row2.addWidget(self.code_edit, 1)
+        row2.addWidget(self.pass2fa_edit, 1)
+        row2.addWidget(self.signin_btn, 0)
+        ll.addLayout(row2)
+        root.addWidget(self.login_card)
+
+        # Строка поиска через @DeezerMusicBot
+        s_row = QHBoxLayout()
+        s_row.setSpacing(8)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Введите исполнителя или трек (например: Сплин Выхода нет)...")
+        self.search_edit.setStyleSheet(inp_css)
+        self.search_edit.returnPressed.connect(self._on_search_clicked)
+        self.search_btn = QPushButton("Найти")
+        self.search_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.search_btn.setStyleSheet(btn_pri_css)
+        self.search_btn.clicked.connect(self._on_search_clicked)
+        s_row.addWidget(self.search_edit, 1)
+        s_row.addWidget(self.search_btn, 0)
+        root.addLayout(s_row)
+
+        self.status_lbl = QLabel("Готово. Введите API ID, API Hash и номер телефона для однократного входа.")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet("background: #131C2E; border: 1px solid rgba(59,130,246,0.28); border-radius: 9px; padding: 8px 12px; font-size: 12px; color: #CBD5E1;")
+        root.addWidget(self.status_lbl)
+
+        # Список найденных треков / альбомов
+        self.results_scroll = QScrollArea()
+        self.results_scroll.setWidgetResizable(True)
+        self.results_scroll.setStyleSheet("QScrollArea { background: #131C2E; border: 1px solid rgba(255,255,255,0.07); border-radius: 12px; }")
+        self.results_container = QWidget()
+        self.results_container.setStyleSheet("background: transparent;")
+        self.results_layout = QVBoxLayout(self.results_container)
+        self.results_layout.setContentsMargins(10, 10, 10, 10)
+        self.results_layout.setSpacing(6)
+        self.results_layout.addStretch(1)
+        self.results_scroll.setWidget(self.results_container)
+        root.addWidget(self.results_scroll, 1)
+
+    def on_activated(self) -> None:
+        self.api_id_edit.setText(str(getattr(self.host, "deezer_tg_api_id", "") or ""))
+        self.api_hash_edit.setText(str(getattr(self.host, "deezer_tg_api_hash", "") or ""))
+        self.phone_edit.setText(str(getattr(self.host, "deezer_tg_phone", "") or ""))
+        if not _is_telethon_available():
+            self._start_silent_install()
+            return
+        if not self._session_checked:
+            self._session_checked = True
+            raw_id = self.api_id_edit.text().strip()
+            api_hash = self.api_hash_edit.text().strip()
+            if raw_id.isdigit() and api_hash:
+                self._backend.check_session(int(raw_id), api_hash)
+
+    def _start_silent_install(self) -> None:
+        if self._install_thread and self._install_thread.isRunning():
+            return
+        self._on_status("Тихая фоновая установка Telethon (без консольного окна)...", False)
+        th = TelethonInstallThread(self)
+        self._install_thread = th
+
+        def _done(ok: bool, msg: str) -> None:
+            self._on_status(msg, not ok)
+            if ok:
+                raw_id = self.api_id_edit.text().strip()
+                api_hash = self.api_hash_edit.text().strip()
+                if raw_id.isdigit() and api_hash:
+                    self._backend.check_session(int(raw_id), api_hash)
+
+        th.done.connect(_done)
+        th.start()
+
+    def _save_creds(self) -> None:
+        self.host.deezer_tg_api_id = self.api_id_edit.text().strip()
+        self.host.deezer_tg_api_hash = self.api_hash_edit.text().strip()
+        self.host.deezer_tg_phone = self.phone_edit.text().strip()
+        self.host._save_state()
+
+    def _on_send_code(self) -> None:
+        if not _is_telethon_available():
+            self._start_silent_install()
+            return
+        raw_id = self.api_id_edit.text().strip()
+        api_hash = self.api_hash_edit.text().strip()
+        phone = self.phone_edit.text().strip()
+        if not raw_id.isdigit() or not api_hash or not phone:
+            self._on_status("Заполните корректно API ID (число), API Hash и номер телефона.", True)
+            return
+        self._save_creds()
+        self._backend.send_code(int(raw_id), api_hash, phone)
+
+    def _on_sign_in(self) -> None:
+        code = self.code_edit.text().strip()
+        if not code:
+            self._on_status("Введите код подтверждения из Telegram.", True)
+            return
+        self._backend.sign_in(code, self.pass2fa_edit.text())
+
+    def _on_logout_clicked(self) -> None:
+        self._backend.logout()
+
+    def _on_search_clicked(self) -> None:
+        if not _is_telethon_available():
+            self._start_silent_install()
+            return
+        q = self.search_edit.text().strip()
+        if not q:
+            return
+        self._backend.search(q)
+
+    def _on_status(self, text: str, is_error: bool) -> None:
+        border = "rgba(239,68,68,0.42)" if is_error else "rgba(59,130,246,0.28)"
+        color = "#FCA5A5" if is_error else "#CBD5E1"
+        self.status_lbl.setStyleSheet(f"background: #131C2E; border: 1px solid {border}; border-radius: 9px; padding: 8px 12px; font-size: 12px; color: {color};")
+        self.status_lbl.setText(text)
+
+    def _on_code_sent(self, info: str) -> None:
+        self._on_status(info, False)
+        self.code_edit.setFocus()
+
+    def _on_auth_state(self, authorized: bool, label: str) -> None:
+        self._authorized = bool(authorized)
+        self.login_card.setVisible(not authorized)
+        self.logout_btn.setVisible(authorized)
+        if authorized:
+            self.auth_badge.setText(f"Подключён: {label}")
+            self.auth_badge.setStyleSheet("background: rgba(16,185,129,0.16); color: #6EE7B7; border: 1px solid rgba(16,185,129,0.40); border-radius: 10px; padding: 5px 12px; font-size: 12px; font-weight: 600;")
+        else:
+            self.auth_badge.setText("Не подключён")
+            self.auth_badge.setStyleSheet("background: rgba(148,163,184,0.14); color: #CBD5E1; border: 1px solid rgba(148,163,184,0.28); border-radius: 10px; padding: 5px 12px; font-size: 12px; font-weight: 600;")
+
+    def _on_results_ready(self, items: list) -> None:
+        while self.results_layout.count():
+            ch = self.results_layout.takeAt(0)
+            if ch.widget():
+                ch.widget().deleteLater()
+        if not items:
+            empty = QLabel("Результатов не найдено.")
+            empty.setStyleSheet("color: #64748B; font-size: 12.5px; padding: 12px; border: none;")
+            self.results_layout.addWidget(empty)
+            self.results_layout.addStretch(1)
+            return
+        for it in items:
+            row = QFrame()
+            row.setStyleSheet("QFrame { background: #0B111E; border: 1px solid rgba(255,255,255,0.06); border-radius: 9px; } QFrame:hover { border-color: rgba(59,130,246,0.35); }")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(12, 8, 12, 8)
+            rl.setSpacing(10)
+            info_box = QVBoxLayout()
+            info_box.setSpacing(2)
+            t_lbl = QLabel(str(it.get("title") or "Трек"))
+            t_lbl.setStyleSheet("color: #F1F5F9; font-size: 13px; font-weight: 600; border: none;")
+            d_lbl = QLabel(str(it.get("desc") or ""))
+            d_lbl.setStyleSheet("color: #60A5FA; font-size: 11px; border: none;")
+            info_box.addWidget(t_lbl)
+            info_box.addWidget(d_lbl)
+            rl.addLayout(info_box, 1)
+            dl_btn = QPushButton("Скачать")
+            dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            dl_btn.setStyleSheet("QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 7px; padding: 6px 14px; font-size: 12px; font-weight: 700; } QPushButton:hover { background: #3B82F6; }")
+            dl_btn.clicked.connect(lambda _=False, _item=it, _b=dl_btn: self._start_download(_item, _b))
+            rl.addWidget(dl_btn, 0)
+            self.results_layout.addWidget(row)
+        self.results_layout.addStretch(1)
+
+    def _start_download(self, item: dict, btn: QPushButton) -> None:
+        dest = _normalize_folder_path(getattr(self.host, "local_music_folder", "") or "")
+        if not dest:
+            dest = str(get_app_dir() / "Downloads")
+        btn.setEnabled(False)
+        btn.setText("Загрузка...")
+        self._backend.download_item(item, dest)
+
+    def _on_download_finished(self, saved_path: str, title: str) -> None:
+        self._on_status(f"Скачано и добавлено в «Треки»: {Path(saved_path).name}", False)
+        self.host._ingest_downloaded_local_track(saved_path)
+
+    def shutdown(self) -> None:
+        try:
+            self._backend.stop()
+        except Exception:
+            pass
+
 
 
 def _check_ytdlp_update_bg() -> None:
@@ -11110,6 +12316,10 @@ class DopamineSpekWindow(QMainWindow):
         self.discography_extras_folders: List[str] = []  # legacy migration holder
         self.local_music_folder: str = ""
         self.online_mode_enabled: bool = False  # По умолчанию выключено (нулевая нагрузка)
+        self.deezer_tg_enabled: bool = False    # По умолчанию выключено (нулевая нагрузка)
+        self.deezer_tg_api_id: str = ""
+        self.deezer_tg_api_hash: str = ""
+        self.deezer_tg_phone: str = ""
         self._online_db = OnlineLibraryDB(get_app_dir() / "library.db")
         self._online_search_thread: Optional[YtDlpSearchThread] = None
         self._online_stream_thread: Optional[YtDlpStreamUrlThread] = None
@@ -11179,6 +12389,8 @@ class DopamineSpekWindow(QMainWindow):
         self._library_cache_lock = threading.Lock()
         self._library_sync_signals = _LibrarySyncSignals(self)
         self._library_sync_signals.synced.connect(self._on_background_library_synced)
+        self._local_scan_signals = _LibrarySyncSignals(self)
+        self._local_scan_signals.synced.connect(self._on_bg_folder_scan_finished)
         self._last_played_ts_cache: Dict[str, int] = {}
         self._last_played_ts_dirty: bool = True
         self._placeholder_icons: Dict[int, QIcon] = {}
@@ -11818,6 +13030,8 @@ class DopamineSpekWindow(QMainWindow):
         self.stack.addWidget(self.artist_panel)       # 10
         self.stack.addWidget(self.discographies_panel)  # 11
         self.stack.addWidget(self.lyrics_panel)       # 12
+        self.deezer_tg_panel = DeezerTgPanel(self, self)
+        self.stack.addWidget(self.deezer_tg_panel)    # 13
         body_row.addWidget(self.stack, 1)
         if hasattr(self, "right_side_panel"):
             body_row.addWidget(self.right_side_panel)
@@ -12511,7 +13725,7 @@ class DopamineSpekWindow(QMainWindow):
         lmf_row = QHBoxLayout()
         lmf_row.setSpacing(8)
         self.local_folder_edit = QLineEdit(self.local_music_folder)
-        self.local_folder_edit.setPlaceholderText("Путь к папке с локальными треками (например D:\Music)...")
+        self.local_folder_edit.setPlaceholderText(r"Путь к папке с локальными треками (например D:\Music)...")
         self.local_folder_edit.setStyleSheet(
             "QLineEdit { background: #0B111E; color: #F1F5F9; border: 1px solid rgba(255,255,255,0.10); "
             "border-radius: 7px; padding: 6px 9px; font-size: 12px; }"
@@ -12546,6 +13760,18 @@ class DopamineSpekWindow(QMainWindow):
         online_hint.setStyleSheet("font-size: 11px; color: #64748B; border: none;")
         onlinel.addWidget(online_hint)
         left_col.addWidget(online_card)
+
+        tg_card, tgl = make_card("Загрузка через Telegram (@DeezerMusicBot)")
+        self.deezer_tg_checkbox = add_switch_row(
+            tgl,
+            "Загрузка музыки через Telegram (@DeezerMusicBot)",
+            self._on_deezer_tg_toggled,
+        )
+        tg_hint = QLabel("По умолчанию выключено (0% нагрузки). При включении открывает вкладку «DEEZER TG» для скачивания 320 kbps / FLAC прямо в локальную папку.")
+        tg_hint.setWordWrap(True)
+        tg_hint.setStyleSheet("font-size: 11px; color: #64748B; border: none;")
+        tgl.addWidget(tg_hint)
+        left_col.addWidget(tg_card)
 
         pb_card, pbl = make_card("Аудио и воспроизведение")
         self.norm_checkbox = add_switch_row(pbl, "Нормализация громкости", self._on_normalizer_toggled)
@@ -12911,6 +14137,8 @@ class DopamineSpekWindow(QMainWindow):
             labels["spek"] = "SPEK"
         if getattr(self, "directcut_enabled", True):
             labels["directcut"] = "DIRECTCUT"
+        if getattr(self, "deezer_tg_enabled", False):
+            labels["deezertg"] = "DEEZER TG"
         labels.update({
             "playlists": "ПЛЕЙЛИСТЫ",
             "ratings": "ОЦЕНКИ",
@@ -13308,6 +14536,13 @@ class DopamineSpekWindow(QMainWindow):
                 self.lyrics_panel.sync_from_host()
                 if self.auto_lyrics_enabled:
                     self._ensure_lyrics_loaded_for_current(force_online=False)
+        elif key == "deezertg":
+            if not getattr(self, "deezer_tg_enabled", False):
+                self._switch_view("tracks")
+                return
+            self.stack.setCurrentIndex(13)
+            if hasattr(self, "deezer_tg_panel"):
+                self.deezer_tg_panel.on_activated()
         elif key == "settings":
             self.stack.setCurrentIndex(3)
             self._sync_settings_ui()
@@ -14903,10 +16138,16 @@ class DopamineSpekWindow(QMainWindow):
                     _tp = next_meta.path
                     _sid = next_meta.online_id
                     _src = getattr(next_meta, "online_source", "youtube") or "youtube"
+                    _art = next_meta.artist
+                    _ttl = next_meta.title
+                    _dur = float(next_meta.duration_sec or 0.0)
 
                     def _bg_preload() -> None:
                         try:
-                            s_url = _extract_stream_url_fast(_sid, _src, timeout_sec=8)
+                            if _src in ("deezer", "itunes"):
+                                s_url = _resolve_catalog_track_stream_url(_art, _ttl, _dur, timeout_sec=8)
+                            else:
+                                s_url = _extract_stream_url_fast(_sid, _src, timeout_sec=8)
                             if s_url:
                                 self._online_stream_cache[_tp] = s_url
                                 if self._preloaded_next_path == _tp:
@@ -14963,9 +16204,10 @@ class DopamineSpekWindow(QMainWindow):
     def _on_local_folder_edited(self) -> None:
         if not hasattr(self, "local_folder_edit"):
             return
-        new_lf = self.local_folder_edit.text().strip()
-        if new_lf != getattr(self, "local_music_folder", ""):
-            self._set_local_music_folder_immediate(os.path.normpath(new_lf) if new_lf else "")
+        norm = _normalize_folder_path(self.local_folder_edit.text())
+        if norm != getattr(self, "local_music_folder", ""):
+            self.local_folder_edit.setText(norm)
+            self._set_local_music_folder_immediate(norm)
 
     def _set_local_music_folder_immediate(self, norm_path: str) -> None:
         self.local_music_folder = norm_path
@@ -14995,7 +16237,7 @@ class DopamineSpekWindow(QMainWindow):
         is_on = bool(getattr(self, "online_mode_enabled", False))
         if hasattr(self, "search_input"):
             if is_on:
-                self.search_input.setPlaceholderText("Онлайн-поиск без рекламы (YouTube / yt-dlp): введите запрос и нажмите Enter...")
+                self.search_input.setPlaceholderText("Поиск в каталоге (Deezer / iTunes API): введите артиста или трек и нажмите Enter...")
             else:
                 self.search_input.setPlaceholderText("Поиск по названию, исполнителю, альбому или своим тегам...")
         if hasattr(self, "online_search_btn"):
@@ -15061,50 +16303,120 @@ class DopamineSpekWindow(QMainWindow):
                 self._online_update_checked = True
                 threading.Thread(target=_check_ytdlp_update_bg, daemon=True).start()
             self._set_online_status(
-                "Онлайн-режим готов. Введите название трека или исполнителя (кириллица или латиница) и нажмите Enter.",
+                "Онлайн-каталог готов (Deezer / iTunes API). Введите исполнителя или трек (например «Сплин» или «Кино») и нажмите Enter.",
                 show_install=False,
                 visible=True,
             )
         self._refresh_table()
 
+    def _on_deezer_tg_toggled(self, checked: bool) -> None:
+        self.deezer_tg_enabled = bool(checked)
+        self._rebuild_nav()
+        if self.deezer_tg_enabled:
+            if hasattr(self, "deezer_tg_panel"):
+                self.deezer_tg_panel.on_activated()
+        elif self.active_tab == "deezertg":
+            self._switch_view("tracks")
+        self._save_state()
+
+    def _ingest_downloaded_local_track(self, file_path: str) -> None:
+        norm = _normalize_folder_path(file_path)
+        if not norm or not os.path.isfile(norm):
+            return
+        try:
+            key = os.path.normcase(os.path.abspath(norm))
+            existing = {os.path.normcase(os.path.abspath(t.path)) for t in self.tracks if not getattr(t, "is_online", False)}
+            if key not in existing:
+                meta = read_track_meta(norm)
+                self.tracks.append(meta)
+                self._rebuild_library_indexes()
+                self._library_dirty = True
+                self._table_dirty = True
+                self._disco_dirty = True
+                self._stats_dirty = True
+                self._view_dirty = {"tracks": True, "artists": True, "albums": True}
+                self._refresh_table()
+                self._save_state()
+        except Exception:
+            pass
+
+    def _on_bg_folder_scan_finished(self, found_new: list) -> None:
+        try:
+            cur_norm = {
+                os.path.normcase(os.path.abspath(t.path))
+                for t in self.tracks
+                if not getattr(t, "is_online", False)
+            }
+            added = []
+            for m in (found_new or []):
+                try:
+                    nk = os.path.normcase(os.path.abspath(m.path))
+                except Exception:
+                    continue
+                if nk not in cur_norm:
+                    cur_norm.add(nk)
+                    added.append(m)
+            if added:
+                self.tracks.extend(added)
+                self._rebuild_library_indexes()
+                self._library_dirty = True
+                self._table_dirty = True
+                self._disco_dirty = True
+                self._stats_dirty = True
+                self._view_dirty = {"tracks": True, "artists": True, "albums": True}
+                self._refresh_table()
+                self._save_state()
+                if hasattr(self, "settings_apply_status"):
+                    self.settings_apply_status.setText(f"Найдено локальных треков: +{len(added)} (всего {len([t for t in self.tracks if not getattr(t, 'is_online', False)])})")
+            elif not getattr(self, "online_mode_enabled", False) and (self._table_dirty or len(self.filtered_tracks) == 0):
+                self._refresh_table()
+        except Exception:
+            pass
+
     def _start_bg_folder_scan(self, folders: List[str]) -> None:
-        valid = [f for f in folders if f and os.path.isdir(f)]
+        valid: List[str] = []
+        seen_f = set()
+        for raw_f in (folders or []):
+            nf = _normalize_folder_path(raw_f)
+            if nf and os.path.isdir(nf):
+                ck = os.path.normcase(os.path.abspath(nf))
+                if ck not in seen_f:
+                    seen_f.add(ck)
+                    valid.append(nf)
         if not valid:
             return
-        exts = {".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".wma"}
-        existing = set(os.path.normcase(os.path.abspath(t.path)) for t in self.tracks if not t.is_online)
+        existing = set(
+            os.path.normcase(os.path.abspath(t.path))
+            for t in self.tracks
+            if not getattr(t, "is_online", False)
+        )
+        sig_emitter = getattr(self, "_local_scan_signals", None)
 
         def _worker() -> None:
             found_new: List[TrackMeta] = []
             for fld in valid:
-                for root, _dirs, files in os.walk(fld):
-                    for fn in files:
-                        if Path(fn).suffix.lower() not in exts:
-                            continue
-                        fp = os.path.join(root, fn)
-                        np_f = os.path.normcase(os.path.abspath(fp))
-                        if np_f in existing:
-                            continue
-                        existing.add(np_f)
-                        try:
-                            found_new.append(read_track_meta(fp))
-                        except Exception:
-                            continue
-            if found_new:
-                def _apply_new() -> None:
-                    cur_set = {t.path for t in self.tracks}
-                    added = [m for m in found_new if m.path not in cur_set]
-                    if added:
-                        self.tracks.extend(added)
-                        self._rebuild_library_indexes()
-                        self._library_dirty = True
-                        self._table_dirty = True
-                        self._disco_dirty = True
-                        self._stats_dirty = True
-                        if self.active_tab == "tracks":
-                            self._refresh_table()
-                        self._save_state()
-                QTimer.singleShot(0, _apply_new)
+                try:
+                    for root, _dirs, files in os.walk(fld):
+                        for fn in files:
+                            if Path(fn).suffix.lower() not in SUPPORTED_EXTS:
+                                continue
+                            fp = os.path.normpath(os.path.join(root, fn))
+                            np_f = os.path.normcase(os.path.abspath(fp))
+                            if np_f in existing:
+                                continue
+                            existing.add(np_f)
+                            try:
+                                found_new.append(read_track_meta(fp))
+                            except Exception:
+                                continue
+                except Exception:
+                    continue
+            # 100% потокобезопасная передача в главный GUI-поток Qt (QTimer.singleShot из threading.Thread в PyQt6 НЕ срабатывает!)
+            if sig_emitter is not None:
+                try:
+                    sig_emitter.synced.emit(found_new)
+                except Exception:
+                    pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -15198,6 +16510,9 @@ class DopamineSpekWindow(QMainWindow):
                     meta.online_id,
                     self,
                     online_source=getattr(meta, "online_source", "youtube") or "youtube",
+                    artist=meta.artist,
+                    title=meta.title,
+                    duration_sec=float(meta.duration_sec or 0.0),
                 )
                 def _on_stream_ready(tp: str, s_url: str) -> None:
                     self._online_stream_cache[tp] = s_url
@@ -15205,7 +16520,12 @@ class DopamineSpekWindow(QMainWindow):
                         self.player.setSource(QUrl(s_url))
                         self.player.play()
                         self._set_now_labels(meta.title, meta.artist)
+                def _on_stream_err(tp: str, err_txt: str) -> None:
+                    if self.current_playing_path == tp:
+                        self._set_now_labels(meta.title, meta.artist)
+                        self._set_online_status(f"Не удалось воспроизвести «{meta.artist} — {meta.title}»: {err_txt}", show_install=True, visible=True, is_error=True)
                 self._online_stream_thread.urlReady.connect(_on_stream_ready)
+                self._online_stream_thread.urlError.connect(_on_stream_err)
                 self._online_stream_thread.start()
         elif getattr(self, "_preloaded_next_path", "") == meta.path and getattr(self, "_preloaded_next_url", None) is not None:
             next_url = self._preloaded_next_url
@@ -15330,7 +16650,14 @@ class DopamineSpekWindow(QMainWindow):
                     cnt, cp = self._online_db.increment_play_and_get(meta.online_id)
                     if cnt >= 2 and (not cp or not os.path.isfile(cp)):
                         cache_dir = get_app_dir() / ".online_cache"
-                        saved_fp = _download_online_audio_bg(meta.online_id, cache_dir)
+                        saved_fp = _download_online_audio_bg(
+                            meta.online_id,
+                            cache_dir,
+                            online_source=getattr(meta, "online_source", "youtube") or "youtube",
+                            artist=meta.artist,
+                            title=meta.title,
+                            duration_sec=float(meta.duration_sec or 0.0),
+                        )
                         if saved_fp:
                             self._online_db.set_cached_path(meta.online_id, saved_fp)
                 threading.Thread(target=_online_bump, daemon=True).start()
@@ -16058,6 +17385,7 @@ class DopamineSpekWindow(QMainWindow):
             ("lastfm_enabled_checkbox", getattr(self, "lastfm_enabled", False)),
             ("auto_lyrics_checkbox", getattr(self, "auto_lyrics_enabled", False)),
             ("online_mode_checkbox", getattr(self, "online_mode_enabled", False)),
+            ("deezer_tg_checkbox", getattr(self, "deezer_tg_enabled", False)),
         ]:
             cb = getattr(self, attr, None)
             if cb is not None:
@@ -16162,15 +17490,14 @@ class DopamineSpekWindow(QMainWindow):
             self.auto_lyrics_enabled = bool(self.auto_lyrics_checkbox.isChecked())
         self._sync_lyrics_buttons_visibility()
         if hasattr(self, "local_folder_edit"):
-            new_lf = self.local_folder_edit.text().strip()
-            norm_lf = os.path.normpath(new_lf) if new_lf else ""
-            changed_lf = (norm_lf != getattr(self, "local_music_folder", ""))
+            norm_lf = _normalize_folder_path(self.local_folder_edit.text())
+            self.local_folder_edit.setText(norm_lf)
             self.local_music_folder = norm_lf
             if self.local_music_folder and os.path.isdir(self.local_music_folder):
-                if self.local_music_folder not in self.tracked_folders:
+                if not any(os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(self.local_music_folder)) for f in self.tracked_folders):
                     self.tracked_folders.append(self.local_music_folder)
-                if changed_lf or not getattr(self, "online_mode_enabled", False):
-                    self._start_bg_folder_scan([self.local_music_folder])
+                # Единый источник истины: всегда рекурсивно досканируем локальную папку при нажатии «Применить»
+                self._start_bg_folder_scan([self.local_music_folder])
         if hasattr(self, "online_mode_checkbox"):
             prev_online = bool(getattr(self, "online_mode_enabled", False))
             self.online_mode_enabled = bool(self.online_mode_checkbox.isChecked())
@@ -16179,6 +17506,11 @@ class DopamineSpekWindow(QMainWindow):
                 self._activate_online_mode()
             elif not self.online_mode_enabled:
                 self._deactivate_online_mode()
+        if hasattr(self, "deezer_tg_checkbox"):
+            prev_tg = bool(getattr(self, "deezer_tg_enabled", False))
+            self.deezer_tg_enabled = bool(self.deezer_tg_checkbox.isChecked())
+            if self.deezer_tg_enabled and not prev_tg and hasattr(self, "deezer_tg_panel"):
+                self.deezer_tg_panel.on_activated()
         if hasattr(self, "lyrics_lang_combo"):
             self.lyrics_target_lang = str(self.lyrics_lang_combo.currentData() or "ru")
         if hasattr(self, "thr_mode_combo"):
@@ -18579,6 +19911,8 @@ class DopamineSpekWindow(QMainWindow):
                 cm = next((t for t in self.tracks if t.path == self.current_playing_path), None)
                 if cm is not None:
                     self._record_track_progress(cm, (self.player.position() or 0) / 1000.0, (self.player.duration() or 0) / 1000.0, force_save=True)
+            if hasattr(self, "deezer_tg_panel"):
+                self.deezer_tg_panel.shutdown()
             self._save_state(sync=True)
         except Exception:
             pass
@@ -18725,6 +20059,10 @@ class DopamineSpekWindow(QMainWindow):
             "discography_instrumental_folders": getattr(self, "discography_instrumental_folders", []),
             "local_music_folder": getattr(self, "local_music_folder", ""),
             "online_mode_enabled": bool(getattr(self, "online_mode_enabled", False)),
+            "deezer_tg_enabled": bool(getattr(self, "deezer_tg_enabled", False)),
+            "deezer_tg_api_id": str(getattr(self, "deezer_tg_api_id", "") or ""),
+            "deezer_tg_api_hash": str(getattr(self, "deezer_tg_api_hash", "") or ""),
+            "deezer_tg_phone": str(getattr(self, "deezer_tg_phone", "") or ""),
             "listen_later": self.listen_later,
             "normalizer_enabled": self.normalizer_enabled,
             "loudness_gain_cache": dict(list(self.loudness_gain_cache.items())[-2000:]),
@@ -18885,8 +20223,12 @@ class DopamineSpekWindow(QMainWindow):
                     else:
                         self.discography_instrumental_folders.append(lf)
             self.discography_extras_folders = []
-            self.local_music_folder = str(raw.get("local_music_folder", "") or "")
+            self.local_music_folder = _normalize_folder_path(raw.get("local_music_folder", "") or "")
             self.online_mode_enabled = bool(raw.get("online_mode_enabled", False))
+            self.deezer_tg_enabled = bool(raw.get("deezer_tg_enabled", False))
+            self.deezer_tg_api_id = str(raw.get("deezer_tg_api_id", "") or "")
+            self.deezer_tg_api_hash = str(raw.get("deezer_tg_api_hash", "") or "")
+            self.deezer_tg_phone = str(raw.get("deezer_tg_phone", "") or "")
             if isinstance(raw.get("lyrics_offset_map"), dict):
                 self.lyrics_offset_map = {str(k): float(v) for k, v in raw["lyrics_offset_map"].items() if isinstance(v, (int, float))}
             # Восстановление вечных оценок по тегам (artist|album|title), если файл перемещался или передобавлялся
@@ -18976,7 +20318,9 @@ class DopamineSpekWindow(QMainWindow):
                 | set(getattr(self, "discography_live_folders", []))
                 | set(getattr(self, "discography_instrumental_folders", []))
             )
-            if self.local_music_folder:
+            if self.local_music_folder and os.path.isdir(self.local_music_folder):
+                if not any(os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(self.local_music_folder)) for f in self.tracked_folders):
+                    self.tracked_folders.append(self.local_music_folder)
                 scan_dirs.add(self.local_music_folder)
             for sec in list(self.custom_sections):
                 folder = sec.get("folder", "")
@@ -18999,7 +20343,7 @@ class DopamineSpekWindow(QMainWindow):
             self._sync_lyrics_buttons_visibility()
             self._apply_online_mode_ui()
             if scan_dirs:
-                QTimer.singleShot(800, lambda dirs=sorted(scan_dirs): self._start_bg_folder_scan(dirs))
+                QTimer.singleShot(200, lambda dirs=sorted(scan_dirs): self._start_bg_folder_scan(dirs))
             if self.online_mode_enabled:
                 QTimer.singleShot(400, self._activate_online_mode)
             sess = raw.get("session", {})
