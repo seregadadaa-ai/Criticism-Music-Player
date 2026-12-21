@@ -29,6 +29,21 @@ jobs:
             --name DopamineSpekPlayer `
             --collect-binaries imageio_ffmpeg `
             --collect-data imageio_ffmpeg `
+            --collect-all yt_dlp `
+            --hidden-import yt_dlp `
+            --collect-all ytmusicapi `
+            --hidden-import ytmusicapi `
+            --hidden-import=telethon `
+            --collect-all=telethon `
+            --collect-submodules=telethon `
+            --hidden-import=telethon.tl.functions.auth `
+            --hidden-import=telethon.crypto `
+            --hidden-import=telethon.network `
+            --hidden-import=telethon.sessions `
+            --hidden-import=qrcode `
+            --collect-all=qrcode `
+            --hidden-import=PIL `
+            --collect-all=PIL `
             main.py
 
       - name: Упаковать в ZIP-архив
