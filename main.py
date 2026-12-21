@@ -179,13 +179,24 @@ LIBRARY_CACHE_FILE = get_app_dir() / "library_cache.json"
 LYRICS_CACHE_FILE = get_app_dir() / "lyrics_cache.json"
 
 
+def _is_soundtrack_token(raw: str) -> bool:
+    """Проверяет строку жанра/тега (в т.ч. списки через ';' или '/') на Soundtrack / Soundrack / Саундтрек."""
+    if not raw:
+        return False
+    parts = re.split(r"[;/,\x00|]+", str(raw).lower())
+    for part in parts:
+        p = part.strip()
+        if any(tok in p for tok in ("soundtrack", "soundrack", "саундтрек")):
+            return True
+    return False
+
+
 def _normalize_genre(raw: str, _album: str = "") -> str:
     """Нормализует жанр 'Саундтрек' строго по тегу genre (Soundtrack / Soundrack / Саундтрек)."""
     g = (raw or "").strip()
     if not g:
         return "Без жанра"
-    low_g = g.lower()
-    if any(tok in low_g for tok in ("soundtrack", "soundrack", "саундтрек")):
+    if _is_soundtrack_token(g):
         return "Саундтрек"
     return g
 
@@ -197,7 +208,8 @@ def _classify_release_type(
     in_extras_folder: bool = False,
     folder_category: str = "",
 ) -> Tuple[str, str]:
-    """Определяет тип релиза ('АЛЬБОМ' | 'СИНГЛ' | 'EP' | 'LIVE' | 'ИНСТРУМЕНТАЛ') и группу ('albums' | 'singles' | 'ep' | 'extras')."""
+    """Определяет тип релиза ('АЛЬБОМ' | 'СИНГЛ' | 'EP' | 'LIVE' | 'ИНСТРУМЕНТАЛ')
+    и одну из 5 раздельных групп ('albums' | 'singles' | 'ep' | 'live' | 'instrumental')."""
     combined = f"{album_name or ''} {os.path.basename(folder_path or '')}".lower()
     fc = (folder_category or "").strip().lower()
     is_live = bool(re.search(r"\b(live|concert|in concert|unplugged|tour|festival)\b|лайв|концерт", combined))
@@ -205,27 +217,31 @@ def _classify_release_type(
     is_ep = bool(re.search(r"\(ep\)|\bep\b|мини-альбом", combined))
     is_single = bool(re.search(r"\bsingle\b|сингл", combined))
 
-    # 1. Приоритет явной категории папки, выбранной пользователем
+    # 1. Приоритет явной категории папки, выбранной пользователем (5 раздельных групп)
+    if fc == "live":
+        return ("LIVE", "live")
+    if fc == "instrumental":
+        return ("ИНСТРУМЕНТАЛ", "instrumental")
     if fc == "extras" or in_extras_folder:
-        return ("LIVE" if is_live else "ИНСТРУМЕНТАЛ", "extras")
+        return ("LIVE", "live") if is_live else ("ИНСТРУМЕНТАЛ", "instrumental")
     if fc == "singles":
         return ("СИНГЛ", "singles")
     if fc == "ep":
         return ("EP", "ep")
     if fc == "albums":
         if is_live:
-            return ("LIVE", "extras")
+            return ("LIVE", "live")
         if is_inst:
-            return ("ИНСТРУМЕНТАЛ", "extras")
+            return ("ИНСТРУМЕНТАЛ", "instrumental")
         if is_ep:
             return ("EP", "ep")
         return ("АЛЬБОМ", "albums")
 
     # 2. Автоопределение по названию папки/тегам/числу треков
     if is_live:
-        return ("LIVE", "extras")
+        return ("LIVE", "live")
     if is_inst:
-        return ("ИНСТРУМЕНТАЛ", "extras")
+        return ("ИНСТРУМЕНТАЛ", "instrumental")
     if is_ep:
         return ("EP", "ep")
     if is_single or (0 < track_count <= 3):
@@ -279,7 +295,7 @@ class _LastFmSignals(QObject):
 
 
 class AddDiscographyDialog(QDialog):
-    """Тёмный диалог добавления дискографии исполнителя (4 отдельные категории папок)."""
+    """Тёмный диалог добавления дискографии исполнителя (5 отдельных категорий папок)."""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -322,9 +338,9 @@ class AddDiscographyDialog(QDialog):
             return ed
 
         self.ed_main = _add_dir_field(
-            "Основная дискография (Альбомы)",
+            "Студийные альбомы (основная дискография)",
             "Выберите папку со студийными альбомами...",
-            "Основная дискография (Альбомы)",
+            "Студийные альбомы",
         )
         self.ed_singles = _add_dir_field(
             "Синглы (необязательно)",
@@ -336,10 +352,15 @@ class AddDiscographyDialog(QDialog):
             "Опциональная папка с мини-альбомами (EP)...",
             "EP",
         )
-        self.ed_extra = _add_dir_field(
-            "Лайвы и инструменталы (необязательно)",
-            "Опциональная папка с лайвами, демо или инструменталами...",
-            "Лайвы и инструменталы",
+        self.ed_live = _add_dir_field(
+            "Лайвы (необязательно)",
+            "Опциональная папка с концертными записями (Live)...",
+            "Лайвы",
+        )
+        self.ed_instrumental = _add_dir_field(
+            "Инструменталы (необязательно)",
+            "Опциональная папка с инструменталами и минусами...",
+            "Инструменталы",
         )
 
         self.err_lbl = QLabel("", self)
@@ -368,10 +389,11 @@ class AddDiscographyDialog(QDialog):
 
     def _on_accept(self) -> None:
         fields = [
-            (self.ed_main.text().strip(), "Основная дискография (Альбомы)"),
+            (self.ed_main.text().strip(), "Студийные альбомы"),
             (self.ed_singles.text().strip(), "Синглы"),
             (self.ed_ep.text().strip(), "EP"),
-            (self.ed_extra.text().strip(), "Лайвы и инструменталы"),
+            (self.ed_live.text().strip(), "Лайвы"),
+            (self.ed_instrumental.text().strip(), "Инструменталы"),
         ]
         if not any(p for p, _lbl in fields):
             self.err_lbl.setText("Укажите хотя бы одну папку.")
@@ -387,12 +409,13 @@ class AddDiscographyDialog(QDialog):
             "albums": os.path.normpath(self.ed_main.text().strip()) if self.ed_main.text().strip() else "",
             "singles": os.path.normpath(self.ed_singles.text().strip()) if self.ed_singles.text().strip() else "",
             "ep": os.path.normpath(self.ed_ep.text().strip()) if self.ed_ep.text().strip() else "",
-            "extras": os.path.normpath(self.ed_extra.text().strip()) if self.ed_extra.text().strip() else "",
+            "live": os.path.normpath(self.ed_live.text().strip()) if self.ed_live.text().strip() else "",
+            "instrumental": os.path.normpath(self.ed_instrumental.text().strip()) if self.ed_instrumental.text().strip() else "",
         }
 
     def get_folders(self) -> Tuple[str, str]:
         d = self.get_all_folders()
-        return d["albums"], d["extras"]
+        return d["albums"], d["live"] or d["instrumental"]
 
 
 def _format_int_ru(n: int) -> str:
@@ -1626,9 +1649,17 @@ _LYRICS_LANG_OPTIONS: List[Tuple[str, str]] = [
     ("en", "English"),
     ("uk", "Українська"),
     ("de", "Deutsch"),
-    ("fr", "Français"),
     ("es", "Español"),
+    ("fr", "Français"),
+    ("it", "Italiano"),
+    ("pl", "Polski"),
     ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("zh-CN", "中文"),
+    ("tr", "Türkçe"),
+    ("pt", "Português"),
+    ("nl", "Nederlands"),
+    ("ar", "العربية"),
 ]
 
 _LRC_TS_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]")
@@ -2220,13 +2251,24 @@ class LyricsOverlayWidget(QFrame):
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(10)
 
-        top_bar = QHBoxLayout()
+        # Единая полупрозрачная капсула управления текстом (Apple Music / Spotify style)
+        capsule = QFrame(right_col)
+        capsule.setObjectName("LyricsCapsuleBar")
+        capsule.setStyleSheet(
+            "#LyricsCapsuleBar { background: rgba(15,23,42,0.58); border: 1px solid rgba(255,255,255,0.14); "
+            "border-radius: 21px; }"
+        )
+        capsule.setFixedHeight(42)
+        top_bar = QHBoxLayout(capsule)
+        top_bar.setContentsMargins(8, 5, 8, 5)
         top_bar.setSpacing(6)
+
         self.mode_btns: Dict[str, QPushButton] = {}
-        for m_key, m_lbl in [("original", "Оригинал"), ("translation", "Перевод"), ("dual", "Два языка")]:
-            b = QPushButton(m_lbl, right_col)
+        for m_key, m_lbl in [("original", "Оригинал"), ("dual", "Два языка")]:
+            b = QPushButton(m_lbl, capsule)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setFixedHeight(28)
+            b.setFixedHeight(30)
+            b.setMinimumWidth(92 if m_key == "original" else 102)
             b.clicked.connect(lambda _=False, mk=m_key: self._on_mode_clicked(mk))
             self.mode_btns[m_key] = b
             top_bar.addWidget(b, 0)
@@ -2234,19 +2276,33 @@ class LyricsOverlayWidget(QFrame):
         self.lang_combo = DarkDropdown()
         for code, lbl in _LYRICS_LANG_OPTIONS:
             self.lang_combo.addItem(lbl, code)
-        self.lang_combo.setFixedWidth(112)
-        self.lang_combo.setFixedHeight(28)
+        self.lang_combo.setMinimumWidth(148)
+        self.lang_combo.setFixedHeight(30)
+        self.lang_combo.setToolTip("Язык перевода текста песни")
         self.lang_combo.currentIndexChanged.connect(self._on_lang_changed)
         top_bar.addWidget(self.lang_combo, 0)
 
-        # Компактная ручная подстройка смещения тайминга (-0.5с / 0.0с / +0.5с)
+        self.fetch_btn = QPushButton("Найти", capsule)
+        self.fetch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fetch_btn.setFixedHeight(30)
+        self.fetch_btn.setMinimumWidth(74)
+        self.fetch_btn.setToolTip("Найти синхронизированный текст трека (LRCLIB)")
+        self.fetch_btn.setStyleSheet(
+            "QPushButton { background: rgba(59,130,246,0.22); color: #DBEAFE; border: 1px solid rgba(96,165,250,0.34); "
+            "border-radius: 15px; padding: 0 14px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(59,130,246,0.38); color: #FFFFFF; }"
+        )
+        self.fetch_btn.clicked.connect(lambda: self.host._ensure_lyrics_loaded_for_current(force_online=True))
+        top_bar.addWidget(self.fetch_btn, 0)
+
+        # Компактный блок смещения тайминга (-0.5с / 0.0с / +0.5с)
         _off_css = (
             "QPushButton { background: rgba(255,255,255,0.08); color: #E2E8F0; "
-            "border: 1px solid rgba(255,255,255,0.12); border-radius: 7px; padding: 0 8px; "
+            "border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 0 8px; "
             "font-family: Consolas, monospace; font-size: 11px; font-weight: 600; }"
             "QPushButton:hover { background: rgba(255,255,255,0.20); color: #FFFFFF; }"
         )
-        self.off_minus_btn = QPushButton("-0.5с", right_col)
+        self.off_minus_btn = QPushButton("-0.5с", capsule)
         self.off_minus_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.off_minus_btn.setFixedHeight(28)
         self.off_minus_btn.setToolTip("Сдвинуть текст раньше на 0.5 сек")
@@ -2254,15 +2310,15 @@ class LyricsOverlayWidget(QFrame):
         self.off_minus_btn.clicked.connect(lambda: self._adjust_offset(-0.5))
         top_bar.addWidget(self.off_minus_btn, 0)
 
-        self.off_val_btn = QPushButton("0.0с", right_col)
+        self.off_val_btn = QPushButton("0.0с", capsule)
         self.off_val_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.off_val_btn.setFixedHeight(28)
-        self.off_val_btn.setMinimumWidth(46)
+        self.off_val_btn.setMinimumWidth(48)
         self.off_val_btn.setToolTip("Текущее смещение тайминга (нажмите для сброса в 0.0с)")
         self.off_val_btn.clicked.connect(lambda: self._set_offset(0.0))
         top_bar.addWidget(self.off_val_btn, 0)
 
-        self.off_plus_btn = QPushButton("+0.5с", right_col)
+        self.off_plus_btn = QPushButton("+0.5с", capsule)
         self.off_plus_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.off_plus_btn.setFixedHeight(28)
         self.off_plus_btn.setToolTip("Сдвинуть текст позже на 0.5 сек")
@@ -2270,43 +2326,31 @@ class LyricsOverlayWidget(QFrame):
         self.off_plus_btn.clicked.connect(lambda: self._adjust_offset(0.5))
         top_bar.addWidget(self.off_plus_btn, 0)
 
-        top_bar.addStretch(1)
-
-        self.fetch_btn = QPushButton("Найти", right_col)
-        self.fetch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.fetch_btn.setFixedHeight(28)
-        self.fetch_btn.setToolTip("Найти синхронизированный текст трека (LRCLIB)")
-        self.fetch_btn.setStyleSheet(
-            "QPushButton { background: rgba(255,255,255,0.10); color: #F1F5F9; border: 1px solid rgba(255,255,255,0.14); "
-            "border-radius: 7px; padding: 0 11px; font-size: 11.5px; font-weight: 600; }"
-            "QPushButton:hover { background: rgba(255,255,255,0.20); }"
-        )
-        self.fetch_btn.clicked.connect(lambda: self.host._ensure_lyrics_loaded_for_current(force_online=True))
-        top_bar.addWidget(self.fetch_btn, 0)
-
-        self.edit_btn = QPushButton("Правка", right_col)
+        self.edit_btn = QPushButton("Правка", capsule)
         self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.edit_btn.setFixedHeight(28)
-        self.edit_btn.setStyleSheet(
-            "QPushButton { background: rgba(255,255,255,0.08); color: #CBD5E1; border: 1px solid rgba(255,255,255,0.12); "
-            "border-radius: 7px; padding: 0 10px; font-size: 11.5px; font-weight: 600; }"
-            "QPushButton:hover { background: rgba(255,255,255,0.18); color: #FFFFFF; }"
-        )
+        self.edit_btn.setStyleSheet(_off_css)
         self.edit_btn.clicked.connect(self._edit_offline)
-        top_bar.addWidget(self.edit_btn, 0)
+        self.edit_btn.hide()
 
-        close_btn = QPushButton("×", right_col)
-        close_btn.setFixedSize(28, 28)
+        close_btn = QPushButton("×", capsule)
+        close_btn.setFixedSize(30, 30)
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.setToolTip("Закрыть режим текста")
         close_btn.setStyleSheet(
-            "QPushButton { background: rgba(255,255,255,0.10); color: #F1F5F9; border: none; "
-            "border-radius: 14px; font-size: 16px; font-weight: 600; }"
-            "QPushButton:hover { background: rgba(239,68,68,0.75); color: #FFFFFF; }"
+            "QPushButton { background: rgba(255,255,255,0.12); color: #F8FAFC; border: none; "
+            "border-radius: 15px; font-size: 16px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(239,68,68,0.82); color: #FFFFFF; }"
         )
         close_btn.clicked.connect(lambda: callable(self._on_close) and self._on_close())
         top_bar.addWidget(close_btn, 0)
-        rl.addLayout(top_bar)
+
+        cap_row = QHBoxLayout()
+        cap_row.setContentsMargins(0, 0, 0, 0)
+        cap_row.addStretch(1)
+        cap_row.addWidget(capsule, 0)
+        cap_row.addStretch(1)
+        rl.addLayout(cap_row)
 
         self.status_lbl = QLabel("", right_col)
         self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter if not self._compact else Qt.AlignmentFlag.AlignLeft)
@@ -2390,13 +2434,15 @@ class LyricsOverlayWidget(QFrame):
 
     def _sync_mode_buttons(self) -> None:
         cur_mode = getattr(self.host, "lyrics_display_mode", "original")
+        if cur_mode == "translation":
+            cur_mode = "dual"
         for k, b in self.mode_btns.items():
             active = (k == cur_mode)
             b.setStyleSheet(
                 f"QPushButton {{ background: {'rgba(255,255,255,0.24)' if active else 'rgba(255,255,255,0.08)'}; "
                 f"color: {'#FFFFFF' if active else 'rgba(255,255,255,0.72)'}; "
                 f"border: 1px solid {'rgba(255,255,255,0.34)' if active else 'rgba(255,255,255,0.10)'}; "
-                "border-radius: 7px; padding: 0 11px; font-size: 11.5px; font-weight: 600; }"
+                "border-radius: 15px; padding: 0 14px; font-size: 12px; font-weight: 600; }"
                 "QPushButton:hover { background: rgba(255,255,255,0.22); color: #FFFFFF; }"
             )
         cur_lang = getattr(self.host, "lyrics_target_lang", "ru")
@@ -3095,6 +3141,11 @@ class TrackMeta:
     duration_sec: float
     composer: str = ""
     added_time: float = 0.0
+    is_soundtrack: bool = False
+    is_online: bool = False
+    online_source: str = ""
+    online_id: str = ""
+    cover_url: str = ""
 
 
 def _track_meta_to_cache_dict(t: TrackMeta, mtime: float = 0.0) -> dict:
@@ -3115,6 +3166,11 @@ def _track_meta_to_cache_dict(t: TrackMeta, mtime: float = 0.0) -> dict:
         "duration_sec": float(t.duration_sec or 0.0),
         "composer": t.composer or "",
         "added_time": float(t.added_time or 0.0),
+        "is_soundtrack": bool(getattr(t, "is_soundtrack", False)),
+        "is_online": bool(getattr(t, "is_online", False)),
+        "online_source": str(getattr(t, "online_source", "") or ""),
+        "online_id": str(getattr(t, "online_id", "") or ""),
+        "cover_url": str(getattr(t, "cover_url", "") or ""),
         "mtime": float(mtime or 0.0),
     }
 
@@ -3138,7 +3194,289 @@ def _track_meta_from_cache_dict(d: dict) -> TrackMeta:
         duration_sec=float(d.get("duration_sec") or 0.0),
         composer=str(d.get("composer") or ""),
         added_time=float(d.get("added_time") or 0.0),
+        is_soundtrack=bool(d.get("is_soundtrack", False) or _is_soundtrack_token(str(d.get("genre") or ""))),
+        is_online=bool(d.get("is_online", False)),
+        online_source=str(d.get("online_source") or ""),
+        online_id=str(d.get("online_id") or ""),
+        cover_url=str(d.get("cover_url") or ""),
     )
+
+
+
+# =====================================================================
+# ОНЛАЙН-РЕЖИМ (yt-dlp + library.db, выключен по умолчанию — нулевая нагрузка)
+# =====================================================================
+
+class OnlineLibraryDB:
+    """Локальная база SQLite library.db рядом с исполняемым файлом для онлайн-карточек без скачивания MP3."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._initialized = False
+
+    def ensure_init(self) -> None:
+        if self._initialized:
+            return
+        with self._lock:
+            if self._initialized:
+                return
+            try:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(str(self.db_path))
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS online_tracks (
+                        source_id TEXT PRIMARY KEY,
+                        source TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        artist TEXT NOT NULL,
+                        album TEXT DEFAULT '',
+                        cover_url TEXT DEFAULT '',
+                        duration_sec REAL DEFAULT 0.0,
+                        year TEXT DEFAULT '',
+                        genre TEXT DEFAULT '',
+                        play_count INTEGER DEFAULT 0,
+                        cached_path TEXT DEFAULT '',
+                        in_listen_later INTEGER DEFAULT 0,
+                        rating INTEGER DEFAULT 0,
+                        skipped INTEGER DEFAULT 0,
+                        added_at INTEGER DEFAULT 0
+                    )
+                    """
+                )
+                conn.commit()
+                conn.close()
+                self._initialized = True
+            except Exception:
+                pass
+
+    def upsert_track(self, meta: TrackMeta) -> None:
+        if not meta.online_id:
+            return
+        self.ensure_init()
+        with self._lock:
+            try:
+                conn = sqlite3.connect(str(self.db_path))
+                conn.execute(
+                    """
+                    INSERT INTO online_tracks (source_id, source, title, artist, album, cover_url, duration_sec, year, genre, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source_id) DO UPDATE SET
+                        title=excluded.title, artist=excluded.artist, album=excluded.album,
+                        cover_url=excluded.cover_url, duration_sec=excluded.duration_sec
+                    """,
+                    (
+                        meta.online_id, meta.online_source or "youtube",
+                        meta.title, meta.artist, meta.album, meta.cover_url,
+                        float(meta.duration_sec or 0.0), meta.year, meta.genre, int(time.time()),
+                    ),
+                )
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
+
+    def increment_play_and_get(self, source_id: str) -> Tuple[int, str]:
+        self.ensure_init()
+        with self._lock:
+            try:
+                conn = sqlite3.connect(str(self.db_path))
+                conn.execute("UPDATE online_tracks SET play_count = play_count + 1 WHERE source_id = ?", (source_id,))
+                conn.commit()
+                row = conn.execute("SELECT play_count, cached_path FROM online_tracks WHERE source_id = ?", (source_id,)).fetchone()
+                conn.close()
+                if row:
+                    return int(row[0] or 0), str(row[1] or "")
+            except Exception:
+                pass
+            return 0, ""
+
+    def set_cached_path(self, source_id: str, cached_path: str) -> None:
+        self.ensure_init()
+        with self._lock:
+            try:
+                conn = sqlite3.connect(str(self.db_path))
+                conn.execute("UPDATE online_tracks SET cached_path = ? WHERE source_id = ?", (cached_path, source_id))
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
+
+    def get_cached_path(self, source_id: str) -> str:
+        self.ensure_init()
+        with self._lock:
+            try:
+                conn = sqlite3.connect(str(self.db_path))
+                row = conn.execute("SELECT cached_path FROM online_tracks WHERE source_id = ?", (source_id,)).fetchone()
+                conn.close()
+                p = str(row[0] or "") if row else ""
+                return p if (p and os.path.isfile(p)) else ""
+            except Exception:
+                return ""
+
+    def list_tracks(self) -> List[TrackMeta]:
+        self.ensure_init()
+        out: List[TrackMeta] = []
+        with self._lock:
+            try:
+                conn = sqlite3.connect(str(self.db_path))
+                rows = conn.execute(
+                    "SELECT source_id, source, title, artist, album, cover_url, duration_sec, year, genre, cached_path, added_at "
+                    "FROM online_tracks ORDER BY added_at DESC"
+                ).fetchall()
+                conn.close()
+                for sid, src_n, title, artist, album, cov, dur, yr, gen, cp, added in rows:
+                    out.append(TrackMeta(
+                        path=f"online://{src_n}:{sid}",
+                        title=title or sid,
+                        artist=artist or "YouTube Music",
+                        album=album or "Онлайн-медиатека",
+                        album_artist=artist or "YouTube Music",
+                        year=yr or "",
+                        genre=gen or "",
+                        track_number="",
+                        comment="cached" if (cp and os.path.isfile(cp)) else "stream",
+                        fmt="STREAM",
+                        bitrate_kbps=160,
+                        sample_rate=48000,
+                        size_bytes=0,
+                        duration_sec=float(dur or 0.0),
+                        added_time=float(added or 0.0),
+                        is_soundtrack=_is_soundtrack_token(gen or ""),
+                        is_online=True,
+                        online_source=src_n or "youtube",
+                        online_id=sid,
+                        cover_url=cov or "",
+                    ))
+            except Exception:
+                pass
+        return out
+
+
+class YtDlpSearchThread(QThread):
+    """Фоновый поиск треков без рекламы через yt-dlp (не открывает консоль на Windows)."""
+    resultsReady = pyqtSignal(str, list)
+    searchError = pyqtSignal(str)
+
+    def __init__(self, query: str, parent=None) -> None:
+        super().__init__(parent)
+        self.query = (query or "").strip()
+
+    def run(self) -> None:
+        if not self.query:
+            return
+        try:
+            cmd = [
+                sys.executable if shutil.which("yt-dlp") is None else "yt-dlp",
+            ]
+            if cmd[0] != "yt-dlp":
+                cmd += ["-m", "yt_dlp"]
+            cmd += [f"ytsearch15:{self.query}", "--dump-json", "--flat-playlist", "--no-warnings", "--quiet"]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                **_silent_subprocess_kwargs(),
+            )
+            items: List[TrackMeta] = []
+            for raw_line in (proc.stdout or "").splitlines():
+                ln = raw_line.strip()
+                if not ln.startswith("{"):
+                    continue
+                try:
+                    d = json.loads(ln)
+                except Exception:
+                    continue
+                vid = str(d.get("id") or "").strip()
+                if not vid:
+                    continue
+                title = str(d.get("title") or vid).strip()
+                artist = str(d.get("uploader") or d.get("channel") or "YouTube").strip()
+                dur = float(d.get("duration") or 0.0)
+                thumbs = d.get("thumbnails") or []
+                cov_url = str(thumbs[-1].get("url") if thumbs and isinstance(thumbs[-1], dict) else (d.get("thumbnail") or ""))
+                items.append(TrackMeta(
+                    path=f"online://youtube:{vid}",
+                    title=title,
+                    artist=artist,
+                    album="Онлайн-поиск",
+                    album_artist=artist,
+                    year="",
+                    genre="",
+                    track_number="",
+                    comment="stream",
+                    fmt="STREAM",
+                    bitrate_kbps=160,
+                    sample_rate=48000,
+                    size_bytes=0,
+                    duration_sec=dur,
+                    is_online=True,
+                    online_source="youtube",
+                    online_id=vid,
+                    cover_url=cov_url,
+                ))
+            self.resultsReady.emit(self.query, items)
+        except Exception as exc:
+            self.searchError.emit(str(exc))
+
+
+class YtDlpStreamUrlThread(QThread):
+    """Извлекает прямой аудио-URL для мгновенного стриминга без скачивания MP3."""
+    urlReady = pyqtSignal(str, str)
+    urlError = pyqtSignal(str, str)
+
+    def __init__(self, track_path: str, source_id: str, parent=None) -> None:
+        super().__init__(parent)
+        self.track_path = track_path
+        self.source_id = source_id
+
+    def run(self) -> None:
+        try:
+            url = f"https://www.youtube.com/watch?v={self.source_id}"
+            cmd = ["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
+            cmd += ["-f", "bestaudio[ext=m4a]/bestaudio", "--get-url", "--no-playlist", "--no-warnings", url]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=22,
+                **_silent_subprocess_kwargs(),
+            )
+            stream_url = (proc.stdout or "").strip().splitlines()[0].strip() if (proc.stdout or "").strip() else ""
+            if stream_url.startswith("http"):
+                self.urlReady.emit(self.track_path, stream_url)
+            else:
+                self.urlError.emit(self.track_path, "Не удалось получить прямой аудио-поток")
+        except Exception as exc:
+            self.urlError.emit(self.track_path, str(exc))
+
+
+def _check_ytdlp_update_bg() -> None:
+    """Неблокирующая проверка/обновление yt-dlp в фоне при включённом онлайн-режиме."""
+    try:
+        if getattr(sys, "frozen", False):
+            if shutil.which("yt-dlp"):
+                subprocess.run(
+                    ["yt-dlp", "-U"],
+                    capture_output=True,
+                    timeout=35,
+                    **_silent_subprocess_kwargs(),
+                )
+        else:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-U", "--quiet", "yt-dlp"],
+                capture_output=True,
+                timeout=45,
+                **_silent_subprocess_kwargs(),
+            )
+    except Exception:
+        pass
 
 
 class _LibrarySyncSignals(QObject):
@@ -3272,6 +3610,37 @@ def read_track_meta(file_path: str) -> TrackMeta:
         except Exception:
             pass
 
+    # Углублённая проверка ВСЕХ жанровых и пользовательских тегов на Soundtrack / Soundrack / Саундтрек
+    is_soundtrack = _is_soundtrack_token(genre)
+    if mutagen is not None and not is_soundtrack:
+        try:
+            raw_audio = mutagen.File(file_path, easy=False)
+            if raw_audio is not None and getattr(raw_audio, "tags", None):
+                tags_map = raw_audio.tags
+                for k in list(tags_map.keys()):
+                    kl = str(k).lower()
+                    if kl in ("tcon", "genre", "©gen", "©gen", "soundtrack", "txxx:soundtrack", "txxx:genre") or "soundtrack" in kl or "soundrack" in kl:
+                        val = tags_map[k]
+                        raw_vals = getattr(val, "text", None)
+                        if raw_vals is None:
+                            raw_vals = val if isinstance(val, (list, tuple)) else [val]
+                        for rv in raw_vals:
+                            s_rv = str(rv).strip()
+                            if _is_soundtrack_token(s_rv):
+                                is_soundtrack = True
+                                if not genre:
+                                    genre = "Саундтрек"
+                                break
+                            elif kl == "txxx:soundtrack" and s_rv.lower() in ("1", "true", "yes", "да"):
+                                is_soundtrack = True
+                                if not genre:
+                                    genre = "Саундтрек"
+                                break
+                    if is_soundtrack:
+                        break
+        except Exception:
+            pass
+
     if bitrate_kbps == 0 and duration_sec > 0 and size_bytes > 0:
         bitrate_kbps = int(round((size_bytes * 8) / duration_sec / 1000))
 
@@ -3291,6 +3660,7 @@ def read_track_meta(file_path: str) -> TrackMeta:
         size_bytes=size_bytes,
         duration_sec=duration_sec,
         composer=composer,
+        is_soundtrack=is_soundtrack,
     )
     _lru_put(_META_CACHE, sig, meta, limit=1200)
     return meta
@@ -7870,6 +8240,7 @@ class PiPCoverWindow(QDialog):
         self.lyr_btn = _AppleMiniIconBtn("lyrics", 26)
         self.lyr_btn.setToolTip("Синхронизированный текст песни (Lyrics)")
         self.lyr_btn.clicked.connect(lambda: self.set_mode("cover" if self._mode == "lyrics" else "lyrics"))
+        self.lyr_btn.setVisible(bool(getattr(host, "auto_lyrics_enabled", False)))
         self.que_btn = _AppleMiniIconBtn("queue", 26)
         self.que_btn.clicked.connect(lambda: self.set_mode("cover" if self._mode == "queue" else "queue"))
 
@@ -9295,7 +9666,7 @@ class StatsPanel(QWidget):
         dsc_t = QLabel("ДИСКОГРАФИИ")
         dsc_t.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8; letter-spacing: 0.6px; border: none;")
         self.dsc_counter_lbl = QLabel("Завершено дискографий: 0 из 0")
-        self.dsc_counter_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #94A3B8; border: none; margin-left: 10px;")
+        self.dsc_counter_lbl.setStyleSheet("font-size: 13.5px; font-weight: 600; color: #E2E8F0; letter-spacing: 0.2px; border: none; margin-left: 12px;")
         dsc_open = QPushButton("Открыть раздел →")
         dsc_open.setObjectName("DarkBtn")
         dsc_open.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -10160,7 +10531,7 @@ class StatsPanel(QWidget):
             st_groups: Dict[str, dict] = {}
             for tp, ttl, art, alb, dur in all_plays_st:
                 meta_st = by_path.get(tp)
-                if not meta_st or _normalize_genre(meta_st.genre) != "Саундтрек":
+                if not meta_st or (not getattr(meta_st, "is_soundtrack", False) and _normalize_genre(meta_st.genre) != "Саундтрек"):
                     continue
                 d_val = float(dur or meta_st.duration_sec or 0.0)
                 st_total_sec += d_val
@@ -10352,7 +10723,26 @@ class DopamineSpekWindow(QMainWindow):
         self.discography_folders: List[str] = []
         self.discography_singles_folders: List[str] = []
         self.discography_ep_folders: List[str] = []
-        self.discography_extras_folders: List[str] = []
+        self.discography_live_folders: List[str] = []
+        self.discography_instrumental_folders: List[str] = []
+        self.discography_extras_folders: List[str] = []  # legacy migration holder
+        self.local_music_folder: str = ""
+        self.online_mode_enabled: bool = False  # По умолчанию выключено (нулевая нагрузка)
+        self._online_db = OnlineLibraryDB(get_app_dir() / "library.db")
+        self._online_search_thread: Optional[YtDlpSearchThread] = None
+        self._online_stream_thread: Optional[YtDlpStreamUrlThread] = None
+        self._online_stream_cache: Dict[str, str] = {}
+        self._online_update_checked: bool = False
+        self._stats_write_lock = threading.Lock()
+        self._stats_write_queue: List[tuple] = []
+        self._stats_writer_running: bool = False
+        self._heard_paths_cache: set = set()
+        self._heard_keys_cache: set = set()
+        self._heard_cache_loaded: bool = False
+        self._disco_progress_cache: Optional[List[dict]] = None
+        self._track_by_norm_path_idx: Dict[str, TrackMeta] = {}
+        self._albums_by_key_idx: Dict[str, List[TrackMeta]] = {}
+        self._artists_by_key_idx: Dict[str, List[TrackMeta]] = {}
         self.track_tag_ratings: Dict[str, int] = {}
         self.stats_collection_enabled: bool = True
         self.lastfm_enabled: bool = False
@@ -10972,11 +11362,6 @@ class DopamineSpekWindow(QMainWindow):
         self.nav_bar.tabContextMenu.connect(self._on_tab_context_menu)
         tb.addWidget(self.nav_bar, 1)
 
-        add_folder_btn = QPushButton("+ Папка")
-        add_folder_btn.setObjectName("BlueBtn")
-        add_folder_btn.clicked.connect(self._add_folder)
-        tb.addWidget(add_folder_btn)
-
         add_files_btn = QPushButton("+ Файлы")
         add_files_btn.setObjectName("DarkBtn")
         add_files_btn.clicked.connect(self._add_files)
@@ -11210,6 +11595,7 @@ class DopamineSpekWindow(QMainWindow):
             "QPushButton:checked { background: #2563EB; color: #FFFFFF; border: 1px solid #3B82F6; }"
         )
         self.main_lyrics_btn.clicked.connect(self._toggle_lyrics_overlay)
+        self.main_lyrics_btn.setVisible(bool(getattr(self, "auto_lyrics_enabled", False)))
         rl.addWidget(self.main_lyrics_btn)
 
         self.vol_btn = TransportIconButton("volume", 28)
@@ -11620,24 +12006,24 @@ class DopamineSpekWindow(QMainWindow):
         scroll.setWidget(w)
         outer_lay.addWidget(scroll)
 
-        lay.setContentsMargins(28, 22, 28, 28)
-        lay.setSpacing(14)
+        lay.setContentsMargins(24, 14, 24, 14)
+        lay.setSpacing(8)
 
         title = QLabel("Настройки")
-        title.setStyleSheet("font-size: 24px; font-weight: 700; color: #F9FAFB; border: none;")
+        title.setStyleSheet("font-size: 20px; font-weight: 700; color: #F9FAFB; border: none;")
         lay.addWidget(title)
-        sub = QLabel("Управление плеером, аудио и библиотекой")
-        sub.setStyleSheet("font-size: 12.5px; color: #9CA3AF; border: none; padding-bottom: 6px;")
+        sub = QLabel("Управление плеером, аудио и библиотекой (всё помещается на экране 1920×1080)")
+        sub.setStyleSheet("font-size: 12px; color: #9CA3AF; border: none; padding-bottom: 2px;")
         lay.addWidget(sub)
 
         def make_card(head_txt: str) -> Tuple[QFrame, QVBoxLayout]:
             f = QFrame()
             f.setStyleSheet("QFrame { background-color: #131C2E; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
             fl = QVBoxLayout(f)
-            fl.setContentsMargins(18, 16, 18, 16)
-            fl.setSpacing(12)
+            fl.setContentsMargins(14, 10, 14, 10)
+            fl.setSpacing(7)
             hl = QLabel(head_txt)
-            hl.setStyleSheet("font-size: 14px; font-weight: 600; color: #F3F4F6; border: none;")
+            hl.setStyleSheet("font-size: 13px; font-weight: 600; color: #F3F4F6; border: none;")
             fl.addWidget(hl)
             return f, fl
 
@@ -11656,11 +12042,11 @@ class DopamineSpekWindow(QMainWindow):
             return sw
 
         cols = QHBoxLayout()
-        cols.setSpacing(14)
+        cols.setSpacing(12)
         left_col = QVBoxLayout()
-        left_col.setSpacing(14)
+        left_col.setSpacing(10)
         right_col = QVBoxLayout()
-        right_col.setSpacing(14)
+        right_col.setSpacing(10)
 
         ui_card, uil = make_card("Модули и вкладки")
         self.spek_enabled_checkbox = add_switch_row(
@@ -11690,6 +12076,41 @@ class DopamineSpekWindow(QMainWindow):
         restore_tabs_btn.clicked.connect(self._restore_hidden_tabs)
         uil.addWidget(restore_tabs_btn)
         left_col.addWidget(ui_card)
+
+        src_card, srcl = make_card("Источник музыки и онлайн-режим")
+        lmf_lbl = QLabel("Папка с локальной музыкой")
+        lmf_lbl.setStyleSheet("font-size: 11.5px; color: #9CA3AF; border: none;")
+        srcl.addWidget(lmf_lbl)
+        lmf_row = QHBoxLayout()
+        lmf_row.setSpacing(8)
+        self.local_folder_edit = QLineEdit(self.local_music_folder)
+        self.local_folder_edit.setPlaceholderText("Путь к папке с локальными треками...")
+        self.local_folder_edit.setStyleSheet(
+            "QLineEdit { background: #0B111E; color: #F1F5F9; border: 1px solid rgba(255,255,255,0.10); "
+            "border-radius: 7px; padding: 6px 9px; font-size: 12px; }"
+            "QLineEdit:focus { border: 1px solid #3B82F6; }"
+        )
+        lmf_btn = QPushButton("Обзор...")
+        lmf_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        lmf_btn.setStyleSheet(
+            "QPushButton { background: #1E293B; color: #E2E8F0; border: 1px solid rgba(255,255,255,0.10); "
+            "border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #2A3A52; }"
+        )
+        lmf_btn.clicked.connect(self._browse_local_music_folder)
+        lmf_row.addWidget(self.local_folder_edit, 1)
+        lmf_row.addWidget(lmf_btn, 0)
+        srcl.addLayout(lmf_row)
+        self.online_mode_checkbox = add_switch_row(
+            srcl,
+            "Онлайн-режим (стриминг музыки из интернета без рекламы через yt-dlp)",
+            lambda c: None,
+        )
+        online_hint = QLabel("По умолчанию выключен (0% нагрузки). При включении сохраняет карточки в library.db и тихо кэширует треки после 2 прослушиваний.")
+        online_hint.setWordWrap(True)
+        online_hint.setStyleSheet("font-size: 11px; color: #64748B; border: none;")
+        srcl.addWidget(online_hint)
+        left_col.addWidget(src_card)
 
         pb_card, pbl = make_card("Аудио и воспроизведение")
         self.norm_checkbox = add_switch_row(pbl, "Нормализация громкости", self._on_normalizer_toggled)
@@ -12394,7 +12815,7 @@ class DopamineSpekWindow(QMainWindow):
                 return
             self.stack.setCurrentIndex(1)
             self._spek_loaded_once = True
-            cur_meta = next((t for t in self.tracks if t.path == self.current_playing_path), None)
+            cur_meta = self._get_track_by_path(self.current_playing_path)
             if cur_meta:
                 self._start_spek_analysis(cur_meta)
             elif self.filtered_tracks:
@@ -12406,7 +12827,7 @@ class DopamineSpekWindow(QMainWindow):
             self.stack.setCurrentIndex(4)
             self._dc_loaded_once = True
             if not self.directcut_panel.current_meta:
-                cur_meta = next((t for t in self.tracks if t.path == self.current_playing_path), None)
+                cur_meta = self._get_track_by_path(self.current_playing_path)
                 if cur_meta:
                     self.directcut_panel.load_track(cur_meta)
                 elif self.filtered_tracks:
@@ -13092,6 +13513,29 @@ class DopamineSpekWindow(QMainWindow):
         self._table_dirty = True
         self._view_dirty = {"tracks": True, "artists": True, "albums": True}
         self._refresh_table()
+        if getattr(self, "online_mode_enabled", False):
+            q = self.search_input.text().strip()
+            if len(q) >= 3:
+                if self._online_search_thread and self._online_search_thread.isRunning():
+                    return
+                self._online_search_thread = YtDlpSearchThread(q, self)
+                def _on_online_results(_q: str, items: list) -> None:
+                    if not items:
+                        return
+                    existing = {t.path for t in self.tracks}
+                    added = False
+                    for it in items:
+                        if it.path not in existing:
+                            self.tracks.append(it)
+                            existing.add(it.path)
+                            added = True
+                    if added:
+                        self._rebuild_library_indexes()
+                        self._library_dirty = True
+                        self._table_dirty = True
+                        self._refresh_table()
+                self._online_search_thread.resultsReady.connect(_on_online_results)
+                self._online_search_thread.start()
 
     def _format_track_title_cell(self, t: TrackMeta) -> str:
         # Чистое название трека рядом с мини-обложкой + пометка (feat. ...) при наличии гостей
@@ -13736,14 +14180,162 @@ class DopamineSpekWindow(QMainWindow):
 
     def _rebuild_library_indexes(self) -> None:
         by_path: Dict[str, TrackMeta] = {}
+        by_norm: Dict[str, TrackMeta] = {}
         peers: Dict[str, List[str]] = {}
+        albums_map: Dict[str, List[TrackMeta]] = {}
+        artists_map: Dict[str, List[TrackMeta]] = {}
         for t in self.tracks:
             by_path[t.path] = t
+            if not t.is_online:
+                by_norm[os.path.normcase(os.path.abspath(t.path))] = t
             ak = make_album_key(t.album_artist or t.artist, t.album)
             peers.setdefault(ak, []).append(t.path)
+            albums_map.setdefault(ak, []).append(t)
+            art_k = (_split_primary_artist(t.album_artist or t.artist or "") or "Неизвестный исполнитель").lower()
+            artists_map.setdefault(art_k, []).append(t)
         self._track_by_path_idx = by_path
+        self._track_by_norm_path_idx = by_norm
         self._album_peers_idx = peers
+        self._albums_by_key_idx = albums_map
+        self._artists_by_key_idx = artists_map
         self._tracks_idx_len = len(self.tracks)
+
+    def _sync_lyrics_buttons_visibility(self) -> None:
+        vis = bool(getattr(self, "auto_lyrics_enabled", False))
+        if hasattr(self, "main_lyrics_btn"):
+            self.main_lyrics_btn.setVisible(vis)
+        if getattr(self, "pip_window", None) is not None and hasattr(self.pip_window, "lyr_btn"):
+            self.pip_window.lyr_btn.setVisible(vis)
+        if not vis and self.active_tab == "lyrics":
+            self._close_lyrics_overlay()
+
+    def _browse_local_music_folder(self) -> None:
+        cur = self.local_folder_edit.text().strip() if hasattr(self, "local_folder_edit") else ""
+        folder = QFileDialog.getExistingDirectory(self, "Папка с локальной музыкой", cur or "")
+        if folder:
+            norm = os.path.normpath(folder)
+            if hasattr(self, "local_folder_edit"):
+                self.local_folder_edit.setText(norm)
+
+    def _apply_online_mode_ui(self) -> None:
+        if hasattr(self, "search_input"):
+            if getattr(self, "online_mode_enabled", False):
+                self.search_input.setPlaceholderText("Онлайн-поиск без рекламы (YouTube / yt-dlp): трек, исполнитель, альбом...")
+            else:
+                self.search_input.setPlaceholderText("Поиск по названию, исполнителю, альбому или своим тегам...")
+
+    def _activate_online_mode(self) -> None:
+        if not getattr(self, "online_mode_enabled", False):
+            return
+        self._online_db.ensure_init()
+        if not self._online_update_checked:
+            self._online_update_checked = True
+            threading.Thread(target=_check_ytdlp_update_bg, daemon=True).start()
+        online_items = self._online_db.list_tracks()
+        existing = {t.path for t in self.tracks}
+        added = 0
+        for ot in online_items:
+            if ot.path not in existing:
+                self.tracks.append(ot)
+                existing.add(ot.path)
+                added += 1
+        if added > 0:
+            self._rebuild_library_indexes()
+            self._library_dirty = True
+            self._table_dirty = True
+            self._refresh_table()
+
+    def _start_bg_folder_scan(self, folders: List[str]) -> None:
+        valid = [f for f in folders if f and os.path.isdir(f)]
+        if not valid:
+            return
+        exts = {".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".wma"}
+        existing = set(os.path.normcase(os.path.abspath(t.path)) for t in self.tracks if not t.is_online)
+
+        def _worker() -> None:
+            found_new: List[TrackMeta] = []
+            for fld in valid:
+                for root, _dirs, files in os.walk(fld):
+                    for fn in files:
+                        if Path(fn).suffix.lower() not in exts:
+                            continue
+                        fp = os.path.join(root, fn)
+                        np_f = os.path.normcase(os.path.abspath(fp))
+                        if np_f in existing:
+                            continue
+                        existing.add(np_f)
+                        try:
+                            found_new.append(read_track_meta(fp))
+                        except Exception:
+                            continue
+            if found_new:
+                def _apply_new() -> None:
+                    cur_set = {t.path for t in self.tracks}
+                    added = [m for m in found_new if m.path not in cur_set]
+                    if added:
+                        self.tracks.extend(added)
+                        self._rebuild_library_indexes()
+                        self._library_dirty = True
+                        self._table_dirty = True
+                        self._disco_dirty = True
+                        self._stats_dirty = True
+                        if self.active_tab == "tracks":
+                            self._refresh_table()
+                        self._save_state()
+                QTimer.singleShot(0, _apply_new)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _ensure_heard_cache_loaded(self) -> None:
+        if self._heard_cache_loaded:
+            return
+        hp: set = set()
+        hk: set = set()
+        try:
+            conn = sqlite3.connect(str(self._stats_db_path))
+            for tp, art, alb, ttl in conn.execute("SELECT track_path, artist, album, title FROM play_events").fetchall():
+                if tp:
+                    hp.add(os.path.normcase(os.path.abspath(tp)))
+                tk = make_track_tag_key(art or "", alb or "", ttl or "")
+                if tk != "||":
+                    hk.add(tk)
+            conn.close()
+        except Exception:
+            pass
+        for tk_p, pdata in getattr(self, "_listening_progress", {}).items():
+            if isinstance(pdata, dict) and pdata.get("completed"):
+                hk.add(tk_p)
+        self._heard_paths_cache = hp
+        self._heard_keys_cache = hk
+        self._heard_cache_loaded = True
+
+    def _enqueue_play_event_async(self, row: tuple) -> None:
+        with self._stats_write_lock:
+            self._stats_write_queue.append(row)
+            if self._stats_writer_running:
+                return
+            self._stats_writer_running = True
+
+        def _writer() -> None:
+            while True:
+                with self._stats_write_lock:
+                    if not self._stats_write_queue:
+                        self._stats_writer_running = False
+                        return
+                    batch = list(self._stats_write_queue)
+                    self._stats_write_queue.clear()
+                try:
+                    conn = sqlite3.connect(str(self._stats_db_path))
+                    conn.executemany(
+                        "INSERT INTO play_events (track_path, artist, album, title, duration, played_at, tag_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        batch,
+                    )
+                    conn.commit()
+                    conn.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_writer, daemon=True).start()
 
     def _get_track_by_path(self, path: str) -> Optional[TrackMeta]:
         if not path:
@@ -13769,7 +14361,26 @@ class DopamineSpekWindow(QMainWindow):
         prev_dur = int(self.player.duration() or 0) if (prev_path and prev_path != meta.path) else 0
         if getattr(self, "_fade_timer", None) and self._fade_timer.isActive():
             self._fade_timer.stop()
-        if getattr(self, "_preloaded_next_path", "") == meta.path and getattr(self, "_preloaded_next_url", None) is not None:
+        if getattr(meta, "is_online", False) and meta.online_id:
+            cached_fp = self._online_db.get_cached_path(meta.online_id)
+            if cached_fp:
+                next_url = QUrl.fromLocalFile(cached_fp)
+            elif meta.path in self._online_stream_cache:
+                next_url = QUrl(self._online_stream_cache[meta.path])
+            else:
+                next_url = None
+                self._online_db.upsert_track(meta)
+                self._set_now_labels(meta.title, f"{meta.artist} · буферизация...")
+                self._online_stream_thread = YtDlpStreamUrlThread(meta.path, meta.online_id, self)
+                def _on_stream_ready(tp: str, s_url: str) -> None:
+                    self._online_stream_cache[tp] = s_url
+                    if self.current_playing_path == tp:
+                        self.player.setSource(QUrl(s_url))
+                        self.player.play()
+                        self._set_now_labels(meta.title, meta.artist)
+                self._online_stream_thread.urlReady.connect(_on_stream_ready)
+                self._online_stream_thread.start()
+        elif getattr(self, "_preloaded_next_path", "") == meta.path and getattr(self, "_preloaded_next_url", None) is not None:
             next_url = self._preloaded_next_url
         else:
             next_url = QUrl.fromLocalFile(meta.path)
@@ -13781,8 +14392,9 @@ class DopamineSpekWindow(QMainWindow):
         self.audio_output.setVolume(0.0)
         if self.player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
             self.player.stop()
-        self.player.setSource(next_url)
-        self.player.play()
+        if next_url is not None:
+            self.player.setSource(next_url)
+            self.player.play()
         QTimer.singleShot(25, lambda tok=_tok: self._restore_volume_after_switch(tok))
         # 2) Отложенная фоновая работа (O(1) индексы — ноль сканирования всей библиотеки!)
         self._dismiss_popups()
@@ -13870,18 +14482,37 @@ class DopamineSpekWindow(QMainWindow):
         if self._is_track_skipped(meta.path):
             return
         try:
+            now_ts = int(time.time())
             tk = make_track_tag_key(meta.artist, meta.album, meta.title)
-            conn = sqlite3.connect(str(self._stats_db_path))
-            conn.execute(
-                "INSERT INTO play_events (track_path, artist, album, title, duration, played_at, tag_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (meta.path, meta.artist, meta.album, meta.title, float(meta.duration_sec or 0), int(time.time()), tk),
+            self._enqueue_play_event_async(
+                (meta.path, meta.artist, meta.album, meta.title, float(meta.duration_sec or 0), now_ts, tk)
             )
-            conn.commit()
-            conn.close()
+            # Мгновенно обновляем in-memory кэш прослушиваний без синхронного SELECT на UI-потоке
+            if not meta.is_online:
+                self._heard_paths_cache.add(os.path.normcase(os.path.abspath(meta.path)))
+            if tk != "||":
+                self._heard_keys_cache.add(tk)
             self._stats_dirty = True
             self._disco_dirty = True
+            self._disco_progress_cache = None
             self._last_played_ts_dirty = True
-            self._last_played_ts_cache[meta.path] = int(time.time())
+            self._last_played_ts_cache[meta.path] = now_ts
+            # Онлайн-режим: тихое автокэширование в .online_cache после 2 завершённых прослушиваний
+            if meta.is_online and meta.online_id and getattr(self, "online_mode_enabled", False):
+                def _online_bump() -> None:
+                    cnt, cp = self._online_db.increment_play_and_get(meta.online_id)
+                    if cnt >= 2 and (not cp or not os.path.isfile(cp)):
+                        cache_dir = get_app_dir() / ".online_cache"
+                        cache_dir.mkdir(parents=True, exist_ok=True)
+                        out_tpl = str(cache_dir / f"{meta.online_id}.%(ext)s")
+                        cmd = ["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
+                        cmd += ["-f", "bestaudio[ext=m4a]/bestaudio", "--no-playlist", "--quiet", "-o", out_tpl, f"https://www.youtube.com/watch?v={meta.online_id}"]
+                        subprocess.run(cmd, capture_output=True, timeout=90, **_silent_subprocess_kwargs())
+                        for cand in cache_dir.glob(f"{meta.online_id}.*"):
+                            if cand.is_file():
+                                self._online_db.set_cached_path(meta.online_id, str(cand))
+                                break
+                threading.Thread(target=_online_bump, daemon=True).start()
             if self.active_tab == "stats":
                 QTimer.singleShot(0, self.stats_panel.refresh)
             elif self.active_tab == "discographies":
@@ -14605,6 +15236,7 @@ class DopamineSpekWindow(QMainWindow):
             ("thr_enabled_checkbox", self.stats_threshold_enabled),
             ("lastfm_enabled_checkbox", getattr(self, "lastfm_enabled", False)),
             ("auto_lyrics_checkbox", getattr(self, "auto_lyrics_enabled", False)),
+            ("online_mode_checkbox", getattr(self, "online_mode_enabled", False)),
         ]:
             cb = getattr(self, attr, None)
             if cb is not None:
@@ -14619,6 +15251,8 @@ class DopamineSpekWindow(QMainWindow):
             self.thr_mode_combo.setEnabled(bool(self.stats_threshold_enabled))
         if hasattr(self, "thr_val_spin"):
             self.thr_val_spin.setEnabled(bool(self.stats_threshold_enabled))
+        if hasattr(self, "local_folder_edit"):
+            self.local_folder_edit.setText(getattr(self, "local_music_folder", "") or "")
         if hasattr(self, "lastfm_user_edit"):
             self.lastfm_user_edit.setText(self.lastfm_username or "")
         if hasattr(self, "lastfm_key_edit"):
@@ -14705,6 +15339,19 @@ class DopamineSpekWindow(QMainWindow):
             self.lastfm_api_secret = self.lastfm_secret_edit.text().strip()
         if hasattr(self, "auto_lyrics_checkbox"):
             self.auto_lyrics_enabled = bool(self.auto_lyrics_checkbox.isChecked())
+        self._sync_lyrics_buttons_visibility()
+        if hasattr(self, "local_folder_edit"):
+            new_lf = self.local_folder_edit.text().strip()
+            if new_lf != getattr(self, "local_music_folder", ""):
+                self.local_music_folder = os.path.normpath(new_lf) if new_lf else ""
+                if self.local_music_folder and os.path.isdir(self.local_music_folder):
+                    self._start_bg_folder_scan([self.local_music_folder])
+        if hasattr(self, "online_mode_checkbox"):
+            prev_online = bool(getattr(self, "online_mode_enabled", False))
+            self.online_mode_enabled = bool(self.online_mode_checkbox.isChecked())
+            self._apply_online_mode_ui()
+            if self.online_mode_enabled and not prev_online:
+                self._activate_online_mode()
         if hasattr(self, "lyrics_lang_combo"):
             self.lyrics_target_lang = str(self.lyrics_lang_combo.currentData() or "ru")
         if hasattr(self, "thr_mode_combo"):
@@ -15125,7 +15772,7 @@ class DopamineSpekWindow(QMainWindow):
 
     def _set_track_rating(self, path: str, score: int) -> None:
         old = self.track_ratings.get(path, 0)
-        meta = next((t for t in self.tracks if t.path == path), None)
+        meta = self._get_track_by_path(path)
         tk = make_track_tag_key(meta.artist, meta.album, meta.title) if meta else ""
         if score <= 0:
             self.track_ratings.pop(path, None)
@@ -16251,7 +16898,8 @@ class DopamineSpekWindow(QMainWindow):
             ("albums", self.discography_folders),
             ("singles", self.discography_singles_folders),
             ("ep", self.discography_ep_folders),
-            ("extras", self.discography_extras_folders),
+            ("live", self.discography_live_folders),
+            ("instrumental", self.discography_instrumental_folders),
         ]
         added_any = False
         for c_key, target_list in cat_lists:
@@ -16279,6 +16927,8 @@ class DopamineSpekWindow(QMainWindow):
         self.discography_folders = [f for f in self.discography_folders if os.path.normcase(os.path.abspath(f)) != target]
         self.discography_singles_folders = [f for f in self.discography_singles_folders if os.path.normcase(os.path.abspath(f)) != target]
         self.discography_ep_folders = [f for f in self.discography_ep_folders if os.path.normcase(os.path.abspath(f)) != target]
+        self.discography_live_folders = [f for f in self.discography_live_folders if os.path.normcase(os.path.abspath(f)) != target]
+        self.discography_instrumental_folders = [f for f in self.discography_instrumental_folders if os.path.normcase(os.path.abspath(f)) != target]
         self.discography_extras_folders = [f for f in self.discography_extras_folders if os.path.normcase(os.path.abspath(f)) != target]
         self._disco_dirty = True
         self._stats_dirty = True
@@ -16292,6 +16942,8 @@ class DopamineSpekWindow(QMainWindow):
             list(getattr(self, "discography_folders", []))
             + list(getattr(self, "discography_singles_folders", []))
             + list(getattr(self, "discography_ep_folders", []))
+            + list(getattr(self, "discography_live_folders", []))
+            + list(getattr(self, "discography_instrumental_folders", []))
             + list(getattr(self, "discography_extras_folders", []))
         )
         for fld in all_dirs:
@@ -16309,29 +16961,21 @@ class DopamineSpekWindow(QMainWindow):
         self._refresh_discographies_panel()
 
     def _compute_discography_progress(self) -> List[dict]:
+        if not getattr(self, "_disco_dirty", True) and getattr(self, "_disco_progress_cache", None) is not None:
+            return self._disco_progress_cache  # type: ignore[return-value]
         folders = list(getattr(self, "discography_folders", []))
         singles_folders = list(getattr(self, "discography_singles_folders", []))
         ep_folders = list(getattr(self, "discography_ep_folders", []))
+        live_folders = list(getattr(self, "discography_live_folders", []))
+        instrumental_folders = list(getattr(self, "discography_instrumental_folders", []))
         extras_folders = list(getattr(self, "discography_extras_folders", []))
-        all_folders = folders + singles_folders + ep_folders + extras_folders
+        all_folders = folders + singles_folders + ep_folders + live_folders + instrumental_folders + extras_folders
         if not all_folders:
+            self._disco_progress_cache = []
             return []
-        heard_keys = set()
-        heard_paths = set()
-        try:
-            conn = sqlite3.connect(str(self._stats_db_path))
-            for tp, art, alb, ttl in conn.execute("SELECT track_path, artist, album, title FROM play_events").fetchall():
-                if tp:
-                    heard_paths.add(os.path.normcase(os.path.abspath(tp)))
-                tk = make_track_tag_key(art or "", alb or "", ttl or "")
-                if tk != "||":
-                    heard_keys.add(tk)
-            conn.close()
-        except Exception:
-            pass
-        for tk_p, pdata in getattr(self, "_listening_progress", {}).items():
-            if isinstance(pdata, dict) and pdata.get("completed"):
-                heard_keys.add(tk_p)
+        self._ensure_heard_cache_loaded()
+        heard_keys = self._heard_keys_cache
+        heard_paths = self._heard_paths_cache
         disco_tracks = [
             t for t in self.tracks
             if any(is_path_in_folder(t.path, fld) for fld in all_folders)
@@ -16372,7 +17016,11 @@ class DopamineSpekWindow(QMainWindow):
                 first_dir = os.path.dirname(trs[0].path) if trs else ""
                 folder_cat = ""
                 if trs:
-                    if extras_folders and all(any(is_path_in_folder(t.path, f) for f in extras_folders) for t in trs):
+                    if live_folders and all(any(is_path_in_folder(t.path, f) for f in live_folders) for t in trs):
+                        folder_cat = "live"
+                    elif instrumental_folders and all(any(is_path_in_folder(t.path, f) for f in instrumental_folders) for t in trs):
+                        folder_cat = "instrumental"
+                    elif extras_folders and all(any(is_path_in_folder(t.path, f) for f in extras_folders) for t in trs):
                         folder_cat = "extras"
                     elif singles_folders and all(any(is_path_in_folder(t.path, f) for f in singles_folders) for t in trs):
                         folder_cat = "singles"
@@ -16393,7 +17041,7 @@ class DopamineSpekWindow(QMainWindow):
                         next_unheard = t
                 tot_tr += len(active_trs)
                 tot_heard += a_heard
-                if rel_group == "extras":
+                if rel_group in ("live", "instrumental", "extras"):
                     extra_tr += len(active_trs)
                     extra_heard += a_heard
                 else:
@@ -16422,6 +17070,7 @@ class DopamineSpekWindow(QMainWindow):
                 "extra_pct": (100.0 * extra_heard / extra_tr) if extra_tr else 0.0,
                 "next_unheard": next_unheard,
             })
+        self._disco_progress_cache = results
         return results
 
     def _load_listening_progress(self) -> None:
@@ -16536,8 +17185,10 @@ class DopamineSpekWindow(QMainWindow):
             tracked_parts.append("Синглы: " + " · ".join(self.discography_singles_folders))
         if getattr(self, "discography_ep_folders", []):
             tracked_parts.append("EP: " + " · ".join(self.discography_ep_folders))
-        if getattr(self, "discography_extras_folders", []):
-            tracked_parts.append("Лайвы и инструменталы: " + " · ".join(self.discography_extras_folders))
+        if getattr(self, "discography_live_folders", []):
+            tracked_parts.append("Лайвы: " + " · ".join(self.discography_live_folders))
+        if getattr(self, "discography_instrumental_folders", []):
+            tracked_parts.append("Инструменталы: " + " · ".join(self.discography_instrumental_folders))
         if tracked_parts:
             self.disco_folders_lbl.setText("  |  ".join(tracked_parts))
         else:
@@ -16550,22 +17201,9 @@ class DopamineSpekWindow(QMainWindow):
             self.disco_body_lay.addWidget(empty)
             self.disco_body_lay.addStretch(1)
             return
-        heard_paths = set()
-        heard_keys = set()
-        try:
-            conn = sqlite3.connect(str(self._stats_db_path))
-            for tp, art, alb, ttl in conn.execute("SELECT track_path, artist, album, title FROM play_events").fetchall():
-                if tp:
-                    heard_paths.add(os.path.normcase(os.path.abspath(tp)))
-                tk_ev = make_track_tag_key(art or "", alb or "", ttl or "")
-                if tk_ev != "||":
-                    heard_keys.add(tk_ev)
-            conn.close()
-        except Exception:
-            pass
-        for tk_p, pdata in self._listening_progress.items():
-            if isinstance(pdata, dict) and pdata.get("completed"):
-                heard_keys.add(tk_p)
+        self._ensure_heard_cache_loaded()
+        heard_paths = self._heard_paths_cache
+        heard_keys = self._heard_keys_cache
 
         for entry in prog:
             card = QFrame()
@@ -16632,18 +17270,19 @@ class DopamineSpekWindow(QMainWindow):
             cl.addWidget(abar)
 
             _group_order = [
-                ("albums", "Альбомы"),
+                ("albums", "Студийные альбомы"),
                 ("singles", "Синглы"),
                 ("ep", "EP"),
-                ("extras", "Лайвы и инструменталы"),
+                ("live", "Лайвы"),
+                ("instrumental", "Инструменталы"),
             ]
             _grouped: Dict[str, List[dict]] = {k: [] for k, _lbl in _group_order}
             for alb in entry["albums"]:
                 gk = alb.get("rel_group", "albums")
                 if gk == "main":
                     gk = "albums"
-                elif gk == "extra":
-                    gk = "extras"
+                elif gk in ("extra", "extras"):
+                    gk = "live" if alb.get("rel_type") == "LIVE" else "instrumental"
                 if gk not in _grouped:
                     gk = "albums"
                 _grouped[gk].append(alb)
@@ -16732,13 +17371,14 @@ class DopamineSpekWindow(QMainWindow):
                             is_done_t = (tk_t in heard_keys) or (os.path.normcase(os.path.abspath(tr.path)) in heard_paths)
                             unfin_t = None if is_done_t else self._get_unfinished_progress(tr)
                             t_row = QFrame()
+                            t_row.setFixedHeight(39)
                             t_row.setCursor(Qt.CursorShape.PointingHandCursor)
                             t_row.setStyleSheet(
-                                "QFrame { background: rgba(11,17,30,0.45); border: none; border-radius: 6px; }"
-                                "QFrame:hover { background: rgba(37,99,235,0.18); }"
+                                "QFrame { background: rgba(11,17,30,0.42); border: none; border-radius: 7px; }"
+                                "QFrame:hover { background: rgba(37,99,235,0.16); }"
                             )
                             tl_h = QHBoxLayout(t_row)
-                            tl_h.setContentsMargins(34, 4, 10, 4)
+                            tl_h.setContentsMargins(34, 0, 12, 0)
                             tl_h.setSpacing(10)
                             _dp_art, _df_art = _extract_artist_feat_parts(tr.artist or "")
                             _d_title = (tr.title or "").strip() or Path(tr.path).stem
@@ -16747,31 +17387,32 @@ class DopamineSpekWindow(QMainWindow):
                             tn = QLabel(_d_title)
                             tn.setMinimumWidth(0)
                             tn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                            tn.setStyleSheet("color: #CBD5E1; font-size: 12px; border: none; background: transparent;")
+                            tn.setStyleSheet("color: #E2E8F0; font-size: 12.5px; font-weight: 500; border: none; background: transparent;")
+                            tl_h.addWidget(tn, 1)
                             if self._is_track_skipped(tr.path):
-                                st_txt = "Skip"
-                                st_col = "#F87171"
-                                tip_t = "Трек помечен Skip — не учитывается в статистике и 100%"
+                                st_lbl = QLabel("Skip")
+                                st_lbl.setStyleSheet("color: #F87171; font-family: Consolas, monospace; font-size: 11.5px; font-weight: 600; border: none; background: transparent;")
+                                t_row.setToolTip("Трек помечен Skip — не учитывается в статистике и 100%")
+                                tl_h.addWidget(st_lbl, 0)
                             elif is_done_t:
-                                st_txt = "100%"
-                                st_col = "#4ADE80"
-                                tip_t = "Трек прослушан на 100%"
+                                st_lbl = QLabel("100%")
+                                st_lbl.setStyleSheet("color: #4ADE80; font-family: Consolas, monospace; font-size: 11.5px; font-weight: 600; border: none; background: transparent;")
+                                t_row.setToolTip("Трек прослушан на 100%")
+                                tl_h.addWidget(st_lbl, 0)
                             elif unfin_t:
                                 sec_u = float(unfin_t.get("sec", 0.0) or 0.0)
-                                dur_u = float(unfin_t.get("duration", tr.duration_sec) or tr.duration_sec or 0.0)
-                                pct_u = int(unfin_t.get("pct", 0) or 0)
-                                st_txt = f"{pct_u}% · {format_time_sec(sec_u)} / {format_time_sec(dur_u)}"
-                                st_col = "#60A5FA"
-                                tip_t = f"▶ Продолжить с {format_time_sec(sec_u)} · добить до 100%"
+                                pill = QLabel(f"Продолжить с {format_time_sec(sec_u)} · добить до 100%")
+                                pill.setStyleSheet(
+                                    "QLabel { background: rgba(37,99,235,0.22); color: #93C5FD; "
+                                    "border: 1px solid rgba(96,165,250,0.35); border-radius: 10px; "
+                                    "padding: 2px 9px; font-size: 11px; font-weight: 600; }"
+                                )
+                                t_row.setToolTip(f"Продолжить с {format_time_sec(sec_u)} · добить до 100%")
+                                tl_h.addWidget(pill, 0)
                             else:
-                                st_txt = "0%"
-                                st_col = "#64748B"
-                                tip_t = f"Начать прослушивание ({format_time_sec(tr.duration_sec)})"
-                            t_row.setToolTip(tip_t)
-                            st_lbl = QLabel(st_txt)
-                            st_lbl.setStyleSheet(f"color: {st_col}; font-family: Consolas, monospace; font-size: 11px; font-weight: 600; border: none; background: transparent;")
-                            tl_h.addWidget(tn, 1)
-                            tl_h.addWidget(st_lbl, 0)
+                                dur_lbl = QLabel(format_time_sec(tr.duration_sec))
+                                dur_lbl.setStyleSheet("color: #64748B; font-family: Consolas, monospace; font-size: 11.5px; border: none; background: transparent;")
+                                tl_h.addWidget(dur_lbl, 0)
                             t_sec_jump = int(unfin_t.get("sec", 0)) if unfin_t else 0
                             t_row.mousePressEvent = lambda ev, _tr=tr, _s=t_sec_jump: self._play_track(_tr, "library", resume_override_sec=_s) if ev.button() == Qt.MouseButton.LeftButton else None
                             cl.addWidget(t_row)
@@ -17253,7 +17894,10 @@ class DopamineSpekWindow(QMainWindow):
             "discography_folders": self.discography_folders,
             "discography_singles_folders": getattr(self, "discography_singles_folders", []),
             "discography_ep_folders": getattr(self, "discography_ep_folders", []),
-            "discography_extras_folders": getattr(self, "discography_extras_folders", []),
+            "discography_live_folders": getattr(self, "discography_live_folders", []),
+            "discography_instrumental_folders": getattr(self, "discography_instrumental_folders", []),
+            "local_music_folder": getattr(self, "local_music_folder", ""),
+            "online_mode_enabled": bool(getattr(self, "online_mode_enabled", False)),
             "listen_later": self.listen_later,
             "normalizer_enabled": self.normalizer_enabled,
             "loudness_gain_cache": dict(list(self.loudness_gain_cache.items())[-2000:]),
@@ -17404,7 +18048,18 @@ class DopamineSpekWindow(QMainWindow):
             self.discography_folders = [str(f) for f in raw.get("discography_folders", []) if isinstance(f, str) and f]
             self.discography_singles_folders = [str(f) for f in raw.get("discography_singles_folders", []) if isinstance(f, str) and f]
             self.discography_ep_folders = [str(f) for f in raw.get("discography_ep_folders", []) if isinstance(f, str) and f]
-            self.discography_extras_folders = [str(f) for f in raw.get("discography_extras_folders", []) if isinstance(f, str) and f]
+            self.discography_live_folders = [str(f) for f in raw.get("discography_live_folders", []) if isinstance(f, str) and f]
+            self.discography_instrumental_folders = [str(f) for f in raw.get("discography_instrumental_folders", []) if isinstance(f, str) and f]
+            legacy_extras = [str(f) for f in raw.get("discography_extras_folders", []) if isinstance(f, str) and f]
+            if legacy_extras and not self.discography_live_folders and not self.discography_instrumental_folders:
+                for lf in legacy_extras:
+                    if re.search(r"live|concert|лайв|концерт", lf.lower()):
+                        self.discography_live_folders.append(lf)
+                    else:
+                        self.discography_instrumental_folders.append(lf)
+            self.discography_extras_folders = []
+            self.local_music_folder = str(raw.get("local_music_folder", "") or "")
+            self.online_mode_enabled = bool(raw.get("online_mode_enabled", False))
             if isinstance(raw.get("lyrics_offset_map"), dict):
                 self.lyrics_offset_map = {str(k): float(v) for k, v in raw["lyrics_offset_map"].items() if isinstance(v, (int, float))}
             # Восстановление вечных оценок по тегам (artist|album|title), если файл перемещался или передобавлялся
@@ -17491,19 +18146,23 @@ class DopamineSpekWindow(QMainWindow):
                 | set(self.discography_folders)
                 | set(getattr(self, "discography_singles_folders", []))
                 | set(getattr(self, "discography_ep_folders", []))
-                | set(self.discography_extras_folders)
+                | set(getattr(self, "discography_live_folders", []))
+                | set(getattr(self, "discography_instrumental_folders", []))
             )
+            if self.local_music_folder:
+                scan_dirs.add(self.local_music_folder)
             for sec in list(self.custom_sections):
                 folder = sec.get("folder", "")
                 if folder:
                     scan_dirs.add(folder)
-            for t in list(self.tracks):
-                parent_d = os.path.dirname(t.path)
-                if parent_d and os.path.isdir(parent_d):
-                    scan_dirs.add(parent_d)
-            for folder in sorted(scan_dirs):
-                if folder and os.path.isdir(folder):
-                    self._scan_folder_into_library(folder)
+            # Не блокируем старт окна — досканируем папки в фоновом потоке
+            self._rebuild_library_indexes()
+            self._sync_lyrics_buttons_visibility()
+            self._apply_online_mode_ui()
+            if scan_dirs:
+                QTimer.singleShot(800, lambda dirs=sorted(scan_dirs): self._start_bg_folder_scan(dirs))
+            if self.online_mode_enabled:
+                QTimer.singleShot(400, self._activate_online_mode)
             sess = raw.get("session", {})
             if isinstance(sess, dict):
                 by_p = {t.path: t for t in self.tracks}
