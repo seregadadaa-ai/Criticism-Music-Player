@@ -155,6 +155,17 @@ def _no_window_flags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
+def _silent_subprocess_kwargs() -> dict:
+    kw: dict = {}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        kw["startupinfo"] = si
+    return kw
+
+
 def get_app_dir() -> Path:
     return Path(BASE_DIR)
 
@@ -163,27 +174,14 @@ DATA_FILE = get_app_dir() / "library_data.json"
 PROGRESS_FILE = get_app_dir() / "listening_progress.json"
 
 
-def _normalize_genre(raw: str, album: str = "") -> str:
-    """Нормализует жанр и название альбома к единому 'Саундтрек' при совпадении маркеров OST/Score."""
-    st_tokens = ("soundtrack", "ost", "score", "game", "film", "movie", "саундтрек")
-    alb_tokens = (
-        "original game soundtrack",
-        "original motion picture soundtrack",
-        "original soundtrack",
-        "soundtrack",
-        "ost",
-        "score",
-        "саундтрек",
-    )
+def _normalize_genre(raw: str, _album: str = "") -> str:
+    """Нормализует жанр 'Саундтрек' строго по тегу genre (Soundtrack / Soundrack / Саундтрек)."""
     g = (raw or "").strip()
-    low_g = g.lower()
-    low_a = (album or "").strip().lower()
-    if g and any(tok in low_g for tok in st_tokens):
-        return "Саундтрек"
-    if low_a and any(tok in low_a for tok in alb_tokens):
-        return "Саундтрек"
     if not g:
         return "Без жанра"
+    low_g = g.lower()
+    if any(tok in low_g for tok in ("soundtrack", "soundrack", "саундтрек")):
+        return "Саундтрек"
     return g
 
 
@@ -405,10 +403,7 @@ class _MiniCoverCanvas(QWidget):
             sy = max(0, (sc.height() - h) // 2)
             p.drawPixmap(0, 0, sc.copy(sx, sy, w, h))
         else:
-            p.fillRect(0, 0, w, h, QColor("#182235"))
-            p.setPen(QColor("#64748B"))
-            p.setFont(QFont("Segoe UI", max(20, min(w, h) // 4)))
-            p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, "■")
+            _draw_vinyl_placeholder(p, QRectF(0, 0, w, h))
         p.end()
 
 
@@ -1033,6 +1028,10 @@ class YouTubeSearchThread(QThread):
         "ost",
         "topic",
         "cover",
+        "reaction",
+        "review",
+        "tutorial",
+        "lesson",
         "remix",
         "instrumental",
         "karaoke",
@@ -1048,16 +1047,39 @@ class YouTubeSearchThread(QThread):
     def cancel(self) -> None:
         self._cancel = True
 
-    def _is_valid_clip_title(self, vid_title: str, channel: str = "") -> bool:
+    @staticmethod
+    def _clean_yt_token(raw: str) -> str:
+        txt = re.sub(r"^\s*\d{1,3}[.\s_-]+", "", (raw or "").strip())
+        txt = re.sub(r"\([^)]*(remaster|deluxe|bonus|edition|live|version|radio|mono|stereo|feat|ft\.)[^)]*\)", " ", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\[[^]]*\]", " ", txt)
+        return re.sub(r"\s+", " ", txt).strip()
+
+    def _score_clip_candidate(self, vid_title: str, channel: str, clean_art: str, clean_ttl: str) -> int:
         low = (vid_title or "").lower()
         ch_low = (channel or "").lower()
         if not low:
-            return False
+            return -1
         if " - topic" in ch_low or ch_low.endswith("topic"):
-            return False
+            return -1
         if any(sw in low for sw in self._STOP_WORDS):
-            return False
-        return any(pm in low for pm in self._POS_MARKERS)
+            return -1
+        has_pos = any(pm in low for pm in self._POS_MARKERS)
+        if not has_pos:
+            return -1
+        art_low = clean_art.lower()
+        ttl_low = clean_ttl.lower()
+        if ttl_low and ttl_low not in low:
+            return -1
+        score = 10
+        if art_low and (art_low in low or art_low in ch_low):
+            score += 20
+        if "official music video" in low:
+            score += 12
+        elif "official video" in low:
+            score += 8
+        if "vevo" in ch_low:
+            score += 5
+        return score
 
     def run(self) -> None:
         for path, artist, title in self.jobs:
@@ -1065,7 +1087,9 @@ class YouTubeSearchThread(QThread):
                 return
             found_url = ""
             try:
-                query = f"{artist} - {title} official music video".strip()
+                clean_art = self._clean_yt_token(_split_primary_artist(artist))
+                clean_ttl = self._clean_yt_token(title)
+                query = f'"{clean_art}" "{clean_ttl}" official music video'.strip()
                 q = urllib.parse.quote(query)
                 req = urllib.request.Request(
                     f"https://www.youtube.com/results?search_query={q}",
@@ -1076,7 +1100,6 @@ class YouTubeSearchThread(QThread):
                 )
                 with urllib.request.urlopen(req, timeout=8) as resp:
                     html = resp.read().decode("utf-8", errors="ignore")
-                # Извлекаем пары (videoId, title, channel) из ytInitialData
                 m_init = re.search(r"var ytInitialData\s*=\s*(\{.*?\});</script>", html, re.S)
                 if m_init:
                     try:
@@ -1088,6 +1111,7 @@ class YouTubeSearchThread(QThread):
                             .get("sectionListRenderer", {})
                             .get("contents", [])
                         )
+                        best_score = -1
                         for sec in contents:
                             items = sec.get("itemSectionRenderer", {}).get("contents", [])
                             for it in items:
@@ -1101,11 +1125,10 @@ class YouTubeSearchThread(QThread):
                                 vt = "".join(str(r.get("text", "")) for r in runs)
                                 ow_runs = vr.get("ownerText", {}).get("runs", [])
                                 ch = "".join(str(r.get("text", "")) for r in ow_runs)
-                                if self._is_valid_clip_title(vt, ch):
+                                sc = self._score_clip_candidate(vt, ch, clean_art, clean_ttl)
+                                if sc > best_score:
+                                    best_score = sc
                                     found_url = f"https://www.youtube.com/watch?v={vid}"
-                                    break
-                            if found_url:
-                                break
                     except Exception:
                         pass
             except Exception:
@@ -1690,7 +1713,7 @@ def reveal_in_explorer(file_path: str) -> None:
         return
     try:
         if os.name == "nt":
-            subprocess.Popen(["explorer", "/select,", norm_path], creationflags=_no_window_flags())
+            subprocess.Popen(["explorer", "/select,", norm_path], **_silent_subprocess_kwargs())
         elif sys.platform == "darwin":
             subprocess.Popen(["open", "-R", norm_path])
         else:
@@ -1867,22 +1890,66 @@ def read_track_meta(file_path: str) -> TrackMeta:
     return meta
 
 
+_ALBUM_COVER_BYTES_CACHE: Dict[str, bytes] = {}
+
+
+def _draw_vinyl_placeholder(painter: QPainter, rect: QRectF) -> None:
+    """Стильный современный плейсхолдер: градиент #131e31 -> #0b1220 и тонкая векторная пластинка."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    grad.setColorAt(0.0, QColor("#131e31"))
+    grad.setColorAt(1.0, QColor("#0b1220"))
+    painter.fillRect(rect, grad)
+    cx, cy = rect.center().x(), rect.center().y()
+    side = min(rect.width(), rect.height())
+    r_outer = side * 0.34
+    if r_outer >= 6.0:
+        # Внешний контур диска
+        painter.setBrush(QColor(255, 255, 255, 10))
+        painter.setPen(QPen(QColor(148, 163, 184, 72), max(1.0, side * 0.018)))
+        painter.drawEllipse(QPointF(cx, cy), r_outer, r_outer)
+        # Тонкие дорожки винила
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for frac in (0.76, 0.56):
+            painter.setPen(QPen(QColor(148, 163, 184, 38), max(0.7, side * 0.01)))
+            painter.drawEllipse(QPointF(cx, cy), r_outer * frac, r_outer * frac)
+        # Центральное яблоко и шпиндель
+        painter.setBrush(QColor("#1e293b"))
+        painter.setPen(QPen(QColor(96, 165, 250, 115), max(0.9, side * 0.014)))
+        painter.drawEllipse(QPointF(cx, cy), r_outer * 0.34, r_outer * 0.34)
+        painter.setBrush(QColor("#0b1220"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QPointF(cx, cy), max(1.2, r_outer * 0.11), max(1.2, r_outer * 0.11))
+    painter.restore()
+
+
 def extract_cover_bytes(file_path: str) -> Optional[bytes]:
-    if mutagen is None:
+    if not file_path or mutagen is None:
         return None
     sig = _file_sig(file_path)
     hit, cached = _lru_get(_COVER_BYTES_LRU, sig)
-    if hit:
+    if hit and cached:
         return cached
     data: Optional[bytes] = None
     try:
         ext = Path(file_path).suffix.lower()
         if ext == ".mp3":
-            tags = ID3(file_path)
-            for tag in tags.values():
-                if tag.FrameID == "APIC":
-                    data = bytes(tag.data)
-                    break
+            try:
+                tags = ID3(file_path)
+                for tag in tags.values():
+                    if getattr(tag, "FrameID", "") == "APIC" and getattr(tag, "data", None):
+                        data = bytes(tag.data)
+                        break
+            except Exception:
+                pass
+            if not data:
+                audio = mutagen.File(file_path)
+                if audio is not None and getattr(audio, "tags", None):
+                    for k, v in audio.tags.items():
+                        if str(k).startswith("APIC") and getattr(v, "data", None):
+                            data = bytes(v.data)
+                            break
         elif ext == ".flac":
             audio = FLAC(file_path)
             if audio.pictures:
@@ -1891,10 +1958,66 @@ def extract_cover_bytes(file_path: str) -> Optional[bytes]:
             audio = MP4(file_path)
             if audio.tags and "covr" in audio.tags and audio.tags["covr"]:
                 data = bytes(audio.tags["covr"][0])
+        elif ext in {".ogg", ".opus"}:
+            import base64
+            audio = mutagen.File(file_path)
+            if audio is not None and getattr(audio, "tags", None):
+                pics = audio.tags.get("metadata_block_picture") or []
+                if pics:
+                    raw_pic = base64.b64decode(pics[0])
+                    if len(raw_pic) > 32:
+                        # Skip FLAC PICTURE header safely via Picture()
+                        pic_obj = Picture(raw_pic)
+                        data = bytes(pic_obj.data)
+        else:
+            audio = mutagen.File(file_path)
+            if audio is not None:
+                pics = getattr(audio, "pictures", None)
+                if pics:
+                    data = bytes(pics[0].data)
+                elif getattr(audio, "tags", None):
+                    for k, v in audio.tags.items():
+                        if "APIC" in str(k).upper() and getattr(v, "data", None):
+                            data = bytes(v.data)
+                            break
     except Exception:
         pass
-    _lru_put(_COVER_BYTES_LRU, sig, data, limit=_LRU_LIMIT)
+    if data:
+        _lru_put(_COVER_BYTES_LRU, sig, data, limit=_LRU_LIMIT)
+        # Кэшируем обложку для папки альбома, чтобы другие треки без тега могли её подхватить
+        parent_key = os.path.normcase(os.path.dirname(os.path.abspath(file_path)))
+        if parent_key and parent_key not in _ALBUM_COVER_BYTES_CACHE:
+            _ALBUM_COVER_BYTES_CACHE[parent_key] = data
     return data
+
+
+def _extract_cover_bytes_with_album_fallback(file_path: str, album_peers: Optional[List[str]] = None) -> Optional[bytes]:
+    raw = extract_cover_bytes(file_path)
+    if raw:
+        return raw
+    if album_peers:
+        for peer in album_peers:
+            if peer and peer != file_path:
+                pr = extract_cover_bytes(peer)
+                if pr:
+                    return pr
+    if file_path:
+        parent_key = os.path.normcase(os.path.dirname(os.path.abspath(file_path)))
+        cached_dir = _ALBUM_COVER_BYTES_CACHE.get(parent_key)
+        if cached_dir:
+            return cached_dir
+        try:
+            parent_dir = Path(file_path).parent
+            if parent_dir.is_dir():
+                for name in ("cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "album.jpg"):
+                    cand = parent_dir / name
+                    if cand.exists() and cand.stat().st_size > 1024:
+                        raw_f = cand.read_bytes()
+                        _ALBUM_COVER_BYTES_CACHE[parent_key] = raw_f
+                        return raw_f
+        except Exception:
+            pass
+    return None
 
 
 def make_cover_pixmap(raw: Optional[bytes], size: int = 44) -> QPixmap:
@@ -1909,24 +2032,23 @@ def make_cover_pixmap(raw: Optional[bytes], size: int = 44) -> QPixmap:
             )
 
     fallback = QPixmap(size, size)
-    fallback.fill(QColor("#1a2029"))
+    fallback.fill(Qt.GlobalColor.transparent)
     painter = QPainter(fallback)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QColor("#526074"))
-    painter.setFont(QFont("Segoe UI", max(10, int(size * 0.42))))
-    painter.drawText(fallback.rect(), Qt.AlignmentFlag.AlignCenter, "■")
+    _draw_vinyl_placeholder(painter, QRectF(0, 0, size, size))
     painter.end()
     return fallback
 
 
-def extract_cover_pixmap(file_path: str, size: int = 44) -> QPixmap:
+def extract_cover_pixmap(file_path: str, size: int = 44, album_peers: Optional[List[str]] = None) -> QPixmap:
     sig = _file_sig(file_path)
     key = (sig[0], sig[1], sig[2], int(size))
     hit, cached = _lru_get(_COVER_PM_LRU, key)
     if hit and cached is not None and not cached.isNull():
         return cached
-    pm = make_cover_pixmap(extract_cover_bytes(file_path), size)
-    _lru_put(_COVER_PM_LRU, key, pm, limit=_LRU_LIMIT)
+    raw = _extract_cover_bytes_with_album_fallback(file_path, album_peers=album_peers)
+    pm = make_cover_pixmap(raw, size)
+    if raw:
+        _lru_put(_COVER_PM_LRU, key, pm, limit=_LRU_LIMIT)
     return pm
 
 
@@ -2707,8 +2829,7 @@ def decode_audio_mono(file_path: str, target_sr: int = 44100, max_seconds: int =
             "-f", "s16le",
             "pipe:1",
         ]
-        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_silent_subprocess_kwargs())
         if proc.returncode == 0 and len(proc.stdout) > 4096:
             samples = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
             return samples, target_sr
@@ -3255,9 +3376,54 @@ def invert_cut_ranges(total_sec: float, cut_ranges: List[Tuple[float, float]]) -
     return keep
 
 
+_DISC_SUFFIX_RE = re.compile(
+    r"\s*(?:[\(\[\{]\s*(?:disc|disk|cd|диск)\s*(?:\d+|one|two|three|four|i{1,3}|iv)\s*[\)\]\}]"
+    r"|(?:[-–—,:]+\s*)?(?:disc|disk|cd|диск)\s*(?:\d+|one|two|three|four)\b)\s*$",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_disc_suffix(album: str) -> str:
+    """Убирает суффиксы Disc 1 / Disk 2 / CD1 / Disc One / (CD 2) с конца названия альбома."""
+    raw = (album or "").strip()
+    if not raw:
+        return ""
+    cleaned = raw
+    for _ in range(2):
+        nxt = _DISC_SUFFIX_RE.sub("", cleaned).strip(" -–—,:()[]")
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned or raw
+
+
+def _extract_disc_number(album: str) -> int:
+    raw = (album or "").strip()
+    m = _DISC_SUFFIX_RE.search(raw)
+    if not m:
+        return 1
+    seg = m.group(0).lower()
+    m_num = re.search(r"\d+", seg)
+    if m_num:
+        return max(1, int(m_num.group(0)))
+    word_map = {"one": 1, "two": 2, "three": 3, "four": 4, "iii": 3, "ii": 2, "iv": 4, "i": 1}
+    for w, n in word_map.items():
+        if re.search(rf"\b{w}\b", seg):
+            return n
+    return 1
+
+
+def _track_sort_key(t: "TrackMeta") -> Tuple[int, int, str]:
+    disc_n = _extract_disc_number(t.album)
+    tn_raw = str(t.track_number or "").split("/")[0].strip()
+    m_tr = re.search(r"\d+", tn_raw)
+    tr_n = int(m_tr.group(0)) if m_tr else 9999
+    return (disc_n, tr_n, (t.title or "").lower())
+
+
 def make_album_key(artist: str, album: str) -> str:
-    a = (artist or "Неизвестный исполнитель").strip().lower()
-    al = (album or "").strip().lower()
+    a = _split_primary_artist(artist or "Неизвестный исполнитель").strip().lower()
+    al = _strip_disc_suffix(album or "").strip().lower()
     return f"{a}||{al}"
 
 
@@ -3584,7 +3750,7 @@ def export_cut_audio(
                 "-ss", f"{a:.4f}", "-to", f"{b:.4f}",
                 "-i", src_path, "-c", "copy", part,
             ]
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_no_window_flags())
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_silent_subprocess_kwargs())
             if res.returncode != 0 or not os.path.exists(part):
                 raise RuntimeError(res.stderr.decode("utf-8", errors="ignore") or "Ошибка ffmpeg -c copy")
             parts.append(part)
@@ -3600,7 +3766,7 @@ def export_cut_audio(
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", list_txt, "-c", "copy", out_path,
             ]
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_no_window_flags())
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_silent_subprocess_kwargs())
             if res.returncode != 0:
                 raise RuntimeError(res.stderr.decode("utf-8", errors="ignore") or "Ошибка склейки ffmpeg")
         copy_tags_and_cover(src_path, out_path)
@@ -4439,29 +4605,35 @@ class DirectCutPanel(QWidget):
     def _start_preview(self, mode: str = "all") -> None:
         if not self.current_meta:
             return
-        if self._preview_playing and self._preview_mode == mode:
+        # Если сейчас играет тот же режим или нажата кнопка «■ Стоп» — реально останавливаем звук и возвращаем курсор на Begin
+        if self._preview_playing and (self._preview_mode == mode or getattr(self, "_preview_trigger_btn", "") == mode):
+            ring_reset_sec = self.wave.sel_start if (getattr(self.wave, "ringtone_locked", False) and self.wave.selections) else -1.0
             self.stop_preview()
+            if ring_reset_sec >= 0.0:
+                self.wave.playhead_sec = ring_reset_sec
+                self.wave.update()
             return
         if callable(self._on_preview_started):
             try:
                 self._on_preview_started()
             except Exception:
                 pass
-        self._preview_mode = mode
+        self._preview_trigger_btn = mode
         ringtone_active = getattr(self.wave, "ringtone_locked", False) and bool(self.wave.selections)
         if (mode == "selection" and self.wave.selections) or (mode == "all" and ringtone_active):
             src_a = self.wave._map_edited_to_source(self.wave.sel_start)
             src_b = self.wave._map_edited_to_source(self.wave.sel_end)
-            if mode == "all" and ringtone_active:
-                self._preview_mode = "selection"
+            self._preview_mode = "selection" if mode == "selection" else "ringtone_loop"
         else:
             src_a = self.keep_ranges[0][0] if self.keep_ranges else 0.0
             src_b = self.keep_ranges[-1][1] if self.keep_ranges else self.total_dur
+            self._preview_mode = mode
         if src_b - src_a < 0.05:
             src_a = self.keep_ranges[0][0] if self.keep_ranges else 0.0
             src_b = self.keep_ranges[-1][1] if self.keep_ranges else self.total_dur
+        self._preview_start_ms = int(max(0.0, src_a) * 1000)
         self._preview_end_ms = int(src_b * 1000)
-        start_ms = int(max(0.0, src_a) * 1000)
+        start_ms = self._preview_start_ms
         src_path = self.current_meta.path
         if self._preview_source_path != src_path or not self.preview_player.source().isValid():
             self._preview_source_path = src_path
@@ -4546,6 +4718,11 @@ class DirectCutPanel(QWidget):
         if not self._preview_playing or self._pending_preview_start_ms is not None:
             return
         if pos_ms >= self._preview_end_ms and self._preview_end_ms > 0:
+            if self._preview_mode == "ringtone_loop" and getattr(self.wave, "ringtone_locked", False):
+                loop_ms = int(getattr(self, "_preview_start_ms", 0) or 0)
+                self.preview_player.setPosition(loop_ms)
+                self.preview_player.play()
+                return
             self.stop_preview()
             return
         src_t = pos_ms / 1000.0
@@ -6740,8 +6917,8 @@ class PiPCoverWindow(QDialog):
             self.mini_thumb.setText("")
         else:
             self.cover_lbl.set_pixmap(None)
-            self.mini_thumb.setPixmap(QPixmap())
-            self.mini_thumb.setText("■")
+            self.mini_thumb.setPixmap(make_cover_pixmap(None, 44))
+            self.mini_thumb.setText("")
 
     def sync_from_host(self) -> None:
         h = self.host
@@ -6756,8 +6933,15 @@ class PiPCoverWindow(QDialog):
         p = h.current_playing_path
         if p != getattr(self, "_cover_path", ""):
             self._cover_path = p
-            hd_pm = extract_cover_pixmap(p, 800) if p else None
-            self._cover_pm = hd_pm if (hd_pm and not hd_pm.isNull()) else (h.cover_cache.get(p) if p else None)
+            if p and meta:
+                _ak_p = make_album_key(meta.album_artist or meta.artist, meta.album)
+                _peers_p = [t.path for t in h.tracks if make_album_key(t.album_artist or t.artist, t.album) == _ak_p]
+                hd_pm = extract_cover_pixmap(p, 800, album_peers=_peers_p)
+            elif p:
+                hd_pm = extract_cover_pixmap(p, 800)
+            else:
+                hd_pm = None
+            self._cover_pm = hd_pm if (hd_pm and not hd_pm.isNull()) else None
         self._update_cover_pixmap()
         playing = h.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         self.play_btn.set_kind("pause" if playing else "play")
@@ -7365,7 +7549,7 @@ class _CollageTileWidget(QLabel):
             sc = self._pm.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
             p.drawPixmap(0, 0, sc.copy(max(0, (sc.width() - w) // 2), max(0, (sc.height() - h) // 2), w, h))
         else:
-            p.fillRect(0, 0, w, h, QColor("#182235"))
+            _draw_vinyl_placeholder(p, QRectF(0, 0, w, h))
             p.setPen(QColor("#64748B"))
             p.setFont(QFont("Segoe UI", max(12, w // 4)))
             p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, "■")
@@ -9178,9 +9362,19 @@ class DopamineSpekWindow(QMainWindow):
         czl.setContentsMargins(0, 0, 0, 0)
         czl.setSpacing(6)
 
-        ctrl = QHBoxLayout()
-        ctrl.setSpacing(8)
-        ctrl.addStretch(1)
+        ctrl_grid = QGridLayout()
+        ctrl_grid.setContentsMargins(0, 0, 0, 0)
+        ctrl_grid.setHorizontalSpacing(8)
+        ctrl_grid.setColumnStretch(0, 1)
+        ctrl_grid.setColumnStretch(1, 0)
+        ctrl_grid.setColumnStretch(2, 1)
+        left_btns_lay = QHBoxLayout()
+        left_btns_lay.setContentsMargins(0, 0, 0, 0)
+        left_btns_lay.setSpacing(8)
+        left_btns_lay.addStretch(1)
+        right_btns_lay = QHBoxLayout()
+        right_btns_lay.setContentsMargins(0, 0, 0, 0)
+        right_btns_lay.setSpacing(8)
         self.yt_ctrl_btn = QPushButton()
         self.yt_ctrl_btn.setFixedSize(28, 22)
         self.yt_ctrl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -9218,13 +9412,19 @@ class DopamineSpekWindow(QMainWindow):
         self.play_btn.clicked.connect(self._toggle_play)
         self.next_btn.clicked.connect(self._next_track)
         self.shuf_btn.clicked.connect(self._toggle_shuffle)
-        ctrl.addWidget(self.rating_btn)
-        ctrl.addSpacing(4)
-        # Строго по эталону: ★ | Выкл. повтор | Повтор | Назад | Play/Pause | Вперёд | 1 кнопка порядка (Shuffle <-> ↓)
-        for b in [self.repeat_off_btn, self.repeat_btn, self.prev_btn, self.play_btn, self.next_btn, self.shuf_btn]:
-            ctrl.addWidget(b)
-        ctrl.addStretch(1)
-        czl.addLayout(ctrl)
+        # Строго по эталону с математической центровкой Play/Pause над серединой seek bar:
+        # [★ | Выкл. повтор | Повтор | Назад]  [Play/Pause]  [Вперёд | 1 кнопка порядка (Shuffle <-> ↓)]
+        left_btns_lay.addWidget(self.rating_btn)
+        left_btns_lay.addSpacing(2)
+        for b in [self.repeat_off_btn, self.repeat_btn, self.prev_btn]:
+            left_btns_lay.addWidget(b)
+        ctrl_grid.addLayout(left_btns_lay, 0, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        ctrl_grid.addWidget(self.play_btn, 0, 1, Qt.AlignmentFlag.AlignCenter)
+        for b in [self.next_btn, self.shuf_btn]:
+            right_btns_lay.addWidget(b)
+        right_btns_lay.addStretch(1)
+        ctrl_grid.addLayout(right_btns_lay, 0, 2, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        czl.addLayout(ctrl_grid)
 
         seek_row = QHBoxLayout()
         seek_row.setSpacing(10)
@@ -11375,12 +11575,15 @@ class DopamineSpekWindow(QMainWindow):
         if getattr(self, "pip_window", None) is not None and self.pip_window.isVisible():
             self.pip_window.sync_from_host()
         self._set_now_labels(meta.title, meta.artist)
-        pix = self.cover_cache.get(meta.path) or extract_cover_pixmap(meta.path, 46)
+        _ak_cur = make_album_key(meta.album_artist or meta.artist, meta.album)
+        _peers_cur = [t.path for t in self.tracks if make_album_key(t.album_artist or t.artist, t.album) == _ak_cur]
+        pix = extract_cover_pixmap(meta.path, 96, album_peers=_peers_cur)
+        self.cover_cache[meta.path] = pix
         self.now_cover.setPixmap(
-            pix.scaled(46, 46, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            make_square_rounded_pixmap(pix, 48, 8.0)
         )
         if hasattr(self, "rp_cover"):
-            big_pm = self.cover_cache.get(meta.path) or extract_cover_pixmap(meta.path, 168)
+            big_pm = extract_cover_pixmap(meta.path, 240, album_peers=_peers_cur)
             self.rp_cover.setPixmap(big_pm.scaled(168, 168, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
             self.rp_info_lbl.setText(
                 f"<b>{meta.title}</b><br>{meta.artist}<br>{meta.album or '—'}<br><br>"
@@ -12736,8 +12939,16 @@ class DopamineSpekWindow(QMainWindow):
         container.setUpdatesEnabled(False)
         try:
             self._clear_layout(trl)
+            _sel_map = getattr(self, "_artist_selected_track_by_album", None)
+            if not isinstance(_sel_map, dict):
+                _sel_map = {}
+                self._artist_selected_track_by_album = _sel_map
+            _cur_alb_key = make_album_key(active_tracks[0].album_artist or active_tracks[0].artist, active_tracks[0].album) if active_tracks else ""
+            if _cur_alb_key and self.current_playing_path and any(x.path == self.current_playing_path for x in active_tracks):
+                _sel_map[_cur_alb_key] = self.current_playing_path
+            _remembered_path = _sel_map.get(_cur_alb_key, "")
             for i, m in enumerate(active_tracks):
-                is_cur = (m.path == self.current_playing_path)
+                is_cur = (m.path == self.current_playing_path) or (bool(_remembered_path) and m.path == _remembered_path and not self.current_playing_path)
                 is_skip = self._is_track_skipped(m.path)
                 r = _TrackRowFrame(m.path)
                 r.setFrameShape(QFrame.Shape.NoFrame)
@@ -12806,7 +13017,11 @@ class DopamineSpekWindow(QMainWindow):
                 rl.addWidget(tl, 1)
                 rl.addWidget(skip_btn, 0)
                 rl.addWidget(dl, 0)
-                r.clicked.connect(lambda mm=m, _aq=list(active_tracks): (setattr(self, "_active_album_queue", _aq), self._play_track(mm, "album")))
+                r.clicked.connect(lambda mm=m, _aq=list(active_tracks), _ak=_cur_alb_key: (
+                    getattr(self, "_artist_selected_track_by_album", {}).update({_ak: mm.path}) if _ak else None,
+                    setattr(self, "_active_album_queue", _aq),
+                    self._play_track(mm, "album"),
+                ))
                 r.contextRequested.connect(lambda gpos, mm=m: self._show_track_context_menu(mm, gpos))
                 trl.addWidget(r)
         finally:
@@ -12847,7 +13062,7 @@ class DopamineSpekWindow(QMainWindow):
         _ak, active_tracks = groups[idx]
         lbl = getattr(self, "_artist_mid_title_lbl", None)
         if lbl is not None and active_tracks:
-            lbl.setText(active_tracks[0].album or "Без альбома")
+            lbl.setText(_strip_disc_suffix(active_tracks[0].album or "Без альбома") or "Без альбома")
         self._fill_artist_track_rows(active_tracks)
 
     def _refresh_artist_panel(self, animate_coverflow: bool = False) -> None:
@@ -12866,7 +13081,9 @@ class DopamineSpekWindow(QMainWindow):
         for t in atr:
             k = make_album_key(t.album_artist or t.artist, t.album)
             alb_map.setdefault(k, []).append(t)
-        alb_list = sorted(alb_map.items(), key=lambda kv: (kv[1][0].album or "").lower())
+        for _k in alb_map:
+            alb_map[_k] = sorted(alb_map[_k], key=_track_sort_key)
+        alb_list = sorted(alb_map.items(), key=lambda kv: _strip_disc_suffix(kv[1][0].album or "").lower())
         self._artist_album_groups = alb_list
         self._artist_albums_map = {
             (al_tr[0].album or "Без альбома"): al_tr
@@ -13074,13 +13291,13 @@ class DopamineSpekWindow(QMainWindow):
         self._artist_carousel = carousel
         self._artist_prev_album_idx = sel_idx
 
-        alb_title_mid = QLabel(active_tracks[0].album or "Без альбома")
-        alb_title_mid.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+        alb_title_mid = QLabel(_strip_disc_suffix(active_tracks[0].album or "Без альбома") or "Без альбома")
+        alb_title_mid.setAlignment(Qt.AlignmentFlag.AlignCenter)
         alb_title_mid.setWordWrap(True)
         alb_title_mid.setMinimumWidth(0)
         alb_title_mid.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        alb_title_mid.setStyleSheet("color: #F8FAFC; font-size: 14.5px; font-weight: 700; border: none; background: transparent; padding: 0 12px;")
-        mcl.addWidget(alb_title_mid, 0, Qt.AlignmentFlag.AlignHCenter)
+        alb_title_mid.setStyleSheet("color: #F8FAFC; font-size: 14.5px; font-weight: 700; border: none; background: transparent; padding: 2px 8px;")
+        mcl.addWidget(alb_title_mid)
         self._artist_mid_title_lbl = alb_title_mid
 
         self._artist_tracks_container = QWidget(mid_card)
@@ -13297,7 +13514,7 @@ class DopamineSpekWindow(QMainWindow):
             akey = aname.lower()
             if akey not in artist_display:
                 artist_display[akey] = aname
-            alb = (t.album or "Без альбома").strip()
+            alb = _strip_disc_suffix(t.album or "Без альбома") or "Без альбома"
             by_artist_key.setdefault(akey, {}).setdefault(alb, []).append(t)
         by_artist: Dict[str, Dict[str, List[TrackMeta]]] = {
             artist_display[ak]: albs for ak, albs in by_artist_key.items()
@@ -13310,6 +13527,7 @@ class DopamineSpekWindow(QMainWindow):
             tot_heard = 0
             next_unheard: Optional[TrackMeta] = None
             for alb_name, trs in sorted(alb_map.items(), key=lambda kv: kv[0].lower()):
+                trs = sorted(trs, key=_track_sort_key)
                 active_trs = [t for t in trs if not self._is_track_skipped(t.path)]
                 a_heard = 0
                 for t in active_trs:
