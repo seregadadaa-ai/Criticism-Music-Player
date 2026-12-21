@@ -174,6 +174,7 @@ def get_app_dir() -> Path:
 DATA_FILE = get_app_dir() / "library_data.json"
 PROGRESS_FILE = get_app_dir() / "listening_progress.json"
 LIBRARY_CACHE_FILE = get_app_dir() / "library_cache.json"
+LYRICS_CACHE_FILE = get_app_dir() / "lyrics_cache.json"
 
 
 def _normalize_genre(raw: str, _album: str = "") -> str:
@@ -954,45 +955,109 @@ def _is_deezer_placeholder(url: str) -> bool:
 
 
 def _extract_dominant_colors(pm: Optional[QPixmap]) -> Tuple[QColor, QColor, QColor]:
-    """Извлекает 3 мягких доминирующих цвета из фото/обложки для градиента шапки исполнителя."""
-    fallback = (QColor(30, 58, 138), QColor(19, 28, 46), QColor(11, 17, 30))
+    """Извлекает 3 насыщенных мягких доминирующих цвета из фото/обложки для градиента шапки исполнителя."""
+    fallback = (QColor(46, 78, 138), QColor(24, 42, 76), QColor(11, 17, 30))
     if not pm or pm.isNull():
         return fallback
     try:
-        img = pm.scaled(16, 16, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation).toImage()
-        buckets: Dict[Tuple[int, int, int], List[int]] = {}
+        img = pm.scaled(24, 24, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation).toImage()
+        buckets: Dict[Tuple[int, int, int], List[float]] = {}
+        total_sat = 0.0
+        total_cnt = 0
         for y in range(img.height()):
             for x in range(img.width()):
                 c = img.pixelColor(x, y)
                 r, g, b = c.red(), c.green(), c.blue()
                 lum = 0.299 * r + 0.587 * g + 0.114 * b
-                if lum < 18 or lum > 235:
+                if lum < 22 or lum > 238:
                     continue
-                key = (r // 32, g // 32, b // 32)
+                mx = max(r, g, b)
+                mn = min(r, g, b)
+                sat = (mx - mn) / float(mx) if mx > 0 else 0.0
+                total_sat += sat
+                total_cnt += 1
+                # Повышаем вес цветных пикселей, чтобы акцент фото задавал живой оттенок баннера
+                w = 1.0 + sat * 4.5
+                key = (r // 28, g // 28, b // 28)
                 acc = buckets.get(key)
                 if acc is None:
-                    buckets[key] = [r, g, b, 1]
+                    buckets[key] = [r * w, g * w, b * w, w]
                 else:
-                    acc[0] += r
-                    acc[1] += g
-                    acc[2] += b
-                    acc[3] += 1
+                    acc[0] += r * w
+                    acc[1] += g * w
+                    acc[2] += b * w
+                    acc[3] += w
         if not buckets:
             return fallback
+        avg_sat = (total_sat / max(1, total_cnt)) if total_cnt else 0.0
+        # Для ч/б портретов (например Dave Brubeck) даём благородный сине-стальной атмосферный градиент вместо серого фона
+        if avg_sat < 0.11:
+            return (QColor(52, 82, 132), QColor(28, 45, 78), QColor(11, 17, 30))
         ranked = sorted(buckets.values(), key=lambda a: a[3], reverse=True)
-        def _tone(acc: List[int], dim: float) -> QColor:
-            cnt = max(1, acc[3])
-            return QColor(
-                max(11, min(145, int(acc[0] / cnt * dim))),
-                max(17, min(155, int(acc[1] / cnt * dim))),
-                max(30, min(185, int(acc[2] / cnt * dim))),
-            )
-        c1 = _tone(ranked[0], 0.62)
-        c2 = _tone(ranked[1], 0.45) if len(ranked) > 1 else QColor(19, 28, 46)
+
+        def _tone(acc: List[float], dim: float, sat_boost: float = 1.18) -> QColor:
+            wt = max(1e-4, acc[3])
+            cr = acc[0] / wt
+            cg = acc[1] / wt
+            cb = acc[2] / wt
+            qc = QColor(int(max(0, min(255, cr))), int(max(0, min(255, cg))), int(max(0, min(255, cb))))
+            h, s, v, _a = qc.getHsvF()
+            if s >= 0:
+                s = min(0.72, max(0.24, s * sat_boost))
+            v = min(0.68, max(0.26, (v if v >= 0 else 0.4) * dim))
+            out = QColor.fromHsvF(h if h >= 0 else 0.6, s, v)
+            return out
+
+        c1 = _tone(ranked[0], 0.96, 1.24)
+        c2 = _tone(ranked[1], 0.72, 1.12) if len(ranked) > 1 else _tone(ranked[0], 0.62, 1.05)
         c3 = QColor(11, 17, 30)
         return (c1, c2, c3)
     except Exception:
         return fallback
+
+
+class _ArtistHeroFrame(QFrame):
+    """Верхняя шапка-баннер исполнителя с прямой отрисовкой градиента через QPainter (без сброса QSS)."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._c1 = QColor(46, 78, 138)
+        self._c2 = QColor(24, 42, 76)
+        self._c3 = QColor(11, 17, 30)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+
+    def set_gradient_colors(self, c1: QColor, c2: QColor, c3: QColor) -> None:
+        self._c1 = QColor(c1)
+        self._c2 = QColor(c2)
+        self._c3 = QColor(c3)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 14.0, 14.0)
+        p.setClipPath(path)
+
+        # Диагональный цветной градиент по всей ширине баннера
+        grad_h = QLinearGradient(0, 0, rect.width(), rect.height() * 0.65)
+        grad_h.setColorAt(0.0, self._c1)
+        grad_h.setColorAt(0.52, self._c2)
+        grad_h.setColorAt(1.0, self._c3)
+        p.fillRect(rect, grad_h)
+
+        # Мягкий переход снизу в тёмный фон интерфейса #0B111E
+        fade_v = QLinearGradient(0, 0, 0, rect.height())
+        fade_v.setColorAt(0.0, QColor(11, 17, 30, 18))
+        fade_v.setColorAt(0.58, QColor(11, 17, 30, 72))
+        fade_v.setColorAt(1.0, QColor(11, 17, 30, 215))
+        p.fillRect(rect, fade_v)
+
+        p.setClipping(False)
+        p.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
+        p.drawRoundedRect(rect, 14.0, 14.0)
+        p.end()
 
 
 def _is_bad_wiki_image(url: str) -> bool:
@@ -1475,10 +1540,15 @@ class ToggleSwitch(QCheckBox):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         checked = self.isChecked()
         pill_rect = QRectF(1, (self.height() - 22) / 2.0, 44, 22)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#3B82F6") if checked else QColor("#272B35"))
+        if checked:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#3B82F6"))
+        else:
+            p.setPen(QPen(QColor("#475569"), 1.0))
+            p.setBrush(QColor("#1F2937"))
         p.drawRoundedRect(pill_rect, 11, 11)
         knob_x = pill_rect.right() - 19 if checked else pill_rect.left() + 3
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#FFFFFF"))
         p.drawEllipse(QRectF(knob_x, pill_rect.top() + 3, 16, 16))
         p.end()
@@ -1506,6 +1576,670 @@ def make_blurred_bg_pixmap(pm: Optional[QPixmap], w: int, h: int) -> Optional[QP
     p.fillRect(out.rect(), QColor(11, 14, 20, 178))
     p.end()
     return out
+
+
+_LYRICS_LANG_OPTIONS: List[Tuple[str, str]] = [
+    ("ru", "Русский"),
+    ("en", "English"),
+    ("uk", "Українська"),
+    ("de", "Deutsch"),
+    ("fr", "Français"),
+    ("es", "Español"),
+    ("ja", "日本語"),
+]
+
+_LRC_TS_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]")
+
+
+def _parse_lrc_lines(raw_text: str) -> Tuple[List[Tuple[float, str]], bool]:
+    """Парсит LRC-текст в список (секунды, строка). Если таймингов нет — возвращает (строки, False)."""
+    if not raw_text or not raw_text.strip():
+        return [], False
+    timed: List[Tuple[float, str]] = []
+    plain: List[str] = []
+    for raw_ln in raw_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        matches = list(_LRC_TS_RE.finditer(ln))
+        if matches:
+            text_part = _LRC_TS_RE.sub("", ln).strip()
+            if not text_part:
+                continue
+            for m in matches:
+                mm = int(m.group(1))
+                ss = int(m.group(2))
+                frac_s = m.group(3) or "0"
+                frac = int(frac_s) / (10.0 ** len(frac_s)) if frac_s else 0.0
+                timed.append((mm * 60.0 + ss + frac, text_part))
+        else:
+            # Пропускаем мета-теги LRC вида [ar:...], [ti:...], [al:...]
+            if re.match(r"^\[[a-zA-Z]{2,}:[^\]]*\]$", ln):
+                continue
+            plain.append(ln)
+    if timed:
+        timed.sort(key=lambda x: x[0])
+        return timed, True
+    return [(0.0, s) for s in plain], False
+
+
+def _read_local_or_embedded_lyrics(audio_path: str) -> Tuple[str, bool]:
+    """Читает текст трека из соседнего .lrc файла или встроенных тегов (USLT / SYLT / lyrics / ©lyr)."""
+    if not audio_path:
+        return "", False
+    try:
+        lrc_path = Path(audio_path).with_suffix(".lrc")
+        if lrc_path.is_file():
+            txt = lrc_path.read_text(encoding="utf-8", errors="replace").strip()
+            if txt:
+                _lines, has_ts = _parse_lrc_lines(txt)
+                return txt, has_ts
+    except Exception:
+        pass
+    if mutagen is not None and os.path.isfile(audio_path):
+        try:
+            af = mutagen.File(audio_path)
+            if af is not None and getattr(af, "tags", None) is not None:
+                tags = af.tags
+                # ID3 (MP3): USLT
+                if hasattr(tags, "getall"):
+                    for fr in tags.getall("USLT"):
+                        val = str(getattr(fr, "text", "") or "").strip()
+                        if val:
+                            _lines, has_ts = _parse_lrc_lines(val)
+                            return val, has_ts
+                # MP4 / M4A: \xa9lyr
+                if "\xa9lyr" in tags:
+                    raw_v = tags["\xa9lyr"]
+                    val = str(raw_v[0] if isinstance(raw_v, list) and raw_v else raw_v).strip()
+                    if val:
+                        _lines, has_ts = _parse_lrc_lines(val)
+                        return val, has_ts
+                # FLAC / OGG / Opus
+                for key in ("lyrics", "LYRICS", "unsyncedlyrics", "UNSYNCEDLYRICS"):
+                    if key in tags:
+                        raw_v = tags[key]
+                        val = str(raw_v[0] if isinstance(raw_v, list) and raw_v else raw_v).strip()
+                        if val:
+                            _lines, has_ts = _parse_lrc_lines(val)
+                            return val, has_ts
+        except Exception:
+            pass
+    return "", False
+
+
+def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec: float = 0.0) -> Tuple[str, bool]:
+    """Ищет синхронизированный текст трека через LRCLIB API (syncedLyrics -> plainLyrics)."""
+    a = (artist or "").strip()
+    t = (title or "").strip()
+    if not t:
+        return "", False
+    headers = {"User-Agent": "DopamineSpekPlayer/1.0 (https://lrclib.net)"}
+    try:
+        params = {"track_name": t}
+        if a and not a.lower().startswith("неизвестный"):
+            params["artist_name"] = a
+        if album and not album.lower().startswith("без альбома"):
+            params["album_name"] = album
+        if duration_sec and duration_sec > 5:
+            params["duration"] = str(int(round(duration_sec)))
+        url = "https://lrclib.net/api/get?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(obj, dict):
+            s_lyr = str(obj.get("syncedLyrics") or "").strip()
+            if s_lyr:
+                return s_lyr, True
+            p_lyr = str(obj.get("plainLyrics") or "").strip()
+            if p_lyr:
+                return p_lyr, False
+    except Exception:
+        pass
+    try:
+        q = f"{a} {t}".strip() if (a and not a.lower().startswith("неизвестный")) else t
+        url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q})
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            items = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(items, list) and items:
+            best_synced = next((x for x in items if isinstance(x, dict) and str(x.get("syncedLyrics") or "").strip()), None)
+            if best_synced:
+                return str(best_synced["syncedLyrics"]).strip(), True
+            best_plain = next((x for x in items if isinstance(x, dict) and str(x.get("plainLyrics") or "").strip()), None)
+            if best_plain:
+                return str(best_plain["plainLyrics"]).strip(), False
+    except Exception:
+        pass
+    return "", False
+
+
+def _translate_lines_online(lines: List[str], target_lang: str) -> List[str]:
+    """Переводит строки текста на выбранный язык батчами через HTTPS translate.googleapis.com."""
+    if not lines or not target_lang:
+        return []
+    out: List[str] = []
+    chunk: List[str] = []
+    chunk_len = 0
+    chunks: List[List[str]] = []
+    for ln in lines:
+        s = (ln or "").strip() or " "
+        if chunk and chunk_len + len(s) + 1 > 1600:
+            chunks.append(chunk)
+            chunk = []
+            chunk_len = 0
+        chunk.append(s)
+        chunk_len += len(s) + 1
+    if chunk:
+        chunks.append(chunk)
+
+    for ch in chunks:
+        joined = "\n".join(ch)
+        try:
+            url = (
+                "https://translate.googleapis.com/translate_a/single?"
+                + urllib.parse.urlencode({"client": "gtx", "sl": "auto", "tl": target_lang, "dt": "t", "q": joined})
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=7) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            translated_blob = "".join(str(part[0]) for part in (data[0] or []) if isinstance(part, list) and part and part[0] is not None)
+            parts = translated_blob.split("\n")
+            if len(parts) == len(ch):
+                out.extend(p.strip() for p in parts)
+            else:
+                padded = [p.strip() for p in parts[:len(ch)]]
+                while len(padded) < len(ch):
+                    padded.append("")
+                out.extend(padded)
+        except Exception:
+            out.extend([""] * len(ch))
+    return out
+
+
+class _LyricsSignals(QObject):
+    lyricsReady = pyqtSignal(str, str, bool)       # (track_path, raw_text, is_synced)
+    translationReady = pyqtSignal(str, str, list)  # (track_path, lang_code, translated_lines)
+
+
+class _LyricLineWidget(QFrame):
+    """Кликабельная строка текста песни (оригинал + опциональный перевод под ней)."""
+    seekClicked = pyqtSignal(float)
+
+    def __init__(self, ts_sec: float, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.ts_sec = float(ts_sec)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("background: transparent; border: none;")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(3)
+        self.orig_lbl = QLabel("", self)
+        self.orig_lbl.setWordWrap(True)
+        self.orig_lbl.setStyleSheet("background: transparent; border: none;")
+        self.trans_lbl = QLabel("", self)
+        self.trans_lbl.setWordWrap(True)
+        self.trans_lbl.setStyleSheet("background: transparent; border: none;")
+        self.trans_lbl.hide()
+        lay.addWidget(self.orig_lbl)
+        lay.addWidget(self.trans_lbl)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.seekClicked.emit(self.ts_sec)
+        super().mousePressEvent(event)
+
+
+class LyricsOverlayWidget(QFrame):
+    """Двухколоночный режим синхронизированного текста (обложка + плеер слева, караоке-текст справа на размытом фоне)."""
+
+    def __init__(
+        self,
+        host: "DopamineSpekWindow",
+        compact: bool = False,
+        on_close=None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.host = host
+        self._compact = bool(compact)
+        self._on_close = on_close
+        self._bg_cover_path = ""
+        self._bg_pixmap: Optional[QPixmap] = None
+        self._cover_pm: Optional[QPixmap] = None
+        self._dom_c1 = QColor(42, 68, 120)
+        self._dom_c2 = QColor(18, 28, 48)
+        self._line_widgets: List[_LyricLineWidget] = []
+        self._parsed_lines: List[Tuple[float, str]] = []
+        self._is_synced = False
+        self._active_idx = -1
+        self._last_render_sig = None
+        self._scroll_anim: Optional[QPropertyAnimation] = None
+        self._radius = 14.0 if self._compact else 0.0
+
+        self.setObjectName("LyricsOverlayRoot")
+        self.setStyleSheet("#LyricsOverlayRoot { background: transparent; border: none; }")
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(24 if self._compact else 44, 20 if self._compact else 28, 24 if self._compact else 44, 20 if self._compact else 28)
+        outer.setSpacing(28 if self._compact else 52)
+
+        # ---- Левая колонка: крупная обложка + название + прогресс + кнопки ----
+        left_col = QWidget(self)
+        left_col.setStyleSheet("background: transparent; border: none;")
+        cov_sz = 232 if self._compact else 310
+        left_col.setFixedWidth(cov_sz + 32)
+        ll = QVBoxLayout(left_col)
+        ll.setContentsMargins(12, 0, 12, 0)
+        ll.setSpacing(12)
+        ll.addStretch(1)
+
+        self.cov_lbl = QLabel(left_col)
+        self.cov_lbl.setFixedSize(cov_sz, cov_sz)
+        self.cov_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cov_lbl.setStyleSheet("background: rgba(15,23,42,0.55); border-radius: 16px; border: none;")
+        ll.addWidget(self.cov_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        ll.addSpacing(4)
+        self.title_lbl = QLabel("Выберите трек", left_col)
+        self.title_lbl.setWordWrap(False)
+        self.title_lbl.setStyleSheet(
+            f"color: #FFFFFF; font-size: {'17px' if self._compact else '21px'}; font-weight: 700; background: transparent; border: none;"
+        )
+        self.sub_lbl = QLabel("", left_col)
+        self.sub_lbl.setWordWrap(False)
+        self.sub_lbl.setStyleSheet(
+            f"color: rgba(255,255,255,0.68); font-size: {'12.5px' if self._compact else '14px'}; font-weight: 500; background: transparent; border: none;"
+        )
+        ll.addWidget(self.title_lbl)
+        ll.addWidget(self.sub_lbl)
+
+        self.seek_bar = _AppleMiniProgressBar()
+        self.seek_bar.seekRequested.connect(self._on_seek)
+        ll.addWidget(self.seek_bar)
+
+        t_row = QHBoxLayout()
+        t_row.setContentsMargins(0, 0, 0, 0)
+        self.elapsed_lbl = QLabel("0:00", left_col)
+        self.elapsed_lbl.setStyleSheet("color: rgba(255,255,255,0.60); font-family: Consolas, monospace; font-size: 11px; background: transparent; border: none;")
+        self.total_lbl = QLabel("0:00", left_col)
+        self.total_lbl.setStyleSheet("color: rgba(255,255,255,0.60); font-family: Consolas, monospace; font-size: 11px; background: transparent; border: none;")
+        t_row.addWidget(self.elapsed_lbl)
+        t_row.addStretch(1)
+        t_row.addWidget(self.total_lbl)
+        ll.addLayout(t_row)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(18)
+        ctrl_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.prev_btn = TransportIconButton("prev", 32, parent=left_col)
+        self.play_btn = TransportIconButton("play", 44, parent=left_col)
+        self.next_btn = TransportIconButton("next", 32, parent=left_col)
+        self.prev_btn.clicked.connect(host._prev_track)
+        self.play_btn.clicked.connect(host._toggle_play)
+        self.next_btn.clicked.connect(lambda: host._next_track(False))
+        ctrl_row.addWidget(self.prev_btn)
+        ctrl_row.addWidget(self.play_btn)
+        ctrl_row.addWidget(self.next_btn)
+        ll.addLayout(ctrl_row)
+        ll.addStretch(1)
+        outer.addWidget(left_col, 0)
+
+        # ---- Правая колонка: панель режимов языка + крупный синхронизированный текст ----
+        right_col = QWidget(self)
+        right_col.setStyleSheet("background: transparent; border: none;")
+        rl = QVBoxLayout(right_col)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(14)
+
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(6)
+        self.mode_btns: Dict[str, QPushButton] = {}
+        for m_key, m_lbl in [("original", "Оригинал"), ("translation", "Перевод"), ("dual", "Два языка")]:
+            b = QPushButton(m_lbl, right_col)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFixedHeight(28)
+            b.clicked.connect(lambda _=False, mk=m_key: self._on_mode_clicked(mk))
+            self.mode_btns[m_key] = b
+            top_bar.addWidget(b, 0)
+
+        self.lang_combo = DarkDropdown()
+        for code, lbl in _LYRICS_LANG_OPTIONS:
+            self.lang_combo.addItem(lbl, code)
+        self.lang_combo.setFixedWidth(116)
+        self.lang_combo.setFixedHeight(28)
+        self.lang_combo.currentIndexChanged.connect(self._on_lang_changed)
+        top_bar.addWidget(self.lang_combo, 0)
+
+        top_bar.addStretch(1)
+
+        self.fetch_btn = QPushButton("Найти", right_col)
+        self.fetch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fetch_btn.setFixedHeight(28)
+        self.fetch_btn.setToolTip("Найти синхронизированный текст трека (LRCLIB)")
+        self.fetch_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.10); color: #F1F5F9; border: 1px solid rgba(255,255,255,0.14); "
+            "border-radius: 7px; padding: 0 11px; font-size: 11.5px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.20); }"
+        )
+        self.fetch_btn.clicked.connect(lambda: self.host._ensure_lyrics_loaded_for_current(force_online=True))
+        top_bar.addWidget(self.fetch_btn, 0)
+
+        self.edit_btn = QPushButton("Правка", right_col)
+        self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_btn.setFixedHeight(28)
+        self.edit_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); color: #CBD5E1; border: 1px solid rgba(255,255,255,0.12); "
+            "border-radius: 7px; padding: 0 10px; font-size: 11.5px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.18); color: #FFFFFF; }"
+        )
+        self.edit_btn.clicked.connect(self._edit_offline)
+        top_bar.addWidget(self.edit_btn, 0)
+
+        close_btn = QPushButton("×", right_col)
+        close_btn.setFixedSize(28, 28)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setToolTip("Закрыть режим текста")
+        close_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.10); color: #F1F5F9; border: none; "
+            "border-radius: 14px; font-size: 16px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(239,68,68,0.75); color: #FFFFFF; }"
+        )
+        close_btn.clicked.connect(lambda: callable(self._on_close) and self._on_close())
+        top_bar.addWidget(close_btn, 0)
+        rl.addLayout(top_bar)
+
+        self.status_lbl = QLabel("", right_col)
+        self.status_lbl.setStyleSheet("color: rgba(255,255,255,0.62); font-size: 11.5px; background: transparent; border: none;")
+        self.status_lbl.hide()
+        rl.addWidget(self.status_lbl)
+
+        self.scroll = QScrollArea(right_col)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll.setStyleSheet(
+            "QScrollArea { border: none; background: transparent; }"
+            "QScrollBar:vertical { width: 5px; background: transparent; margin: 0; }"
+            "QScrollBar::handle:vertical { background: rgba(255,255,255,0.22); border-radius: 2px; min-height: 24px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        )
+        self.lines_inner = QWidget()
+        self.lines_inner.setStyleSheet("background: transparent;")
+        self.lines_lay = QVBoxLayout(self.lines_inner)
+        self.lines_lay.setContentsMargins(0, 60 if not self._compact else 40, 12, 160 if not self._compact else 110)
+        self.lines_lay.setSpacing(12 if self._compact else 18)
+        self.scroll.setWidget(self.lines_inner)
+        rl.addWidget(self.scroll, 1)
+
+        outer.addWidget(right_col, 1)
+        self._sync_mode_buttons()
+
+    def _sync_mode_buttons(self) -> None:
+        cur_mode = getattr(self.host, "lyrics_display_mode", "original")
+        for k, b in self.mode_btns.items():
+            active = (k == cur_mode)
+            b.setStyleSheet(
+                f"QPushButton {{ background: {'rgba(255,255,255,0.24)' if active else 'rgba(255,255,255,0.08)'}; "
+                f"color: {'#FFFFFF' if active else 'rgba(255,255,255,0.72)'}; "
+                f"border: 1px solid {'rgba(255,255,255,0.34)' if active else 'rgba(255,255,255,0.10)'}; "
+                "border-radius: 7px; padding: 0 11px; font-size: 11.5px; font-weight: 600; }"
+                "QPushButton:hover { background: rgba(255,255,255,0.22); color: #FFFFFF; }"
+            )
+        cur_lang = getattr(self.host, "lyrics_target_lang", "ru")
+        idx = self.lang_combo.findData(cur_lang)
+        if idx >= 0 and self.lang_combo.currentIndex() != idx:
+            self.lang_combo.blockSignals(True)
+            self.lang_combo.setCurrentIndex(idx)
+            self.lang_combo.blockSignals(False)
+
+    def _on_mode_clicked(self, mode_key: str) -> None:
+        self.host.lyrics_display_mode = mode_key
+        self.host._save_state()
+        self._sync_mode_buttons()
+        if mode_key in ("translation", "dual"):
+            self.host._ensure_translation_for_current(user_requested=True)
+        self.refresh_lyrics(force=True)
+        self.host._sync_other_lyrics_views(except_widget=self)
+
+    def _on_lang_changed(self, _idx: int) -> None:
+        code = str(self.lang_combo.currentData() or "ru")
+        if code == getattr(self.host, "lyrics_target_lang", "ru"):
+            return
+        self.host.lyrics_target_lang = code
+        self.host._save_state()
+        if getattr(self.host, "lyrics_display_mode", "original") in ("translation", "dual"):
+            self.host._ensure_translation_for_current(user_requested=True)
+        self.refresh_lyrics(force=True)
+        self.host._sync_other_lyrics_views(except_widget=self)
+
+    def _on_seek(self, val: int) -> None:
+        dur = self.host.player.duration()
+        if dur > 0:
+            self.host._seek_lock_until = time.perf_counter() + 0.14
+            self.host.player.setPosition(int(dur * val / 1000))
+
+    def _on_line_seek(self, ts_sec: float) -> None:
+        if self._is_synced and ts_sec >= 0.0:
+            self.host._seek_lock_until = time.perf_counter() + 0.14
+            self.host.player.setPosition(int(ts_sec * 1000))
+
+    def _edit_offline(self) -> None:
+        p = self.host.current_playing_path
+        if not p:
+            return
+        cur = self.host.lyrics_map.get(p, "")
+        txt, ok = dark_get_multiline(self, "Текст трека (поддерживается формат LRC [mm:ss.xx])", "Текст:", cur)
+        if ok:
+            self.host.lyrics_map[p] = txt
+            self.host._save_state()
+            self.refresh_lyrics(force=True)
+            self.host._sync_other_lyrics_views(except_widget=self)
+
+    def _update_backdrop(self, path: str, meta: Optional[TrackMeta]) -> None:
+        if path == self._bg_cover_path and self._bg_pixmap is not None:
+            return
+        self._bg_cover_path = path
+        if path and meta:
+            ak = make_album_key(meta.album_artist or meta.artist, meta.album)
+            peers = [t.path for t in self.host.tracks if make_album_key(t.album_artist or t.artist, t.album) == ak]
+            pm = extract_cover_pixmap(path, 600, album_peers=peers)
+        elif path:
+            pm = extract_cover_pixmap(path, 600)
+        else:
+            pm = None
+        self._cover_pm = pm if (pm and not pm.isNull()) else None
+        cov_sz = self.cov_lbl.width()
+        if self._cover_pm is not None:
+            self.cov_lbl.setPixmap(make_square_rounded_pixmap(self._cover_pm, cov_sz, 16.0))
+            self._dom_c1, self._dom_c2, _ = _extract_dominant_colors(self._cover_pm)
+            tiny = self._cover_pm.scaled(28, 28, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            self._bg_pixmap = tiny
+        else:
+            self.cov_lbl.setPixmap(QPixmap())
+            self._dom_c1, self._dom_c2 = QColor(42, 68, 120), QColor(18, 28, 48)
+            self._bg_pixmap = None
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        rect = QRectF(self.rect())
+        if self._radius > 0:
+            clip = QPainterPath()
+            clip.addRoundedRect(rect, self._radius, self._radius)
+            p.setClipPath(clip)
+        if self._bg_pixmap is not None and not self._bg_pixmap.isNull():
+            scaled = self._bg_pixmap.scaled(
+                max(1, self.width()),
+                max(1, self.height()),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            sx = max(0, (scaled.width() - self.width()) // 2)
+            sy = max(0, (scaled.height() - self.height()) // 2)
+            p.drawPixmap(0, 0, scaled, sx, sy, self.width(), self.height())
+            ov = QLinearGradient(0, 0, rect.width(), rect.height())
+            c1 = QColor(self._dom_c1); c1.setAlpha(155)
+            c2 = QColor(self._dom_c2); c2.setAlpha(195)
+            ov.setColorAt(0.0, c1)
+            ov.setColorAt(1.0, c2)
+            p.fillRect(rect, ov)
+            p.fillRect(rect, QColor(8, 12, 22, 118))
+        else:
+            grad = QLinearGradient(0, 0, rect.width(), rect.height())
+            grad.setColorAt(0.0, self._dom_c1)
+            grad.setColorAt(0.55, self._dom_c2)
+            grad.setColorAt(1.0, QColor(11, 17, 30))
+            p.fillRect(rect, grad)
+        p.end()
+
+    def set_status(self, txt: str) -> None:
+        if txt:
+            self.status_lbl.setText(txt)
+            self.status_lbl.show()
+        else:
+            self.status_lbl.setText("")
+            self.status_lbl.hide()
+
+    def sync_from_host(self) -> None:
+        h = self.host
+        p = h.current_playing_path or ""
+        meta = next((t for t in h.tracks if t.path == p), None)
+        raw_t = meta.title if meta else (getattr(h, "_raw_now_title", h.now_title.text()) or "Выберите трек")
+        raw_s = (f"{meta.artist} — {meta.album}" if (meta and meta.album) else meta.artist) if meta else (getattr(h, "_raw_now_artist", h.now_artist.text()) or "")
+        self.title_lbl.setText(QFontMetrics(self.title_lbl.font()).elidedText(raw_t, Qt.TextElideMode.ElideRight, max(120, self.title_lbl.width())))
+        self.sub_lbl.setText(QFontMetrics(self.sub_lbl.font()).elidedText(raw_s, Qt.TextElideMode.ElideRight, max(120, self.sub_lbl.width())))
+        self._update_backdrop(p, meta)
+        playing = h.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        self.play_btn.set_kind("pause" if playing else "play")
+        self._sync_mode_buttons()
+        self.update_progress(h.player.position(), h.player.duration())
+        self.refresh_lyrics(force=False)
+
+    def _clear_lines(self) -> None:
+        self._line_widgets.clear()
+        while self.lines_lay.count():
+            it = self.lines_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+
+    def _style_lines(self, active_idx: int) -> None:
+        mode = getattr(self.host, "lyrics_display_mode", "original")
+        base_orig = 19 if self._compact else 25
+        active_orig = 23 if self._compact else 31
+        base_trans = 13 if self._compact else 16
+        active_trans = 15 if self._compact else 18
+        for i, lw in enumerate(self._line_widgets):
+            if i == active_idx:
+                lw.orig_lbl.setStyleSheet(f"color: #FFFFFF; font-size: {active_orig}px; font-weight: 800; background: transparent; border: none;")
+                if mode == "dual":
+                    lw.trans_lbl.setStyleSheet(f"color: rgba(255,255,255,0.88); font-size: {active_trans}px; font-weight: 600; background: transparent; border: none;")
+            else:
+                dist = abs(i - active_idx) if active_idx >= 0 else 2
+                alpha = max(0.24, 0.56 - dist * 0.08)
+                lw.orig_lbl.setStyleSheet(f"color: rgba(255,255,255,{alpha:.2f}); font-size: {base_orig}px; font-weight: 700; background: transparent; border: none;")
+                if mode == "dual":
+                    t_alpha = max(0.18, alpha - 0.08)
+                    lw.trans_lbl.setStyleSheet(f"color: rgba(226,232,240,{t_alpha:.2f}); font-size: {base_trans}px; font-weight: 500; background: transparent; border: none;")
+
+    def _scroll_to_line(self, idx: int) -> None:
+        if not (0 <= idx < len(self._line_widgets)):
+            return
+        w = self._line_widgets[idx]
+        sb = self.scroll.verticalScrollBar()
+        vp_h = max(120, self.scroll.viewport().height())
+        target_y = max(0, min(sb.maximum(), w.y() - int(vp_h * 0.34)))
+        if abs(sb.value() - target_y) < 4:
+            return
+        if self._scroll_anim is not None:
+            self._scroll_anim.stop()
+        anim = QPropertyAnimation(sb, b"value", self)
+        anim.setDuration(280)
+        anim.setStartValue(sb.value())
+        anim.setEndValue(target_y)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._scroll_anim = anim
+        anim.start()
+
+    def refresh_lyrics(self, force: bool = False) -> None:
+        h = self.host
+        p = h.current_playing_path or ""
+        mode = getattr(h, "lyrics_display_mode", "original")
+        lang = getattr(h, "lyrics_target_lang", "ru")
+        raw, is_synced = h._get_lyrics_entry(p)
+        parsed, has_ts = _parse_lrc_lines(raw)
+        is_synced = is_synced or has_ts
+        trans_lines = h._get_cached_translation(p, lang)
+        sig = (p, raw, mode, lang, tuple(trans_lines))
+        if force or sig != self._last_render_sig:
+            self._last_render_sig = sig
+            self._parsed_lines = parsed
+            self._is_synced = is_synced
+            self._active_idx = -1
+            self._clear_lines()
+            if not parsed:
+                auto_on = getattr(h, "auto_lyrics_enabled", False)
+                hint = (
+                    "Текст для этого трека пока не найден.\nНажмите «Найти» для поиска в LRCLIB или «Правка» для ввода вручную."
+                    if auto_on
+                    else "Автопоиск текста выключен в «Настройках» (нулевая нагрузка).\nНажмите «Найти» для разового поиска или «Правка» для ввода вручную."
+                )
+                empty = QLabel(hint, self.lines_inner)
+                empty.setWordWrap(True)
+                empty.setStyleSheet(f"color: rgba(255,255,255,0.68); font-size: {'14px' if self._compact else '17px'}; font-weight: 500; background: transparent; border: none; padding: 12px 4px;")
+                self.lines_lay.addWidget(empty)
+                self.lines_lay.addStretch(1)
+                return
+            for i, (ts_s, orig_txt) in enumerate(parsed):
+                lw = _LyricLineWidget(ts_s, self.lines_inner)
+                tr_txt = trans_lines[i] if i < len(trans_lines) else ""
+                if mode == "translation":
+                    lw.orig_lbl.setText(tr_txt or orig_txt)
+                    lw.trans_lbl.hide()
+                elif mode == "dual":
+                    lw.orig_lbl.setText(orig_txt)
+                    if tr_txt:
+                        lw.trans_lbl.setText(tr_txt)
+                        lw.trans_lbl.show()
+                    else:
+                        lw.trans_lbl.hide()
+                else:
+                    lw.orig_lbl.setText(orig_txt)
+                    lw.trans_lbl.hide()
+                lw.seekClicked.connect(self._on_line_seek)
+                self.lines_lay.addWidget(lw)
+                self._line_widgets.append(lw)
+            self.lines_lay.addStretch(1)
+            self._style_lines(self._active_idx)
+        self.update_progress(h.player.position(), h.player.duration())
+
+    def update_progress(self, pos_ms: int, dur_ms: int) -> None:
+        if dur_ms > 0:
+            self.seek_bar.setValue(int(min(1000, max(0, pos_ms * 1000 / dur_ms))))
+            self.elapsed_lbl.setText(format_time_sec(pos_ms / 1000.0))
+            self.total_lbl.setText(format_time_sec(dur_ms / 1000.0))
+        if not self._parsed_lines or not self._line_widgets:
+            return
+        pos_sec = max(0.0, pos_ms / 1000.0)
+        new_idx = -1
+        if self._is_synced:
+            for i, (ts_s, _tx) in enumerate(self._parsed_lines):
+                if ts_s <= pos_sec + 0.18:
+                    new_idx = i
+                else:
+                    break
+            if new_idx < 0:
+                new_idx = 0
+        elif dur_ms > 0:
+            new_idx = min(len(self._parsed_lines) - 1, int((pos_ms / dur_ms) * len(self._parsed_lines)))
+        if new_idx != self._active_idx:
+            self._active_idx = new_idx
+            self._style_lines(new_idx)
+            self._scroll_to_line(new_idx)
 
 
 class _BlurredAlbumCard(QFrame):
@@ -4277,14 +5011,14 @@ class DirectCutWaveformWidget(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self.setFocus()
             if getattr(self, "ringtone_locked", False) and self.selections:
-                # В режиме рингтона 30 с: ЛКМ — чистая перемотка внутри участка без сдвига рамки выделения
+                # В режиме рингтона 30 с: ЛКМ — плавная перемотка без щелчков (один чистый переход при отпускании мыши)
                 a, b = self.selections[0]
                 target = max(a, min(b, sec))
                 self._drag_mode = "seek_ringtone"
                 self.playhead_sec = target
+                self._ringtone_drag_seek_sec = target
                 self._seek_debounce_timer.stop()
                 self._pending_seek_sec = None
-                self.seekRequested.emit(target)
                 self.update()
                 return
             edge_idx, edge_side = self._hit_edge(x)
@@ -4295,12 +5029,12 @@ class DirectCutWaveformWidget(QWidget):
                 self._emit_sel()
                 self.update()
                 return
-            # ЛКМ — перемотать и сразу слушать с этого тайминга
+            # ЛКМ — плавно двигаем курсор, звук переходит на новую позицию при отпускании (без треска)
             self._drag_mode = "seek"
             self.playhead_sec = sec
+            self._ringtone_drag_seek_sec = sec
             self._seek_debounce_timer.stop()
             self._pending_seek_sec = None
-            self.seekRequested.emit(sec)
             self.update()
 
     def mouseMoveEvent(self, event) -> None:
@@ -4322,12 +5056,12 @@ class DirectCutWaveformWidget(QWidget):
             a, b = self.selections[0]
             target = max(a, min(b, cur))
             self.playhead_sec = target
-            self._schedule_debounced_seek(target)
+            self._ringtone_drag_seek_sec = target
             self.update()
             return
         if self._drag_mode == "seek" and (event.buttons() & Qt.MouseButton.LeftButton):
             self.playhead_sec = cur
-            self._schedule_debounced_seek(cur)
+            self._ringtone_drag_seek_sec = cur
             self.update()
         elif self._drag_mode == "new" and 0 <= self._drag_idx < len(self.selections):
             if getattr(self, "ringtone_locked", False):
@@ -4345,6 +5079,8 @@ class DirectCutWaveformWidget(QWidget):
                 rlen = min(30.0, eff)
                 ns = max(0.0, min(eff - rlen, cur))
                 self.selections[self._drag_idx] = [ns, ns + rlen]
+                self.playhead_sec = ns
+                self._ringtone_drag_seek_sec = ns
             else:
                 end = self.selections[self._drag_idx][1]
                 self.selections[self._drag_idx][0] = max(0.0, min(end, cur))
@@ -4356,6 +5092,8 @@ class DirectCutWaveformWidget(QWidget):
                 rlen = min(30.0, eff)
                 ns = max(0.0, min(eff - rlen, cur - rlen))
                 self.selections[self._drag_idx] = [ns, ns + rlen]
+                self.playhead_sec = ns
+                self._ringtone_drag_seek_sec = ns
             else:
                 start = self.selections[self._drag_idx][0]
                 self.selections[self._drag_idx][1] = max(start, min(self.effective_duration(), cur))
@@ -4370,7 +5108,7 @@ class DirectCutWaveformWidget(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton) and self._drag_mode:
-            if self._drag_mode == "move_ringtone" and self._ringtone_drag_seek_sec is not None:
+            if self._drag_mode in ("move_ringtone", "seek_ringtone", "seek", "left", "right") and self._ringtone_drag_seek_sec is not None:
                 target = self._ringtone_drag_seek_sec
                 self._ringtone_drag_seek_sec = None
                 self._seek_debounce_timer.stop()
@@ -4559,6 +5297,7 @@ class DirectCutPanel(QWidget):
         self._preview_mode = "selection"  # "selection" | "all"
         self._pending_preview_start_ms: Optional[int] = None
         self._preview_source_path: str = ""
+        self._preview_pop_token: int = 0
         self._on_preview_started = None
 
         self._build_ui()
@@ -4901,13 +5640,29 @@ class DirectCutPanel(QWidget):
         if self._preview_source_path != src_path or not self.preview_player.source().isValid():
             self._preview_source_path = src_path
             self._pending_preview_start_ms = start_ms
+            self.preview_audio.setVolume(0.0)
             self.preview_player.setSource(QUrl.fromLocalFile(src_path))
         else:
             self._pending_preview_start_ms = None
-            self.preview_player.setPosition(start_ms)
-            self.preview_player.play()
+            self._silent_preview_seek(start_ms, ensure_playing=True)
         self._preview_playing = True
         self._sync_preview_buttons()
+
+    def _silent_preview_seek(self, pos_ms: int, ensure_playing: bool = True) -> None:
+        """Плавная перемотка DirectCut без щелчков и треска (mute 0.0 -> setPosition -> плавный возврат)."""
+        self._preview_pop_token = getattr(self, "_preview_pop_token", 0) + 1
+        tok = self._preview_pop_token
+        self.preview_audio.setVolume(0.0)
+        self.preview_player.setPosition(max(0, int(pos_ms)))
+        if ensure_playing and self.preview_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            self.preview_player.play()
+        QTimer.singleShot(32, lambda t=tok: self._restore_preview_volume(t))
+
+    def _restore_preview_volume(self, token: int) -> None:
+        if token != getattr(self, "_preview_pop_token", 0):
+            return
+        self.preview_audio.setVolume(0.42)
+        QTimer.singleShot(28, lambda t=token: self.preview_audio.setVolume(0.80) if t == getattr(self, "_preview_pop_token", 0) else None)
 
     def _on_preview_media_status(self, status) -> None:
         if (
@@ -4916,9 +5671,7 @@ class DirectCutPanel(QWidget):
         ):
             pos_ms = self._pending_preview_start_ms
             self._pending_preview_start_ms = None
-            self.preview_player.setPosition(pos_ms)
-            if self._preview_playing:
-                self.preview_player.play()
+            self._silent_preview_seek(pos_ms, ensure_playing=bool(self._preview_playing))
         elif status == QMediaPlayer.MediaStatus.EndOfMedia and self._preview_playing:
             self.stop_preview()
 
@@ -4941,8 +5694,6 @@ class DirectCutPanel(QWidget):
         start_ms = int(src_t * 1000)
         src_path = self.current_meta.path
         now_t = time.perf_counter()
-        last_seek_t = getattr(self, "_last_dc_seek_t", 0.0)
-        was_playing = self._preview_playing
         self._preview_playing = True
         if self._preview_source_path != src_path or not self.preview_player.source().isValid():
             if callable(self._on_preview_started):
@@ -4953,19 +5704,23 @@ class DirectCutPanel(QWidget):
             self._preview_source_path = src_path
             self._pending_preview_start_ms = start_ms
             self._last_dc_seek_t = now_t
+            self.preview_audio.setVolume(0.0)
             self.preview_player.setSource(QUrl.fromLocalFile(src_path))
         else:
             self._pending_preview_start_ms = None
-            # Debounced seek (130 мс) уже отфильтровал дёрганье — применяем позицию точно
+            if (
+                self.preview_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                and abs(int(self.preview_player.position() or 0) - start_ms) < 85
+            ):
+                self._sync_preview_buttons()
+                return
             self._last_dc_seek_t = now_t
-            self.preview_player.setPosition(start_ms)
-            if self.preview_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-                if callable(self._on_preview_started):
-                    try:
-                        self._on_preview_started()
-                    except Exception:
-                        pass
-                self.preview_player.play()
+            if self.preview_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState and callable(self._on_preview_started):
+                try:
+                    self._on_preview_started()
+                except Exception:
+                    pass
+            self._silent_preview_seek(start_ms, ensure_playing=True)
         self._sync_preview_buttons()
 
     def _toggle_play_selection(self) -> None:
@@ -4977,8 +5732,7 @@ class DirectCutPanel(QWidget):
         if pos_ms >= self._preview_end_ms and self._preview_end_ms > 0:
             if self._preview_mode == "ringtone_loop" and getattr(self.wave, "ringtone_locked", False):
                 loop_ms = int(getattr(self, "_preview_start_ms", 0) or 0)
-                self.preview_player.setPosition(loop_ms)
-                self.preview_player.play()
+                self._silent_preview_seek(loop_ms, ensure_playing=True)
                 return
             self.stop_preview()
             return
@@ -6678,9 +7432,9 @@ class PiPCoverWindow(QDialog):
         self.shuf_btn.setToolTip("Случайный порядок (Shuffle) — нажмите для режима по порядку вниз (↓)")
         self.shuf_btn.clicked.connect(self._on_mini_toggle_shuffle)
         self.order_btn = self.shuf_btn
-        self.lyr_btn = _AppleMiniIconBtn("lyrics", 24)
+        self.lyr_btn = _AppleMiniIconBtn("lyrics", 26)
+        self.lyr_btn.setToolTip("Синхронизированный текст песни (Lyrics)")
         self.lyr_btn.clicked.connect(lambda: self.set_mode("cover" if self._mode == "lyrics" else "lyrics"))
-        self.lyr_btn.hide()
         self.que_btn = _AppleMiniIconBtn("queue", 26)
         self.que_btn.clicked.connect(lambda: self.set_mode("cover" if self._mode == "queue" else "queue"))
 
@@ -6688,13 +7442,21 @@ class PiPCoverWindow(QDialog):
             left_mini_btns.addWidget(w_btn, 0, Qt.AlignmentFlag.AlignCenter)
         btn_grid.addLayout(left_mini_btns, 0, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         btn_grid.addWidget(self.play_btn, 0, 1, Qt.AlignmentFlag.AlignCenter)
-        for w_btn in (self.next_btn, self.shuf_btn, self.que_btn):
+        for w_btn in (self.next_btn, self.shuf_btn, self.que_btn, self.lyr_btn):
             right_mini_btns.addWidget(w_btn, 0, Qt.AlignmentFlag.AlignCenter)
         right_mini_btns.addStretch(1)
         btn_grid.addLayout(right_mini_btns, 0, 2, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         cl.addWidget(btn_wrap)
 
         self.card_lay.addWidget(self.ctrl_bar, 0)
+        self.lyrics_overlay_mini = LyricsOverlayWidget(
+            host,
+            compact=True,
+            on_close=lambda: self.set_mode("cover"),
+            parent=self.card,
+        )
+        self.lyrics_overlay_mini.hide()
+        self.card_lay.addWidget(self.lyrics_overlay_mini, 1)
         self.set_mode("cover")
 
     def _on_mini_set_sequential(self) -> None:
@@ -6731,21 +7493,20 @@ class PiPCoverWindow(QDialog):
             return
         elif mode == "lyrics":
             self.cover_frame.hide()
-            self.expanded_panel.show()
-            self.queue_hdr_row.hide()
-            self.lyrics_scroll.show()
-            self.lyrics_edit_btn.show()
-            self.mini_queue_list.hide()
-            self.mini_thumb.show()
-            self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
-            self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
-            self.restore_btn.show()
-            self.ctrl_bar.setStyleSheet("QFrame { background: #131C2E; border: none; border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }")
-            self.setMinimumSize(324, 320)
+            self.expanded_panel.hide()
+            self.ctrl_bar.hide()
+            if hasattr(self, "lyrics_overlay_mini"):
+                self.lyrics_overlay_mini.show()
+                self.lyrics_overlay_mini.sync_from_host()
+            self.setMinimumSize(720, 440)
             self.setMaximumSize(16777215, 16777215)
-            self.resize(336, 520)
-            self._rebuild_lyrics(force=True)
+            self.resize(860, 520)
+            if self.host.auto_lyrics_enabled:
+                self.host._ensure_lyrics_loaded_for_current(force_online=False)
         elif mode == "queue":
+            if hasattr(self, "lyrics_overlay_mini"):
+                self.lyrics_overlay_mini.hide()
+            self.ctrl_bar.show()
             self.cover_frame.hide()
             self.expanded_panel.show()
             self.queue_hdr_row.show()
@@ -6763,6 +7524,9 @@ class PiPCoverWindow(QDialog):
             self.resize(336, 500)
             self._rebuild_queue()
         else:  # "cover"
+            if hasattr(self, "lyrics_overlay_mini"):
+                self.lyrics_overlay_mini.hide()
+            self.ctrl_bar.show()
             self.expanded_panel.hide()
             self.cover_frame.show()
             self.mini_thumb.hide()
@@ -7006,7 +7770,10 @@ class PiPCoverWindow(QDialog):
             self.elapsed_lbl.setText(f"{pos // 60000}:{(pos // 1000) % 60:02d}")
             self.remain_lbl.setText(f"{dur // 60000}:{(dur // 1000) % 60:02d}")
         if self._mode == "lyrics":
-            self._rebuild_lyrics()
+            if hasattr(self, "lyrics_overlay_mini"):
+                self.lyrics_overlay_mini.update_progress(pos, dur)
+            else:
+                self._rebuild_lyrics()
 
     def _rebuild_queue(self) -> None:
         self.mini_queue_list.clear()
@@ -7212,7 +7979,10 @@ class PiPCoverWindow(QDialog):
         if self._mode == "queue":
             self._rebuild_queue()
         elif self._mode == "lyrics":
-            self._rebuild_lyrics()
+            if hasattr(self, "lyrics_overlay_mini"):
+                self.lyrics_overlay_mini.sync_from_host()
+            else:
+                self._rebuild_lyrics()
 
 
 
@@ -9088,6 +9858,16 @@ class DopamineSpekWindow(QMainWindow):
         self.sidebar_filter: str = "all"  # "all" | "recent_added" | "recent_played"
         self.grid_category: str = "tracks"  # "tracks" | "artists" | "albums"
         self.lyrics_map: Dict[str, str] = {}
+        self.auto_lyrics_enabled: bool = False  # По стандарту выключено (нулевая нагрузка)
+        self.lyrics_target_lang: str = "ru"
+        self.lyrics_display_mode: str = "original"  # "original" | "translation" | "dual"
+        self.lyrics_cache: Dict[str, dict] = {}
+        self._lyrics_inflight: set = set()
+        self._trans_inflight: set = set()
+        self._tab_before_lyrics: str = "tracks"
+        self._lyrics_signals = _LyricsSignals(self)
+        self._lyrics_signals.lyricsReady.connect(self._on_lyrics_ready)
+        self._lyrics_signals.translationReady.connect(self._on_translation_ready)
         self.custom_tags: Dict[str, List[str]] = {}
         self.youtube_links: Dict[str, str] = {}
         self.youtube_checked: Dict[str, str] = {}
@@ -9809,8 +10589,10 @@ class DopamineSpekWindow(QMainWindow):
         self.stack.addWidget(self.stats_panel)        # 8
         self.stack.addWidget(self.trash_panel)        # 9
         self.discographies_panel = self._create_discographies_panel()
+        self.lyrics_panel = LyricsOverlayWidget(self, compact=False, on_close=self._close_lyrics_overlay, parent=self)
         self.stack.addWidget(self.artist_panel)       # 10
         self.stack.addWidget(self.discographies_panel)  # 11
+        self.stack.addWidget(self.lyrics_panel)       # 12
         body_row.addWidget(self.stack, 1)
         if hasattr(self, "right_side_panel"):
             body_row.addWidget(self.right_side_panel)
@@ -9972,6 +10754,20 @@ class DopamineSpekWindow(QMainWindow):
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(10)
         rl.addStretch(1)
+
+        self.main_lyrics_btn = QPushButton("Текст")
+        self.main_lyrics_btn.setCheckable(True)
+        self.main_lyrics_btn.setFixedHeight(26)
+        self.main_lyrics_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.main_lyrics_btn.setToolTip("Синхронизированный текст песни (Lyrics / Караоке)")
+        self.main_lyrics_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #9CA3AF; border: 1px solid rgba(255,255,255,0.10); "
+            "border-radius: 6px; padding: 0 10px; font-size: 11.5px; font-weight: 600; }"
+            "QPushButton:hover { color: #FFFFFF; background: rgba(255,255,255,0.08); }"
+            "QPushButton:checked { background: #2563EB; color: #FFFFFF; border: 1px solid #3B82F6; }"
+        )
+        self.main_lyrics_btn.clicked.connect(self._toggle_lyrics_overlay)
+        rl.addWidget(self.main_lyrics_btn)
 
         self.vol_btn = TransportIconButton("volume", 28)
         self.vol_btn.setToolTip("Громкость (нажмите для Mute или крутите колёсико)")
@@ -10485,26 +11281,25 @@ class DopamineSpekWindow(QMainWindow):
             "Собирать внутреннюю статистику прослушиваний",
             lambda c: (setattr(self, "stats_collection_enabled", bool(c)), self._save_state()),
         )
-        self.thr_enabled_checkbox = add_switch_row(
-            stl,
-            "Засчитывать трек в статистику по порогу (по умолчанию включено)",
-            lambda c: (setattr(self, "stats_threshold_enabled", c), self._save_state()),
-        )
         thr_row = QHBoxLayout()
-        thr_row.setSpacing(8)
+        thr_row.setSpacing(10)
         thr_lbl = QLabel("Засчитывать от:")
         thr_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; border: none;")
         self.thr_mode_combo = DarkDropdown()
         self.thr_mode_combo.addItems(["% от трека", "Секунды"])
         self.thr_mode_combo.setMinimumWidth(130)
         self.thr_mode_combo.currentIndexChanged.connect(lambda idx: (setattr(self, "stats_threshold_mode", "seconds" if idx == 1 else "percent"), self._save_state()))
+        self.thr_enabled_checkbox = ToggleSwitch()
+        self.thr_enabled_checkbox.setToolTip("Включить / выключить засчитывание трека по порогу")
+        self.thr_enabled_checkbox.toggled.connect(self._on_thr_switch_toggled)
         self.thr_val_spin = NoWheelSpinBox()
         self.thr_val_spin.setRange(1, 600)
         self.thr_val_spin.setValue(self.stats_threshold_value)
-        self.thr_val_spin.setFixedWidth(92)
+        self.thr_val_spin.setFixedWidth(84)
         self.thr_val_spin.valueChanged.connect(lambda v: (setattr(self, "stats_threshold_value", int(v)), self._save_state()))
         thr_row.addWidget(thr_lbl)
         thr_row.addWidget(self.thr_mode_combo, 1)
+        thr_row.addWidget(self.thr_enabled_checkbox, 0, Qt.AlignmentFlag.AlignVCenter)
         thr_row.addWidget(self.thr_val_spin)
         stl.addLayout(thr_row)
         right_col.addWidget(st_card)
@@ -10565,6 +11360,28 @@ class DopamineSpekWindow(QMainWindow):
             lambda c: (setattr(self, "lastfm_enabled", bool(c)), self._save_state()),
         )
         right_col.addWidget(lfm_card)
+
+        lyr_card, lyrl = make_card("Текст песни (Lyrics / Караоке)")
+        self.auto_lyrics_checkbox = add_switch_row(
+            lyrl,
+            "Автоматически искать и синхронизировать текст трека",
+            lambda c: (setattr(self, "auto_lyrics_enabled", bool(c)), self._save_state()),
+        )
+        lyr_lang_row = QHBoxLayout()
+        lyr_lang_row.setSpacing(8)
+        lyr_lang_lbl = QLabel("Язык перевода по умолчанию:")
+        lyr_lang_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; border: none;")
+        self.lyrics_lang_combo = DarkDropdown()
+        for code, lbl in _LYRICS_LANG_OPTIONS:
+            self.lyrics_lang_combo.addItem(lbl, code)
+        self.lyrics_lang_combo.setMinimumWidth(140)
+        self.lyrics_lang_combo.currentIndexChanged.connect(
+            lambda _i: (setattr(self, "lyrics_target_lang", str(self.lyrics_lang_combo.currentData() or "ru")), self._save_state())
+        )
+        lyr_lang_row.addWidget(lyr_lang_lbl, 1)
+        lyr_lang_row.addWidget(self.lyrics_lang_combo, 0)
+        lyrl.addLayout(lyr_lang_row)
+        right_col.addWidget(lyr_card)
 
         dc_card, dcl = make_card("DirectCut")
         dc_lbl = QLabel("Сохранение по умолчанию")
@@ -11178,9 +11995,23 @@ class DopamineSpekWindow(QMainWindow):
                 self._refresh_discographies_panel()
                 self._disco_dirty = False
                 self._disco_loaded_once = True
+        elif key == "lyrics":
+            self.stack.setCurrentIndex(12)
+            if hasattr(self, "main_lyrics_btn"):
+                self.main_lyrics_btn.blockSignals(True)
+                self.main_lyrics_btn.setChecked(True)
+                self.main_lyrics_btn.blockSignals(False)
+            if hasattr(self, "lyrics_panel"):
+                self.lyrics_panel.sync_from_host()
+                if self.auto_lyrics_enabled:
+                    self._ensure_lyrics_loaded_for_current(force_online=False)
         elif key == "settings":
             self.stack.setCurrentIndex(3)
             self._sync_settings_ui()
+        if key != "lyrics" and hasattr(self, "main_lyrics_btn"):
+            self.main_lyrics_btn.blockSignals(True)
+            self.main_lyrics_btn.setChecked(False)
+            self.main_lyrics_btn.blockSignals(False)
 
     def _set_spek_mode(self, mode: str) -> None:
         self.spectrum_widget.set_mode(mode)
@@ -12521,6 +13352,11 @@ class DopamineSpekWindow(QMainWindow):
             self.mini_player.sync_from_host()
         if self.pip_window and self.pip_window.isVisible():
             self.pip_window.sync_from_host()
+        if self.active_tab == "lyrics" and hasattr(self, "lyrics_panel"):
+            self.lyrics_panel.sync_from_host()
+        # Автопоиск синхронизированного текста (СТРОГО только если тумблер включён в Настройках!)
+        if getattr(self, "auto_lyrics_enabled", False):
+            self._ensure_lyrics_loaded_for_current(force_online=False)
         # Автосинхронизация Coverflow на странице исполнителя при смене трека (без пересборки всей страницы!)
         if self.active_tab == "artist":
             cur_art = (getattr(self, "selected_artist_name", "") or "").strip().lower()
@@ -12800,12 +13636,8 @@ class DopamineSpekWindow(QMainWindow):
                 try:
                     grad_src = b_pm if b_pm is not None else pm
                     c1, c2, c3 = _extract_dominant_colors(grad_src)
-                    hero_f.setStyleSheet(
-                        f"QFrame#ArtistHeroFrame {{ "
-                        f"background: qlineargradient(x1:0, y1:0, x2:1, y2:0.25, "
-                        f"stop:0 {c1.name()}, stop:0.45 {c2.name()}, stop:1 {c3.name()}); "
-                        f"border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; }}"
-                    )
+                    if hasattr(hero_f, "set_gradient_colors"):
+                        hero_f.set_gradient_colors(c1, c2, c3)
                     banner_lbl = getattr(self, "_artist_hero_banner_lbl", None)
                     if banner_lbl is not None and b_pm is not None:
                         hw = max(400, hero_f.width())
@@ -13257,10 +14089,21 @@ class DopamineSpekWindow(QMainWindow):
             ("stats_collect_checkbox", getattr(self, "stats_collection_enabled", True)),
             ("thr_enabled_checkbox", self.stats_threshold_enabled),
             ("lastfm_enabled_checkbox", getattr(self, "lastfm_enabled", False)),
+            ("auto_lyrics_checkbox", getattr(self, "auto_lyrics_enabled", False)),
         ]:
             cb = getattr(self, attr, None)
             if cb is not None:
                 cb.blockSignals(True); cb.setChecked(bool(val)); cb.blockSignals(False)
+        if hasattr(self, "lyrics_lang_combo"):
+            li = self.lyrics_lang_combo.findData(getattr(self, "lyrics_target_lang", "ru"))
+            if li >= 0:
+                self.lyrics_lang_combo.blockSignals(True)
+                self.lyrics_lang_combo.setCurrentIndex(li)
+                self.lyrics_lang_combo.blockSignals(False)
+        if hasattr(self, "thr_mode_combo"):
+            self.thr_mode_combo.setEnabled(bool(self.stats_threshold_enabled))
+        if hasattr(self, "thr_val_spin"):
+            self.thr_val_spin.setEnabled(bool(self.stats_threshold_enabled))
         if hasattr(self, "lastfm_user_edit"):
             self.lastfm_user_edit.setText(self.lastfm_username or "")
         if hasattr(self, "lastfm_key_edit"):
@@ -13294,6 +14137,14 @@ class DopamineSpekWindow(QMainWindow):
             self.thr_val_spin.blockSignals(True)
             self.thr_val_spin.setValue(int(self.stats_threshold_value))
             self.thr_val_spin.blockSignals(False)
+
+    def _on_thr_switch_toggled(self, checked: bool) -> None:
+        self.stats_threshold_enabled = bool(checked)
+        if hasattr(self, "thr_mode_combo"):
+            self.thr_mode_combo.setEnabled(bool(checked))
+        if hasattr(self, "thr_val_spin"):
+            self.thr_val_spin.setEnabled(bool(checked))
+        self._save_state()
 
     def _apply_settings_clicked(self) -> None:
         if hasattr(self, "spek_enabled_checkbox"):
@@ -13337,6 +14188,10 @@ class DopamineSpekWindow(QMainWindow):
             self.lastfm_api_key = self.lastfm_key_edit.text().strip()
         if hasattr(self, "lastfm_secret_edit"):
             self.lastfm_api_secret = self.lastfm_secret_edit.text().strip()
+        if hasattr(self, "auto_lyrics_checkbox"):
+            self.auto_lyrics_enabled = bool(self.auto_lyrics_checkbox.isChecked())
+        if hasattr(self, "lyrics_lang_combo"):
+            self.lyrics_target_lang = str(self.lyrics_lang_combo.currentData() or "ru")
         if hasattr(self, "thr_mode_combo"):
             self.stats_threshold_mode = "seconds" if self.thr_mode_combo.currentIndex() == 1 else "percent"
         if hasattr(self, "thr_val_spin"):
@@ -13357,6 +14212,173 @@ class DopamineSpekWindow(QMainWindow):
         if hasattr(self, "settings_apply_status"):
             self.settings_apply_status.setText("Настройки применены")
             QTimer.singleShot(2600, lambda: hasattr(self, "settings_apply_status") and self.settings_apply_status.setText(""))
+
+    def _load_lyrics_cache(self) -> None:
+        if not LYRICS_CACHE_FILE.exists():
+            return
+        try:
+            raw = json.loads(LYRICS_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self.lyrics_cache = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+        except Exception:
+            pass
+
+    def _save_lyrics_cache_atomic(self) -> None:
+        try:
+            data = json.dumps(self.lyrics_cache, ensure_ascii=False, indent=2)
+            LYRICS_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = LYRICS_CACHE_FILE.with_suffix(".json.tmp")
+            tmp.write_text(data, encoding="utf-8")
+            os.replace(str(tmp), str(LYRICS_CACHE_FILE))
+        except Exception:
+            pass
+
+    def _get_lyrics_entry(self, track_path: str) -> Tuple[str, bool]:
+        if not track_path:
+            return "", False
+        manual = (self.lyrics_map.get(track_path, "") or "").strip()
+        if manual:
+            _lines, has_ts = _parse_lrc_lines(manual)
+            return manual, has_ts
+        cached = self.lyrics_cache.get(track_path)
+        if isinstance(cached, dict) and str(cached.get("raw") or "").strip():
+            return str(cached["raw"]), bool(cached.get("synced", False))
+        local_raw, local_sync = _read_local_or_embedded_lyrics(track_path)
+        if local_raw:
+            self.lyrics_cache[track_path] = {"raw": local_raw, "synced": local_sync, "trans": {}}
+            return local_raw, local_sync
+        return "", False
+
+    def _get_cached_translation(self, track_path: str, lang_code: str) -> List[str]:
+        cached = self.lyrics_cache.get(track_path)
+        if isinstance(cached, dict):
+            tr_map = cached.get("trans")
+            if isinstance(tr_map, dict) and isinstance(tr_map.get(lang_code), list):
+                return [str(x) for x in tr_map[lang_code]]
+        return []
+
+    def _sync_other_lyrics_views(self, except_widget=None) -> None:
+        if hasattr(self, "lyrics_panel") and self.lyrics_panel is not except_widget and self.active_tab == "lyrics":
+            self.lyrics_panel.refresh_lyrics(force=True)
+        pip = getattr(self, "pip_window", None)
+        if pip is not None and pip.isVisible() and getattr(pip, "_mode", "") == "lyrics":
+            ov = getattr(pip, "lyrics_overlay_mini", None)
+            if ov is not None and ov is not except_widget:
+                ov.refresh_lyrics(force=True)
+
+    def _set_lyrics_status_all(self, txt: str) -> None:
+        if hasattr(self, "lyrics_panel"):
+            self.lyrics_panel.set_status(txt)
+        pip = getattr(self, "pip_window", None)
+        if pip is not None and hasattr(pip, "lyrics_overlay_mini"):
+            pip.lyrics_overlay_mini.set_status(txt)
+
+    def _toggle_lyrics_overlay(self) -> None:
+        if self.active_tab == "lyrics":
+            self._close_lyrics_overlay()
+        else:
+            self._tab_before_lyrics = self.active_tab if self.active_tab != "lyrics" else "tracks"
+            self._switch_view("lyrics")
+
+    def _close_lyrics_overlay(self) -> None:
+        target = getattr(self, "_tab_before_lyrics", "tracks") or "tracks"
+        if target == "lyrics":
+            target = "tracks"
+        self._switch_view(target)
+
+    def _ensure_lyrics_loaded_for_current(self, force_online: bool = False) -> None:
+        p = self.current_playing_path or ""
+        if not p:
+            return
+        meta = next((t for t in self.tracks if t.path == p), None)
+        raw, _is_sync = self._get_lyrics_entry(p)
+        if raw and not force_online:
+            if getattr(self, "lyrics_display_mode", "original") in ("translation", "dual"):
+                self._ensure_translation_for_current(user_requested=False)
+            return
+        # Строгое правило нулевой нагрузки: без force_online и при выключенном тумблере — НИКАКИХ сетевых запросов
+        if not force_online and not getattr(self, "auto_lyrics_enabled", False):
+            return
+        if p in self._lyrics_inflight:
+            return
+        self._lyrics_inflight.add(p)
+        self._set_lyrics_status_all("Поиск синхронизированного текста...")
+        artist = meta.artist if meta else ""
+        title = meta.title if meta else Path(p).stem
+        album = meta.album if meta else ""
+        dur_s = float(meta.duration_sec if meta else 0.0)
+
+        def _worker() -> None:
+            found_raw, found_sync = _fetch_lyrics_online(artist, title, album, dur_s)
+            self._lyrics_signals.lyricsReady.emit(p, found_raw, bool(found_sync))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_lyrics_ready(self, track_path: str, raw_text: str, is_synced: bool) -> None:
+        self._lyrics_inflight.discard(track_path)
+        if raw_text:
+            entry = self.lyrics_cache.get(track_path)
+            if not isinstance(entry, dict):
+                entry = {"raw": raw_text, "synced": bool(is_synced), "trans": {}}
+            else:
+                entry["raw"] = raw_text
+                entry["synced"] = bool(is_synced)
+            self.lyrics_cache[track_path] = entry
+            threading.Thread(target=self._save_lyrics_cache_atomic, daemon=True).start()
+            self._set_lyrics_status_all("")
+            if track_path == self.current_playing_path:
+                self._sync_other_lyrics_views()
+                if getattr(self, "lyrics_display_mode", "original") in ("translation", "dual"):
+                    self._ensure_translation_for_current(user_requested=False)
+        else:
+            if track_path == self.current_playing_path:
+                self._set_lyrics_status_all("Текст не найден в LRCLIB. Можно вставить вручную через «Правка».")
+                QTimer.singleShot(3500, lambda: self._set_lyrics_status_all(""))
+
+    def _ensure_translation_for_current(self, user_requested: bool = False) -> None:
+        p = self.current_playing_path or ""
+        if not p:
+            return
+        if not user_requested and not getattr(self, "auto_lyrics_enabled", False):
+            return
+        lang = getattr(self, "lyrics_target_lang", "ru")
+        if self._get_cached_translation(p, lang):
+            return
+        raw, _is_sync = self._get_lyrics_entry(p)
+        parsed, _has_ts = _parse_lrc_lines(raw)
+        if not parsed:
+            return
+        key = (p, lang)
+        if key in self._trans_inflight:
+            return
+        self._trans_inflight.add(key)
+        self._set_lyrics_status_all(f"Перевод текста ({lang.upper()})...")
+        src_lines = [tx for _ts, tx in parsed]
+
+        def _worker() -> None:
+            tr_lines = _translate_lines_online(src_lines, lang)
+            self._lyrics_signals.translationReady.emit(p, lang, tr_lines)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_translation_ready(self, track_path: str, lang_code: str, tr_lines: list) -> None:
+        self._trans_inflight.discard((track_path, lang_code))
+        if tr_lines and any(str(x).strip() for x in tr_lines):
+            entry = self.lyrics_cache.get(track_path)
+            if not isinstance(entry, dict):
+                entry = {"raw": "", "synced": False, "trans": {}}
+            if not isinstance(entry.get("trans"), dict):
+                entry["trans"] = {}
+            entry["trans"][lang_code] = [str(x) for x in tr_lines]
+            self.lyrics_cache[track_path] = entry
+            threading.Thread(target=self._save_lyrics_cache_atomic, daemon=True).start()
+            if track_path == self.current_playing_path:
+                self._set_lyrics_status_all("")
+                self._sync_other_lyrics_views()
+        else:
+            if track_path == self.current_playing_path:
+                self._set_lyrics_status_all("Не удалось получить перевод")
+                QTimer.singleShot(3000, lambda: self._set_lyrics_status_all(""))
 
     def _lastfm_connect_clicked(self) -> None:
         user = self.lastfm_user_edit.text().strip() if hasattr(self, "lastfm_user_edit") else ""
@@ -14356,20 +15378,15 @@ class DopamineSpekWindow(QMainWindow):
         hrs, mins = int(tot_sec // 3600), int((tot_sec % 3600) // 60)
         dur_txt = f"{hrs}ч {mins}м" if hrs > 0 else f"{mins} мин"
 
-        # Чистая шапка с баннером / доминирующим градиентом (обновляется на месте при загрузке фото)
-        hero = QFrame()
+        # Чистая шапка с баннером / доминирующим градиентом (QPainter + обновление на месте при загрузке фото)
+        hero = _ArtistHeroFrame()
         hero.setObjectName("ArtistHeroFrame")
         hero.setFrameShape(QFrame.Shape.NoFrame)
         hero.setFixedHeight(196)
         self._artist_hero_frame = hero
         hero_src = online_banner if (online_banner and not online_banner.isNull()) else (online_photo if (online_photo and not online_photo.isNull()) else cover_fallback)
         c1, c2, c3 = _extract_dominant_colors(hero_src)
-        hero.setStyleSheet(
-            f"QFrame#ArtistHeroFrame {{ "
-            f"background: qlineargradient(x1:0, y1:0, x2:1, y2:0.25, "
-            f"stop:0 {c1.name()}, stop:0.45 {c2.name()}, stop:1 {c3.name()}); "
-            f"border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; }}"
-        )
+        hero.set_gradient_colors(c1, c2, c3)
 
         hero_banner_lbl = QLabel(hero)
         hero_banner_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -14384,7 +15401,7 @@ class DopamineSpekWindow(QMainWindow):
         hero_scrim = QLabel(hero)
         hero_scrim.setStyleSheet(
             "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-            "stop:0 rgba(11,17,30,45), stop:0.55 rgba(11,17,30,115), stop:1 rgba(11,17,30,225)); "
+            "stop:0 rgba(11,17,30,18), stop:0.60 rgba(11,17,30,78), stop:1 rgba(11,17,30,210)); "
             "border-radius: 14px; border: none;"
         )
         hero_scrim.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -15484,6 +16501,8 @@ class DopamineSpekWindow(QMainWindow):
             self.time_total_lbl.setText(t_tot)
         if self.mini_player and self.mini_player.isVisible():
             self.mini_player.time_lbl.setText(txt)
+        if self.active_tab == "lyrics" and hasattr(self, "lyrics_panel"):
+            self.lyrics_panel.update_progress(pos, dur)
 
     def _on_dur_changed(self, dur: int) -> None:
         t_cur = format_time_sec(self.player.position() / 1000.0)
@@ -15571,6 +16590,10 @@ class DopamineSpekWindow(QMainWindow):
             self.mini_player.play_btn.set_kind("pause" if playing else "play")
         if self.pip_window and self.pip_window.isVisible():
             self.pip_window.play_btn.set_kind("pause" if playing else "play")
+            if hasattr(self.pip_window, "lyrics_overlay_mini") and self.pip_window.lyrics_overlay_mini.isVisible():
+                self.pip_window.lyrics_overlay_mini.play_btn.set_kind("pause" if playing else "play")
+        if hasattr(self, "lyrics_panel") and self.active_tab == "lyrics":
+            self.lyrics_panel.play_btn.set_kind("pause" if playing else "play")
         self.spectrum_widget.set_playing(playing)
         if self.active_tab == "artist":
             self._sync_artist_eq_widgets()
@@ -15658,6 +16681,9 @@ class DopamineSpekWindow(QMainWindow):
             "is_muted": bool(self.is_muted),
             "sidebar_collapsed": self.sidebar_collapsed,
             "lyrics_map": self.lyrics_map,
+            "auto_lyrics_enabled": getattr(self, "auto_lyrics_enabled", False),
+            "lyrics_target_lang": getattr(self, "lyrics_target_lang", "ru"),
+            "lyrics_display_mode": getattr(self, "lyrics_display_mode", "original"),
             "custom_tags": self.custom_tags,
             "youtube_links": self.youtube_links,
             "youtube_checked": self.youtube_checked,
@@ -15858,6 +16884,11 @@ class DopamineSpekWindow(QMainWindow):
             self.vol_btn.set_kind("mute" if self.is_muted else "volume")
             self._apply_output_volume()
             self.lyrics_map = {str(k): str(v) for k, v in raw.get("lyrics_map", {}).items()} if isinstance(raw.get("lyrics_map"), dict) else {}
+            self.auto_lyrics_enabled = bool(raw.get("auto_lyrics_enabled", False))
+            self.lyrics_target_lang = str(raw.get("lyrics_target_lang", "ru") or "ru")
+            lm_disp = str(raw.get("lyrics_display_mode", "original") or "original")
+            self.lyrics_display_mode = lm_disp if lm_disp in ("original", "translation", "dual") else "original"
+            self._load_lyrics_cache()
             if raw.get("sidebar_collapsed") and not self.sidebar_collapsed:
                 self.sidebar_collapsed = True
                 if hasattr(self, "sidebar"):
