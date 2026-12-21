@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -172,6 +173,7 @@ def get_app_dir() -> Path:
 
 DATA_FILE = get_app_dir() / "library_data.json"
 PROGRESS_FILE = get_app_dir() / "listening_progress.json"
+LIBRARY_CACHE_FILE = get_app_dir() / "library_cache.json"
 
 
 def _normalize_genre(raw: str, _album: str = "") -> str:
@@ -183,6 +185,170 @@ def _normalize_genre(raw: str, _album: str = "") -> str:
     if any(tok in low_g for tok in ("soundtrack", "soundrack", "саундтрек")):
         return "Саундтрек"
     return g
+
+
+def _classify_release_type(
+    album_name: str,
+    folder_path: str = "",
+    track_count: int = 0,
+    in_extras_folder: bool = False,
+) -> Tuple[str, str]:
+    """Определяет тип релиза ('LIVE' | 'ИНСТРУМЕНТАЛ' | 'EP' | 'СИНГЛ' | 'АЛЬБОМ') и группу ('main' | 'extra')."""
+    combined = f"{album_name or ''} {os.path.basename(folder_path or '')}".lower()
+    if re.search(r"\b(live|concert|in concert|unplugged|tour|festival)\b|лайв|концерт", combined):
+        return ("LIVE", "extra")
+    if re.search(r"\b(instrumental|instrumentals|score|orchestral|karaoke)\b|инструментал|минус", combined):
+        return ("ИНСТРУМЕНТАЛ", "extra")
+    if in_extras_folder:
+        return ("ИНСТРУМЕНТАЛ", "extra")
+    if re.search(r"\(ep\)|\bep\b|мини-альбом", combined):
+        return ("EP", "main")
+    if re.search(r"\bsingle\b|сингл", combined) or (0 < track_count <= 3):
+        return ("СИНГЛ", "main")
+    return ("АЛЬБОМ", "main")
+
+
+def _release_badge_style(rel_type: str) -> Tuple[str, str]:
+    """Возвращает (fg_hex, bg_hex) для бейджа типа релиза в тёмной теме."""
+    return {
+        "LIVE": ("#FCD34D", "rgba(245,158,11,0.16)"),
+        "ИНСТРУМЕНТАЛ": ("#C4B5FD", "rgba(139,92,246,0.16)"),
+        "EP": ("#67E8F9", "rgba(6,182,212,0.16)"),
+        "СИНГЛ": ("#93C5FD", "rgba(59,130,246,0.16)"),
+        "АЛЬБОМ": ("#CBD5E1", "rgba(148,163,184,0.14)"),
+    }.get(rel_type, ("#CBD5E1", "rgba(148,163,184,0.14)"))
+
+
+def _lastfm_sign(params: Dict[str, str], api_secret: str) -> str:
+    """Формирует MD5 api_sig для Last.fm Web Services API."""
+    sig_raw = "".join(f"{k}{params[k]}" for k in sorted(params.keys()) if k not in ("format", "callback"))
+    sig_raw += api_secret or ""
+    return hashlib.md5(sig_raw.encode("utf-8")).hexdigest()
+
+
+def _lastfm_post(params: Dict[str, str], api_secret: str, timeout: int = 6) -> Tuple[bool, dict, str]:
+    """Выполняет подписанный HTTPS POST к https://ws.audioscrobbler.com/2.0/."""
+    try:
+        signed = dict(params)
+        signed["api_sig"] = _lastfm_sign(signed, api_secret)
+        signed["format"] = "json"
+        data = urllib.parse.urlencode(signed).encode("utf-8")
+        req = urllib.request.Request(
+            "https://ws.audioscrobbler.com/2.0/",
+            data=data,
+            headers={"User-Agent": "DopamineSpekPlayer/1.0", "Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and obj.get("error"):
+            return False, obj, str(obj.get("message") or f"Ошибка Last.fm #{obj.get('error')}")
+        return True, (obj if isinstance(obj, dict) else {}), ""
+    except Exception as exc:
+        return False, {}, str(exc)
+
+
+class _LastFmSignals(QObject):
+    authDone = pyqtSignal(bool, str, str)
+
+
+class AddDiscographyDialog(QDialog):
+    """Тёмный диалог добавления дискографии исполнителя (основная папка + опциональные лайвы/инструменталы)."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Добавить дискографию исполнителя")
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        self.setStyleSheet(
+            "QDialog { background: #0B111E; color: #F1F5F9; }"
+            "QLabel { color: #CBD5E1; font-size: 12.5px; border: none; }"
+            "QLineEdit { background: #131C2E; color: #F8FAFC; border: 1px solid rgba(255,255,255,0.12); "
+            "border-radius: 8px; padding: 7px 10px; font-size: 12.5px; }"
+            "QLineEdit:focus { border: 1px solid #3B82F6; }"
+            "QPushButton { background: #1E293B; color: #E2E8F0; border: 1px solid rgba(255,255,255,0.10); "
+            "border-radius: 8px; padding: 7px 14px; font-size: 12.5px; font-weight: 600; }"
+            "QPushButton:hover { background: #2A3A52; }"
+            "QPushButton#AddDiscoBtn { background: #2563EB; color: #FFFFFF; border: none; }"
+            "QPushButton#AddDiscoBtn:hover { background: #3B82F6; }"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        hdr = QLabel("Укажите папки релизов исполнителя")
+        hdr.setStyleSheet("font-size: 15px; font-weight: 700; color: #FFFFFF; border: none;")
+        lay.addWidget(hdr)
+
+        lbl_main = QLabel("Дискография исполнителя (основные альбомы, EP, синглы)")
+        lay.addWidget(lbl_main)
+        row_main = QHBoxLayout()
+        row_main.setSpacing(8)
+        self.ed_main = QLineEdit(self)
+        self.ed_main.setPlaceholderText("Выберите папку с основной дискографией...")
+        btn_main = QPushButton("Обзор...", self)
+        btn_main.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_main.clicked.connect(lambda: self._pick_dir(self.ed_main, "Дискография исполнителя"))
+        row_main.addWidget(self.ed_main, 1)
+        row_main.addWidget(btn_main, 0)
+        lay.addLayout(row_main)
+
+        lbl_extra = QLabel("Лайвы и инструменталы (необязательно)")
+        lay.addWidget(lbl_extra)
+        row_extra = QHBoxLayout()
+        row_extra.setSpacing(8)
+        self.ed_extra = QLineEdit(self)
+        self.ed_extra.setPlaceholderText("Опциональная папка с лайвами, демо или инструменталами...")
+        btn_extra = QPushButton("Обзор...", self)
+        btn_extra.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_extra.clicked.connect(lambda: self._pick_dir(self.ed_extra, "Лайвы и инструменталы"))
+        row_extra.addWidget(self.ed_extra, 1)
+        row_extra.addWidget(btn_extra, 0)
+        lay.addLayout(row_extra)
+
+        self.err_lbl = QLabel("", self)
+        self.err_lbl.setStyleSheet("color: #F87171; font-size: 11.5px; border: none;")
+        lay.addWidget(self.err_lbl)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btns.addStretch(1)
+        cancel_btn = QPushButton("Отмена", self)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.clicked.connect(self.reject)
+        add_btn = QPushButton("Добавить", self)
+        add_btn.setObjectName("AddDiscoBtn")
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.clicked.connect(self._on_accept)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(add_btn)
+        lay.addLayout(btns)
+
+    def _pick_dir(self, target_edit: QLineEdit, title: str) -> None:
+        folder = QFileDialog.getExistingDirectory(self, title, target_edit.text().strip() or "")
+        if folder:
+            target_edit.setText(os.path.normpath(folder))
+            self.err_lbl.setText("")
+
+    def _on_accept(self) -> None:
+        main_p = self.ed_main.text().strip()
+        extra_p = self.ed_extra.text().strip()
+        if not main_p and not extra_p:
+            self.err_lbl.setText("Укажите хотя бы одну папку.")
+            return
+        if main_p and not os.path.isdir(main_p):
+            self.err_lbl.setText("Основная папка не найдена.")
+            return
+        if extra_p and not os.path.isdir(extra_p):
+            self.err_lbl.setText("Папка «Лайвы и инструменталы» не найдена.")
+            return
+        self.accept()
+
+    def get_folders(self) -> Tuple[str, str]:
+        m = os.path.normpath(self.ed_main.text().strip()) if self.ed_main.text().strip() else ""
+        e = os.path.normpath(self.ed_extra.text().strip()) if self.ed_extra.text().strip() else ""
+        return m, e
 
 
 def _format_int_ru(n: int) -> str:
@@ -853,19 +1019,23 @@ def _fetch_artist_assets_online(artist_name: str) -> Tuple[str, str]:
     portrait_url = ""
     banner_url = ""
 
-    # 1) Deezer Artist API (точное совпадение имени)
-    try:
-        data = _http_json(f"https://api.deezer.com/search/artist?q={q}&limit=10", timeout=4)
-        items = data.get("data", []) if isinstance(data, dict) else []
-        for x in items:
-            nm = str(x.get("name", "")).strip().lower()
-            if nm == low:
-                pic = str(x.get("picture_xl") or x.get("picture_big") or "")
-                if pic and not _is_deezer_placeholder(pic):
-                    portrait_url = pic
-                    break
-    except Exception:
-        pass
+    # Nightwish: Deezer иногда отдаёт обложку сборника 30 Years, поэтому для Nightwish сначала берём TheAudioDB и Wikipedia
+    prefer_audiodb = (low == "nightwish")
+
+    if not prefer_audiodb:
+        # 1) Deezer Artist API (точное совпадение имени)
+        try:
+            data = _http_json(f"https://api.deezer.com/search/artist?q={q}&limit=10", timeout=4)
+            items = data.get("data", []) if isinstance(data, dict) else []
+            for x in items:
+                nm = str(x.get("name", "")).strip().lower()
+                if nm == low:
+                    pic = str(x.get("picture_xl") or x.get("picture_big") or "")
+                    if pic and not _is_deezer_placeholder(pic):
+                        portrait_url = pic
+                        break
+        except Exception:
+            pass
 
     # 2) TheAudioDB API (strArtistThumb + strArtistFanart для широкой шапки)
     try:
@@ -887,7 +1057,7 @@ def _fetch_artist_assets_online(artist_name: str) -> Tuple[str, str]:
     except Exception:
         pass
 
-    # 3) Wikipedia / Wikimedia REST API (fallback портрета)
+    # 3) Wikipedia / Wikimedia REST API (реальный портрет группы / fallback)
     if not portrait_url:
         try:
             slug = urllib.parse.quote(artist_name.strip().replace(" ", "_"))
@@ -900,6 +1070,21 @@ def _fetch_artist_assets_online(artist_name: str) -> Tuple[str, str]:
                 ).strip()
                 if pic and not _is_bad_wiki_image(pic):
                     portrait_url = pic
+        except Exception:
+            pass
+
+    # 4) Fallback Deezer для Nightwish, если TheAudioDB/Wikipedia недоступны
+    if prefer_audiodb and not portrait_url:
+        try:
+            data = _http_json(f"https://api.deezer.com/search/artist?q={q}&limit=10", timeout=4)
+            items = data.get("data", []) if isinstance(data, dict) else []
+            for x in items:
+                nm = str(x.get("name", "")).strip().lower()
+                if nm == low:
+                    pic = str(x.get("picture_xl") or x.get("picture_big") or "")
+                    if pic and not _is_deezer_placeholder(pic):
+                        portrait_url = pic
+                        break
         except Exception:
             pass
 
@@ -917,6 +1102,17 @@ def _download_artist_assets_to_cache(artist_name: str, cache_dir: Path) -> Tuple
         key = _artist_photo_key(name)
         p_out = cache_dir / f"{key}.jpg"
         b_out = cache_dir / f"{key}_banner.jpg"
+        # Одноразовый сброс устаревшего кэша Nightwish (замена обложки сборника на реальный портрет группы)
+        if key == "nightwish":
+            nw_flag = cache_dir / "nightwish_portrait_v2.ok"
+            if not nw_flag.exists():
+                try:
+                    if p_out.exists():
+                        p_out.unlink()
+                    _ARTIST_PHOTO_LRU.pop(key, None)
+                    nw_flag.write_text("ok", encoding="utf-8")
+                except Exception:
+                    pass
         if p_out.exists() and p_out.stat().st_size > 1024:
             portrait_path_str = str(p_out)
         if b_out.exists() and b_out.stat().st_size > 1024:
@@ -1730,6 +1926,55 @@ class TrackMeta:
     size_bytes: int
     duration_sec: float
     composer: str = ""
+    added_time: float = 0.0
+
+
+def _track_meta_to_cache_dict(t: TrackMeta, mtime: float = 0.0) -> dict:
+    return {
+        "path": t.path,
+        "title": t.title,
+        "artist": t.artist,
+        "album": t.album,
+        "album_artist": t.album_artist,
+        "year": t.year,
+        "genre": t.genre,
+        "track_number": t.track_number,
+        "comment": t.comment,
+        "fmt": t.fmt,
+        "bitrate_kbps": int(t.bitrate_kbps or 0),
+        "sample_rate": int(t.sample_rate or 0),
+        "size_bytes": int(t.size_bytes or 0),
+        "duration_sec": float(t.duration_sec or 0.0),
+        "composer": t.composer or "",
+        "added_time": float(t.added_time or 0.0),
+        "mtime": float(mtime or 0.0),
+    }
+
+
+def _track_meta_from_cache_dict(d: dict) -> TrackMeta:
+    p = str(d.get("path", ""))
+    return TrackMeta(
+        path=p,
+        title=str(d.get("title") or Path(p).stem),
+        artist=str(d.get("artist") or "Неизвестный исполнитель"),
+        album=str(d.get("album") or ""),
+        album_artist=str(d.get("album_artist") or ""),
+        year=str(d.get("year") or ""),
+        genre=str(d.get("genre") or ""),
+        track_number=str(d.get("track_number") or ""),
+        comment=str(d.get("comment") or ""),
+        fmt=str(d.get("fmt") or Path(p).suffix.lstrip(".").upper()),
+        bitrate_kbps=int(d.get("bitrate_kbps") or 0),
+        sample_rate=int(d.get("sample_rate") or 0),
+        size_bytes=int(d.get("size_bytes") or 0),
+        duration_sec=float(d.get("duration_sec") or 0.0),
+        composer=str(d.get("composer") or ""),
+        added_time=float(d.get("added_time") or 0.0),
+    )
+
+
+class _LibrarySyncSignals(QObject):
+    synced = pyqtSignal(list)
 
 
 def _first_str(val, default: str = "") -> str:
@@ -1740,7 +1985,8 @@ def _first_str(val, default: str = "") -> str:
     return default
 
 
-_LRU_LIMIT = 1000
+# Ограниченные LRU-кэши обложек и аватаров (400 элементов для быстрого отклика и малого расхода ОЗУ)
+_LRU_LIMIT = 400
 _META_CACHE: "OrderedDict[Tuple[str, int, int], TrackMeta]" = OrderedDict()
 _COVER_BYTES_LRU: "OrderedDict[Tuple[str, int, int], Optional[bytes]]" = OrderedDict()
 _COVER_PM_LRU: "OrderedDict[Tuple[str, int, int, int], QPixmap]" = OrderedDict()
@@ -5835,9 +6081,12 @@ class MiniPlayerWindow(QDialog):
         lay.addLayout(grip_row)
 
     def _on_item_clicked(self, item: QListWidgetItem) -> None:
-        idx = self.queue_list.row(item)
-        if 0 <= idx < len(self.host.queue):
-            self.host._play_track(self.host.queue[idx], "queue")
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if not path:
+            return
+        meta = next((t for t in self.host.queue if t.path == path), None)
+        if meta is not None:
+            self.host._play_track(meta, "queue")
 
     def _sync_order_to_host(self) -> None:
         by_path = {t.path: t for t in self.host.queue}
@@ -6396,6 +6645,8 @@ class PiPCoverWindow(QDialog):
         btn_grid.setColumnStretch(0, 1)
         btn_grid.setColumnStretch(1, 0)
         btn_grid.setColumnStretch(2, 1)
+        btn_grid.setColumnMinimumWidth(0, 128)
+        btn_grid.setColumnMinimumWidth(2, 128)
 
         left_mini_btns = QHBoxLayout()
         left_mini_btns.setContentsMargins(0, 0, 0, 0)
@@ -8248,7 +8499,10 @@ class StatsPanel(QWidget):
                 if ak not in alb_key_map:
                     alb_key_map[ak] = make_album_key((meta.album_artist or meta.artist) if meta else art, alb)
 
-        self.genres_donut.set_data(g_counts.most_common(6))
+        top_genres = g_counts.most_common(6)
+        if "Саундтрек" in g_counts and all(g != "Саундтрек" for g, _ in top_genres):
+            top_genres = top_genres[:5] + [("Саундтрек", g_counts["Саундтрек"])]
+        self.genres_donut.set_data(top_genres)
         self.clock_widget.set_data(hr_counts)
         best_hr = max(range(24), key=lambda x: hr_counts[x]) if any(hr_counts) else -1
         self.busiest_lbl.setText(
@@ -8469,7 +8723,14 @@ class StatsPanel(QWidget):
         hdr = QLabel(f"Активность за {iso_day}  ·  прослушано: {len(plays)}  ·  оценено: {len(ratings)}")
         hdr.setStyleSheet("font-size: 13px; font-weight: 600; color: #F1F5F9; border: none; background: transparent;")
         hdr_row.addWidget(hdr, 1)
-        for fk, flbl in [("all", "Все"), ("tracks", "Треки"), ("albums", "Альбомы"), ("rated", "Оценённые")]:
+        for fk, flbl in [
+            ("all", "Все"),
+            ("tracks", "Треки"),
+            ("albums", "Альбомы"),
+            ("rated", "Оценённые"),
+            ("soundtracks", "Саундтреки"),
+            ("discographies", "Дискографии"),
+        ]:
             fb = QPushButton(flbl)
             fb.setCursor(Qt.CursorShape.PointingHandCursor)
             active = (self._day_filter == fk)
@@ -8679,12 +8940,95 @@ class StatsPanel(QWidget):
                 )
                 shown_any = True
 
+        if flt == "soundtracks":
+            # Строго по тегу genre (Soundtrack / Soundrack / Саундтрек), без угадывания по названию альбома
+            st_rows = []
+            st_total_sec = 0.0
+            try:
+                conn_st = sqlite3.connect(str(self.host._stats_db_path))
+                all_plays_st = conn_st.execute(
+                    "SELECT track_path, title, artist, album, duration FROM play_events ORDER BY played_at DESC LIMIT 2000"
+                ).fetchall()
+                conn_st.close()
+            except Exception:
+                all_plays_st = []
+            st_groups: Dict[str, dict] = {}
+            for tp, ttl, art, alb, dur in all_plays_st:
+                meta_st = by_path.get(tp)
+                if not meta_st or _normalize_genre(meta_st.genre) != "Саундтрек":
+                    continue
+                d_val = float(dur or meta_st.duration_sec or 0.0)
+                st_total_sec += d_val
+                g_entry = st_groups.setdefault(tp, {
+                    "path": tp,
+                    "title": meta_st.title or ttl or os.path.basename(tp),
+                    "artist": meta_st.artist or art or "",
+                    "album": meta_st.album or alb or "Саундтрек",
+                    "plays": 0,
+                    "dur": 0.0,
+                })
+                g_entry["plays"] += 1
+                g_entry["dur"] += d_val
+            st_rows = sorted(st_groups.values(), key=lambda x: x["dur"], reverse=True)
+            mins_st = int(round(st_total_sec / 60.0))
+            st_hdr = QLabel(f"Саундтреки (строго по тегу genre): {len(st_rows)} трек. · общее время: {mins_st // 60} ч {mins_st % 60} мин" if mins_st >= 60 else f"Саундтреки (строго по тегу genre): {len(st_rows)} трек. · общее время: {mins_st} мин")
+            st_hdr.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: 600; border: none; padding: 2px 0;")
+            self.day_detail_lay.addWidget(st_hdr)
+            for sr in st_rows[:30]:
+                add_day_row(
+                    sr["path"],
+                    f"{sr['title']} — {sr['artist']}",
+                    sr["album"],
+                    self.host.track_ratings.get(sr["path"], 0),
+                    sr["dur"],
+                    extra_right=f"{sr['plays']} просл.",
+                )
+                shown_any = True
+
+        if flt == "discographies":
+            prog_all = self.host._compute_discography_progress()
+            completed_discos = [e for e in prog_all if e.get("total", 0) > 0 and e.get("pct", 0.0) >= 99.9]
+            dc_hdr = QLabel(f"Завершено дискографий: {len(completed_discos)} из {len(prog_all)}")
+            dc_hdr.setStyleSheet(
+                f"color: {'#4ADE80' if completed_discos else '#93C5FD'}; font-size: 12.5px; font-weight: 700; border: none; padding: 2px 0;"
+            )
+            self.day_detail_lay.addWidget(dc_hdr)
+            for de in completed_discos:
+                first_tr = de["albums"][0]["tracks"][0] if (de.get("albums") and de["albums"][0].get("tracks")) else None
+                dc_row = QFrame(self.day_detail_box)
+                dc_row.setStyleSheet("QFrame { background: rgba(22,163,74,0.12); border: 1px solid rgba(74,222,128,0.22); border-radius: 8px; }")
+                dc_row.setCursor(Qt.CursorShape.PointingHandCursor)
+                dc_l = QHBoxLayout(dc_row)
+                dc_l.setContentsMargins(12, 8, 12, 8)
+                dc_l.setSpacing(10)
+                dn = QLabel(de["artist"], dc_row)
+                dn.setStyleSheet("color: #F8FAFC; font-size: 13px; font-weight: 700; border: none; background: transparent;")
+                ds = QLabel(f"{de['heard']} / {de['total']} треков (без Skip) · 100%", dc_row)
+                ds.setStyleSheet("color: #4ADE80; font-family: Consolas, monospace; font-size: 11.5px; font-weight: 600; border: none; background: transparent;")
+                dc_l.addWidget(dn, 1)
+                dc_l.addWidget(ds, 0)
+                dc_row.mousePressEvent = lambda ev, _a=de["artist"]: self.host._open_artist_page(_a) if ev.button() == Qt.MouseButton.LeftButton else None
+                self.day_detail_lay.addWidget(dc_row)
+                shown_any = True
+            if not completed_discos and prog_all:
+                in_prog = sorted(prog_all, key=lambda x: x.get("pct", 0.0), reverse=True)[:5]
+                hint_ip = QLabel("В процессе (в зачёт идут только строго 100% без Skip):", self.day_detail_box)
+                hint_ip.setStyleSheet("color: #94A3B8; font-size: 11.5px; border: none; padding-top: 4px;")
+                self.day_detail_lay.addWidget(hint_ip)
+                for ip in in_prog:
+                    ip_l = QLabel(f"{ip['artist']} — {int(round(ip['pct']))}% ({ip['heard']} / {ip['total']})", self.day_detail_box)
+                    ip_l.setStyleSheet("color: #CBD5E1; font-family: Consolas, monospace; font-size: 11.5px; border: none; padding-left: 4px;")
+                    self.day_detail_lay.addWidget(ip_l)
+                    shown_any = True
+
         if not shown_any:
             empty_msgs = {
                 "all": "В этот день записей о прослушиваниях и оценках нет.",
                 "tracks": "В этот день прослушанных треков не было.",
                 "albums": "В этот день прослушанных альбомов не было.",
                 "rated": "В этот день оценок не было.",
+                "soundtracks": "Прослушанных треков с тегом genre = Soundtrack / Саундтрек пока нет.",
+                "discographies": "Папки дискографий не добавлены. Откройте вкладку «ДИСКОГРАФИИ».",
             }
             em = QLabel(empty_msgs.get(flt, "Данных за этот день нет."))
             em.setStyleSheet("color: #94A3B8; font-size: 12px; border: none; padding: 6px 0;")
@@ -8785,7 +9129,17 @@ class DopamineSpekWindow(QMainWindow):
         self._expanded_disco_albums: set = set()
         QThreadPool.globalInstance().setMaxThreadCount(12)
         self.discography_folders: List[str] = []
+        self.discography_extras_folders: List[str] = []
         self.track_tag_ratings: Dict[str, int] = {}
+        self.stats_collection_enabled: bool = True
+        self.lastfm_enabled: bool = False
+        self.lastfm_username: str = ""
+        self.lastfm_api_key: str = ""
+        self.lastfm_api_secret: str = ""
+        self.lastfm_session_key: str = ""
+        self._lastfm_scrobbled_for_path: str = ""
+        self._lastfm_signals = _LastFmSignals(self)
+        self._lastfm_signals.authDone.connect(self._on_lastfm_auth_done)
         self._disco_dirty: bool = True
         self._disco_loaded_once: bool = False
         self._raw_now_title: str = "Выберите трек"
@@ -8810,8 +9164,22 @@ class DopamineSpekWindow(QMainWindow):
         self._artist_row_refs: List[dict] = []
         self._stats_dirty: bool = True
         self._stats_loaded_once: bool = False
+        self._playlists_dirty: bool = True
+        self._ratings_dirty: bool = True
+        self._listenlater_dirty: bool = True
         self._spek_loaded_once: bool = False
         self._dc_loaded_once: bool = False
+        self._pop_guard_token: int = 0
+        self._library_cache_lock = threading.Lock()
+        self._library_sync_signals = _LibrarySyncSignals(self)
+        self._library_sync_signals.synced.connect(self._on_background_library_synced)
+        self._last_played_ts_cache: Dict[str, int] = {}
+        self._last_played_ts_dirty: bool = True
+        self._placeholder_icons: Dict[int, QIcon] = {}
+        self._visible_cover_timer = QTimer(self)
+        self._visible_cover_timer.setSingleShot(True)
+        self._visible_cover_timer.setInterval(40)
+        self._visible_cover_timer.timeout.connect(self._load_visible_table_covers)
         self._last_ui_pos_update: float = 0.0
         self._table_row_by_path: Dict[str, int] = {}
         self._album_card_refs: List[dict] = []
@@ -8912,28 +9280,154 @@ class DopamineSpekWindow(QMainWindow):
         self._folder_watch_timer.timeout.connect(self._poll_tracked_folders)
         self._folder_watch_timer.start()
         QTimer.singleShot(60, self._preload_artist_photos)
-        QTimer.singleShot(100, self._prewarm_tracks_tab)
+        QTimer.singleShot(80, self._prewarm_tracks_tab)
+        QTimer.singleShot(250, self._start_background_library_sync)
 
     def _prewarm_tracks_tab(self) -> None:
-        """Один раз прогревает все 3 представления (Треки, Исполнители, Альбомы) в QStackedWidget для 0 мс переключения."""
+        """Быстро подгружает видимые мини-обложки таблицы без блокирующего чтения 80+ файлов на старте."""
         try:
-            for t in self.tracks[:80]:
-                if t.path not in self.cover_cache:
-                    self.cover_cache[t.path] = extract_cover_pixmap(t.path, 76)
             if not self.tracks:
                 return
-            items = self._compute_filtered_tracks()
-            self.filtered_tracks = items
-            if hasattr(self, "table") and self.table.rowCount() == 0:
-                self._populate_tracks_table(items)
-            if hasattr(self, "artists_grid") and self.artists_grid.count() == 0:
-                self._populate_artists_grid(items)
-            if hasattr(self, "albums_grid") and self.albums_grid.count() == 0:
-                self._populate_albums_grid(items)
+            self._schedule_visible_table_covers()
             if hasattr(self, "count_label"):
-                self.count_label.setText(self._view_counts.get(self.grid_category, f"{len(items)} Треков"))
+                self.count_label.setText(self._view_counts.get(self.grid_category, f"{len(self.filtered_tracks)} Треков"))
         except Exception:
             pass
+
+    def _get_cover_placeholder_icon(self, sz: int) -> QIcon:
+        ic = self._placeholder_icons.get(sz)
+        if ic is None:
+            ic = QIcon(make_square_rounded_pixmap(None, sz, 6.0))
+            self._placeholder_icons[sz] = ic
+        return ic
+
+    def _schedule_visible_table_covers(self) -> None:
+        if hasattr(self, "_visible_cover_timer"):
+            self._visible_cover_timer.start()
+
+    def _load_visible_table_covers(self) -> None:
+        """Лениво подгружает обложки только для строк, реально видимых в viewport таблицы."""
+        if not hasattr(self, "table") or self.grid_category != "tracks":
+            return
+        row_cnt = self.table.rowCount()
+        if row_cnt <= 0:
+            return
+        vp = self.table.viewport()
+        vp_h = max(1, vp.height())
+        first_r = self.table.rowAt(0)
+        if first_r < 0:
+            first_r = 0
+        last_r = self.table.rowAt(vp_h - 1)
+        if last_r < 0:
+            last_r = min(row_cnt - 1, first_r + 24)
+        start = max(0, first_r - 3)
+        end = min(row_cnt - 1, last_r + 3)
+        self.table.setUpdatesEnabled(False)
+        try:
+            for r in range(start, end + 1):
+                it = self.table.item(r, 0)
+                if it is None or it.data(Qt.ItemDataRole.UserRole + 1):
+                    continue
+                path = it.data(Qt.ItemDataRole.UserRole)
+                if not path:
+                    continue
+                pm = self.cover_cache.get(path)
+                if pm is None:
+                    pm = extract_cover_pixmap(path, 76)
+                    if len(self.cover_cache) >= _LRU_LIMIT:
+                        try:
+                            self.cover_cache.pop(next(iter(self.cover_cache)))
+                        except Exception:
+                            pass
+                    self.cover_cache[path] = pm
+                it.setIcon(QIcon(pm))
+                it.setData(Qt.ItemDataRole.UserRole + 1, True)
+        finally:
+            self.table.setUpdatesEnabled(True)
+
+    def _save_library_cache_async(self, records: Optional[Dict[str, dict]] = None) -> None:
+        def _worker(snapshot: Dict[str, dict]) -> None:
+            with self._library_cache_lock:
+                try:
+                    tmp = LIBRARY_CACHE_FILE.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp, LIBRARY_CACHE_FILE)
+                except Exception:
+                    pass
+        if records is None:
+            records = {}
+            for t in list(self.tracks):
+                try:
+                    mt = os.path.getmtime(t.path) if os.path.exists(t.path) else 0.0
+                except Exception:
+                    mt = 0.0
+                records[t.path] = _track_meta_to_cache_dict(t, mt)
+        threading.Thread(target=_worker, args=(records,), daemon=True).start()
+
+    def _start_background_library_sync(self) -> None:
+        """Проверяет новые/изменённые файлы в фоне после мгновенного открытия окна."""
+        paths = [t.path for t in self.tracks]
+        if not paths:
+            return
+        cached_map = dict(getattr(self, "_library_cache_mem", {}) or {})
+
+        def _worker() -> None:
+            updates: List[Tuple[str, TrackMeta, float]] = []
+            new_cache: Dict[str, dict] = {}
+            for p in paths:
+                if not os.path.exists(p):
+                    continue
+                try:
+                    st = os.stat(p)
+                    mtime = float(st.st_mtime)
+                    ctime = float(getattr(st, "st_ctime", mtime) or mtime)
+                except Exception:
+                    mtime, ctime = 0.0, 0.0
+                old = cached_map.get(p)
+                if (
+                    isinstance(old, dict)
+                    and abs(float(old.get("mtime") or 0.0) - mtime) < 0.01
+                    and int(old.get("size_bytes") or 0) == int(st.st_size if mtime else 0)
+                    and old.get("title")
+                ):
+                    new_cache[p] = old
+                    continue
+                try:
+                    meta = read_track_meta(p)
+                    meta.added_time = ctime
+                    updates.append((p, meta, mtime))
+                    new_cache[p] = _track_meta_to_cache_dict(meta, mtime)
+                except Exception:
+                    if isinstance(old, dict):
+                        new_cache[p] = old
+            if new_cache:
+                self._save_library_cache_async(new_cache)
+            if updates:
+                self._library_sync_signals.synced.emit(updates)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_background_library_synced(self, updates: list) -> None:
+        if not updates:
+            return
+        by_path = {t.path: i for i, t in enumerate(self.tracks)}
+        changed = False
+        for p, meta, _mtime in updates:
+            idx = by_path.get(p)
+            if idx is not None:
+                self.tracks[idx] = meta
+                changed = True
+            tk = make_track_tag_key(meta.artist, meta.album, meta.title)
+            if meta.path not in self.track_ratings and tk in self.track_tag_ratings:
+                self.track_ratings[meta.path] = self.track_tag_ratings[tk]
+        if changed:
+            self._library_dirty = True
+            self._table_dirty = True
+            self._view_dirty = {"tracks": True, "artists": True, "albums": True}
+            self._disco_dirty = True
+            self._stats_dirty = True
+            if self.active_tab == "tracks":
+                self._refresh_table()
 
     def _apply_styles(self) -> None:
         self.setStyleSheet("""
@@ -9597,9 +10091,17 @@ class DopamineSpekWindow(QMainWindow):
             toolbar.addWidget(b)
 
         self.sort_combo = DarkDropdown()
-        self.sort_combo.addItems(["Своя сортировка", "По названию (А–Я)", "По исполнителю", "По качеству", "По размеру"])
+        self.sort_combo.addItems([
+            "Своя сортировка",
+            "По названию (А–Я)",
+            "По исполнителю",
+            "По качеству",
+            "По размеру",
+            "Недавно добавленные",
+            "Недавно прослушанные",
+        ])
         self.sort_combo.setCurrentIndex(1)
-        self.sort_combo.setMinimumWidth(208)
+        self.sort_combo.setMinimumWidth(220)
         self.sort_combo.currentIndexChanged.connect(self._refresh_table)
         toolbar.addWidget(self.sort_combo)
         ll.addLayout(toolbar)
@@ -9663,6 +10165,7 @@ class DopamineSpekWindow(QMainWindow):
         self.table.rowReordered.connect(self._on_track_row_reordered)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
+        self.table.verticalScrollBar().valueChanged.connect(self._schedule_visible_table_covers)
         # Единый QStackedWidget: 0=Треки, 1=Исполнители, 2=Альбомы (0 мс переключение без пересоздания!)
         self.view_stack = QStackedWidget()
         self.view_stack.addWidget(self.table)  # 0: Треки
@@ -9977,6 +10480,11 @@ class DopamineSpekWindow(QMainWindow):
         left_col.addStretch(1)
 
         st_card, stl = make_card("Учёт прослушиваний и статистика")
+        self.stats_collect_checkbox = add_switch_row(
+            stl,
+            "Собирать внутреннюю статистику прослушиваний",
+            lambda c: (setattr(self, "stats_collection_enabled", bool(c)), self._save_state()),
+        )
         self.thr_enabled_checkbox = add_switch_row(
             stl,
             "Засчитывать трек в статистику по порогу (по умолчанию включено)",
@@ -10000,6 +10508,63 @@ class DopamineSpekWindow(QMainWindow):
         thr_row.addWidget(self.thr_val_spin)
         stl.addLayout(thr_row)
         right_col.addWidget(st_card)
+
+        lfm_card, lfml = make_card("Last.fm Скробблинг")
+        lfm_desc = QLabel("Прямое подключение по HTTPS к ws.audioscrobbler.com (десктоп-клиент Last.fm не требуется).")
+        lfm_desc.setWordWrap(True)
+        lfm_desc.setStyleSheet("font-size: 11.5px; color: #9CA3AF; border: none;")
+        lfml.addWidget(lfm_desc)
+        _lfm_input_css = (
+            "QLineEdit { background: #0B111E; color: #F1F5F9; border: 1px solid rgba(255,255,255,0.10); "
+            "border-radius: 7px; padding: 6px 9px; font-size: 12px; }"
+            "QLineEdit:focus { border: 1px solid #3B82F6; }"
+        )
+        self.lastfm_user_edit = QLineEdit(self.lastfm_username)
+        self.lastfm_user_edit.setPlaceholderText("Логин Last.fm")
+        self.lastfm_user_edit.setStyleSheet(_lfm_input_css)
+        self.lastfm_pass_edit = QLineEdit()
+        self.lastfm_pass_edit.setPlaceholderText("Пароль (не сохраняется на диск)")
+        self.lastfm_pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.lastfm_pass_edit.setStyleSheet(_lfm_input_css)
+        self.lastfm_key_edit = QLineEdit(self.lastfm_api_key)
+        self.lastfm_key_edit.setPlaceholderText("API Key")
+        self.lastfm_key_edit.setStyleSheet(_lfm_input_css)
+        self.lastfm_secret_edit = QLineEdit(self.lastfm_api_secret)
+        self.lastfm_secret_edit.setPlaceholderText("API Secret")
+        self.lastfm_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.lastfm_secret_edit.setStyleSheet(_lfm_input_css)
+        lfm_row1 = QHBoxLayout()
+        lfm_row1.setSpacing(8)
+        lfm_row1.addWidget(self.lastfm_user_edit, 1)
+        lfm_row1.addWidget(self.lastfm_pass_edit, 1)
+        lfml.addLayout(lfm_row1)
+        lfm_row2 = QHBoxLayout()
+        lfm_row2.setSpacing(8)
+        lfm_row2.addWidget(self.lastfm_key_edit, 1)
+        lfm_row2.addWidget(self.lastfm_secret_edit, 1)
+        lfml.addLayout(lfm_row2)
+        lfm_act = QHBoxLayout()
+        lfm_act.setSpacing(10)
+        self.lastfm_connect_btn = QPushButton("Подключить аккаунт")
+        self.lastfm_connect_btn.setObjectName("BlueBtn")
+        self.lastfm_connect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lastfm_connect_btn.clicked.connect(self._lastfm_connect_clicked)
+        self.lastfm_status_lbl = QLabel(
+            f"Подключён: {self.lastfm_username}" if (self.lastfm_session_key and self.lastfm_username) else "Не подключён"
+        )
+        self.lastfm_status_lbl.setStyleSheet(
+            f"font-size: 11.5px; font-weight: 600; color: {'#4ADE80' if self.lastfm_session_key else '#94A3B8'}; border: none;"
+        )
+        self.lastfm_status_lbl.setWordWrap(True)
+        lfm_act.addWidget(self.lastfm_connect_btn, 0)
+        lfm_act.addWidget(self.lastfm_status_lbl, 1)
+        lfml.addLayout(lfm_act)
+        self.lastfm_enabled_checkbox = add_switch_row(
+            lfml,
+            "Отправлять прослушивания (скробблить) в Last.fm",
+            lambda c: (setattr(self, "lastfm_enabled", bool(c)), self._save_state()),
+        )
+        right_col.addWidget(lfm_card)
 
         dc_card, dcl = make_card("DirectCut")
         dc_lbl = QLabel("Сохранение по умолчанию")
@@ -10554,13 +11119,15 @@ class DopamineSpekWindow(QMainWindow):
                 self._library_dirty = False
                 self._last_table_sig = cur_sig
         elif key == "stats":
-            self.stats_panel.refresh()
-            self._stats_dirty = False
-            self._stats_loaded_once = True
+            # 0 мс: сначала переключаем страницу, пересчёт только при реальных изменениях (_stats_dirty)
             self.stack.setCurrentIndex(8)
+            if getattr(self, "_stats_dirty", True) or not getattr(self, "_stats_loaded_once", False):
+                self.stats_panel.refresh()
+                self._stats_dirty = False
+                self._stats_loaded_once = True
         elif key == "trash":
-            self._refresh_trash_panel()
             self.stack.setCurrentIndex(9)
+            self._refresh_trash_panel()
         elif key == "spek":
             if not getattr(self, "spek_enabled", True):
                 self._switch_view("tracks")
@@ -10585,28 +11152,35 @@ class DopamineSpekWindow(QMainWindow):
                 elif self.filtered_tracks:
                     self.directcut_panel.load_track(self.filtered_tracks[0])
         elif key == "playlists":
-            self._refresh_saved_playlists()
             self.stack.setCurrentIndex(2)
+            if getattr(self, "_playlists_dirty", True):
+                self._refresh_saved_playlists()
+                self._playlists_dirty = False
         elif key == "ratings":
-            self._refresh_ratings_panel()
             self.stack.setCurrentIndex(5)
+            if getattr(self, "_ratings_dirty", True):
+                self._refresh_ratings_panel()
+                self._ratings_dirty = False
         elif key == "listenlater":
-            self._refresh_listenlater_panel()
             self.stack.setCurrentIndex(6)
+            if getattr(self, "_listenlater_dirty", True):
+                self._refresh_listenlater_panel()
+                self._listenlater_dirty = False
         elif key == "album":
-            self._refresh_album_panel()
             self.stack.setCurrentIndex(7)
+            self._refresh_album_panel()
         elif key == "artist":
-            self._refresh_artist_panel()
             self.stack.setCurrentIndex(10)
+            self._refresh_artist_panel()
         elif key == "discographies":
-            self._refresh_discographies_panel()
-            self._disco_dirty = False
-            self._disco_loaded_once = True
             self.stack.setCurrentIndex(11)
+            if getattr(self, "_disco_dirty", True) or not getattr(self, "_disco_loaded_once", False):
+                self._refresh_discographies_panel()
+                self._disco_dirty = False
+                self._disco_loaded_once = True
         elif key == "settings":
-            self._sync_settings_ui()
             self.stack.setCurrentIndex(3)
+            self._sync_settings_ui()
 
     def _set_spek_mode(self, mode: str) -> None:
         self.spectrum_widget.set_mode(mode)
@@ -10793,8 +11367,25 @@ class DopamineSpekWindow(QMainWindow):
         self._save_state()
         self._refresh_table()
 
+    def _track_for_table_row(self, row: int) -> Optional[TrackMeta]:
+        it0 = self.table.item(row, 0)
+        if it0 is not None:
+            p = it0.data(Qt.ItemDataRole.UserRole)
+            if p:
+                meta = next((t for t in self.tracks if t.path == p), None)
+                if meta is not None:
+                    return meta
+        if 0 <= row < len(self.filtered_tracks):
+            return self.filtered_tracks[row]
+        return None
+
     def _paths_for_rows(self, rows: List[int]) -> List[str]:
-        return [self.filtered_tracks[r].path for r in rows if 0 <= r < len(self.filtered_tracks)]
+        out: List[str] = []
+        for r in rows:
+            m = self._track_for_table_row(r)
+            if m is not None:
+                out.append(m.path)
+        return out
 
     def _is_in_listen_later(self, t: TrackMeta) -> bool:
         alb_key = make_album_key(t.album_artist or t.artist, t.album)
@@ -10866,6 +11457,20 @@ class DopamineSpekWindow(QMainWindow):
                 items.sort(key=lambda x: x.bitrate_kbps, reverse=True)
             elif sort_idx == 4:
                 items.sort(key=lambda x: x.size_bytes, reverse=True)
+            elif sort_idx == 5:
+                # Недавно добавленные (по cached added_time / os.path.getctime)
+                items.sort(
+                    key=lambda x: (
+                        float(x.added_time or 0.0)
+                        if float(x.added_time or 0.0) > 0.0
+                        else (os.path.getctime(x.path) if os.path.exists(x.path) else 0.0)
+                    ),
+                    reverse=True,
+                )
+            elif sort_idx == 6:
+                # Недавно прослушанные (по кэшу MAX(played_at) из SQLite)
+                played_ts = self._get_last_played_ts_map()
+                items.sort(key=lambda x: played_ts.get(x.path, 0), reverse=True)
 
         self.filtered_tracks = items
         total_bytes = sum(t.size_bytes for t in items)
@@ -10907,16 +11512,22 @@ class DopamineSpekWindow(QMainWindow):
             if self.youtube_clips_enabled and self._yt_icon_cached is None:
                 self._yt_icon_cached = QIcon(make_youtube_icon_pixmap(20, 14))
 
+            placeholder_ic = self._get_cover_placeholder_icon(icon_sz)
             for r, t in enumerate(items):
                 self._table_row_by_path[t.path] = r
                 self.table.setRowHeight(r, row_h)
-                if t.path not in self.cover_cache:
-                    self.cover_cache[t.path] = extract_cover_pixmap(t.path, 76)
                 cell_text = self._format_track_title_cell(t)
                 tip_text = t.title or Path(t.path).stem
                 title_item = QTableWidgetItem(cell_text)
                 title_item.setData(Qt.ItemDataRole.UserRole, t.path)
-                title_item.setIcon(QIcon(self.cover_cache[t.path]))
+                cached_pm = self.cover_cache.get(t.path)
+                if cached_pm is not None:
+                    title_item.setIcon(QIcon(cached_pm))
+                    title_item.setData(Qt.ItemDataRole.UserRole + 1, True)
+                else:
+                    # Ленивая загрузка: ставим лёгкий кэшированный плейсхолдер, реальную обложку подгрузим только для видимых строк
+                    title_item.setIcon(placeholder_ic)
+                    title_item.setData(Qt.ItemDataRole.UserRole + 1, False)
                 title_item.setToolTip(tip_text)
                 title_item.setForeground(QColor("#F1F5F9"))
                 title_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -10975,8 +11586,25 @@ class DopamineSpekWindow(QMainWindow):
         self._view_sigs["tracks"] = self._current_filter_sig()
         self._view_counts["tracks"] = f"{len(items)} Треков"
         self.count_label.setText(self._view_counts["tracks"])
+        self._schedule_visible_table_covers()
         if self.youtube_clips_enabled:
             self._schedule_youtube_scan(items[:30])
+
+    def _get_last_played_ts_map(self) -> Dict[str, int]:
+        if not getattr(self, "_last_played_ts_dirty", True) and isinstance(getattr(self, "_last_played_ts_cache", None), dict):
+            return self._last_played_ts_cache
+        played_ts: Dict[str, int] = {}
+        try:
+            conn = sqlite3.connect(str(self._stats_db_path))
+            for tp, ts in conn.execute("SELECT track_path, MAX(played_at) FROM play_events GROUP BY track_path"):
+                if tp:
+                    played_ts[str(tp)] = int(ts or 0)
+            conn.close()
+        except Exception:
+            pass
+        self._last_played_ts_cache = played_ts
+        self._last_played_ts_dirty = False
+        return played_ts
 
     def _current_filter_sig(self):
         return (
@@ -11042,6 +11670,11 @@ class DopamineSpekWindow(QMainWindow):
                 names = sorted(groups.keys(), key=lambda n: max((t.bitrate_kbps for t in groups[n]), default=0), reverse=True)
             elif s_idx == 4:
                 names = sorted(groups.keys(), key=lambda n: sum(t.size_bytes for t in groups[n]), reverse=True)
+            elif s_idx == 5:
+                names = sorted(groups.keys(), key=lambda n: max((float(t.added_time or 0.0) for t in groups[n]), default=0.0), reverse=True)
+            elif s_idx == 6:
+                _pts = self._get_last_played_ts_map()
+                names = sorted(groups.keys(), key=lambda n: max((_pts.get(t.path, 0) for t in groups[n]), default=0), reverse=True)
             else:
                 names = sorted(groups.keys(), key=str.lower)
             cnt_txt = f"{len(names)} Исполнителей"
@@ -11105,6 +11738,11 @@ class DopamineSpekWindow(QMainWindow):
                 keys = sorted(alb_groups.keys(), key=lambda k: max((t.bitrate_kbps for t in alb_groups[k]), default=0), reverse=True)
             elif s_idx == 4:
                 keys = sorted(alb_groups.keys(), key=lambda k: sum(t.size_bytes for t in alb_groups[k]), reverse=True)
+            elif s_idx == 5:
+                keys = sorted(alb_groups.keys(), key=lambda k: max((float(t.added_time or 0.0) for t in alb_groups[k]), default=0.0), reverse=True)
+            elif s_idx == 6:
+                _pts = self._get_last_played_ts_map()
+                keys = sorted(alb_groups.keys(), key=lambda k: max((_pts.get(t.path, 0) for t in alb_groups[k]), default=0), reverse=True)
             else:
                 keys = sorted(alb_groups.keys(), key=lambda k: (_strip_disc_suffix(alb_groups[k][0].album or "")).lower())
             cnt_txt = f"{len(keys)} Альбомов"
@@ -11365,7 +12003,8 @@ class DopamineSpekWindow(QMainWindow):
         act_utags = QAction("Свои теги для поиска...", menu)
         act_yt = QAction("Ссылка YouTube...", menu)
         act_artist = QAction("Перейти на страницу исполнителя", menu)
-        act_album = QAction("Перейти к альбому", menu)
+        act_album = QAction("Перейти к альбому / Подборке треков", menu)
+        act_album.triggered.connect(lambda _=False, _m=meta: self._open_album_for_track(_m))
         act_queue = QAction("Добавить в Playlist", menu)
         act_ll_track = QAction("Убрать трек из «Слушать позже»" if in_ll_track else "Трек в «Слушать позже»", menu)
         act_ll = QAction("Убрать альбом из «Слушать позже»" if in_ll else "Альбом в «Слушать позже»", menu)
@@ -11420,8 +12059,8 @@ class DopamineSpekWindow(QMainWindow):
         elif chosen is act_artist:
             self._open_artist_page(meta.album_artist or meta.artist)
         elif chosen is act_album:
-            self.selected_album_key = alb_key
-            self._switch_view("album")
+            # Обработка уже выполнена через triggered -> lambda с объектом meta (страховка на случай повторного вызова)
+            pass
         elif chosen is act_queue:
             self._add_tracks_to_queue([meta.path], -1)
         elif chosen is act_ll_track:
@@ -11464,10 +12103,19 @@ class DopamineSpekWindow(QMainWindow):
         item = self.table.itemAt(pos)
         if item is None:
             return
-        row = item.row()
-        if not (0 <= row < len(self.filtered_tracks)):
+        meta = self._track_for_table_row(item.row())
+        if meta is None:
             return
-        self._show_track_context_menu(self.filtered_tracks[row], self.table.viewport().mapToGlobal(pos))
+        self._show_track_context_menu(meta, self.table.viewport().mapToGlobal(pos))
+
+    def _open_album_for_track(self, meta: TrackMeta) -> None:
+        """Открывает страницу альбома (с учётом склейки Disc 1 / CD 2) напрямую по объекту трека."""
+        if meta is None:
+            return
+        alb_key = make_album_key(meta.album_artist or meta.artist, meta.album)
+        self._remember_nav_origin()
+        self.selected_album_key = alb_key
+        self._switch_view("album")
 
     def _open_tag_editor(self, meta: TrackMeta) -> None:
         dlg = TagEditorDialog(self, meta)
@@ -11564,15 +12212,18 @@ class DopamineSpekWindow(QMainWindow):
                 QDesktopServices.openUrl(QUrl(str(yt_url)))
                 return
         # Ленивая инициализация: не запускаем тяжёлый анализ спектра SPEK, пока вкладка SPEK закрыта
-        if self.active_tab == "spek" and 0 <= row < len(self.filtered_tracks):
-            self._start_spek_analysis(self.filtered_tracks[row])
+        if self.active_tab == "spek":
+            meta = self._track_for_table_row(row)
+            if meta is not None:
+                self._start_spek_analysis(meta)
 
     def _on_row_double_click(self, row: int, _col: int) -> None:
-        if 0 <= row < len(self.filtered_tracks):
-            self.current_index = row
-            self.play_source = "library"
-            t = self.filtered_tracks[row]
-            self._play_track(t, "library")
+        t = self._track_for_table_row(row)
+        if t is None:
+            return
+        self.current_index = next((i for i, x in enumerate(self.filtered_tracks) if x.path == t.path), row)
+        self.play_source = "library"
+        self._play_track(t, "library")
 
     def _on_track_row_reordered(self, from_path: str, to_path: str) -> None:
         cur_paths = [t.path for t in self.filtered_tracks]
@@ -11802,14 +12453,20 @@ class DopamineSpekWindow(QMainWindow):
             next_url = self._preloaded_next_url
         else:
             next_url = QUrl.fromLocalFile(meta.path)
+        self._pop_guard_token = getattr(self, "_pop_guard_token", 0) + 1
+        _tok = self._pop_guard_token
         self.current_playing_path = meta.path
         self.play_source = source
+        # Глушим щелчок (click/pop) при обрыве буфера: 0.0 -> stop -> setSource -> play -> плавный возврат через 25 мс
+        self.audio_output.setVolume(0.0)
+        if self.player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
+            self.player.stop()
         self.player.setSource(next_url)
-        self._apply_output_volume()
         self.player.play()
+        QTimer.singleShot(25, lambda tok=_tok: self._restore_volume_after_switch(tok))
         # 2) Отложенная фоновая работа (не тормозит старт аудиопотока)
         self._dismiss_popups()
-        if prev_path and prev_path != meta.path:
+        if prev_path and prev_path != meta.path and getattr(self, "stats_collection_enabled", True):
             prev_meta = next((t for t in self.tracks if t.path == prev_path), None)
             if prev_meta is not None:
                 self._record_track_progress(prev_meta, prev_pos / 1000.0, prev_dur / 1000.0, force_save=False)
@@ -11826,7 +12483,6 @@ class DopamineSpekWindow(QMainWindow):
             self.playing_repeat_step = 1
         self.rating_btn.set_score(self.track_ratings.get(meta.path, 0))
         self._update_repeat_buttons()
-        QTimer.singleShot(80, self._apply_output_volume)
         QTimer.singleShot(220, self._preload_next_track_url)
         if getattr(self, "pip_window", None) is not None and self.pip_window.isVisible():
             self.pip_window.sync_from_host()
@@ -11848,12 +12504,15 @@ class DopamineSpekWindow(QMainWindow):
             )
             self.rp_lyrics_edit.setPlainText(self.lyrics_map.get(meta.path, ""))
         self._play_logged_for_path = ""
+        self._lastfm_scrobbled_for_path = ""
         self._play_acc_ms = 0
         self._last_pos_tick_ms = 0
         self._last_wall_tick = time.monotonic()
-        if not self.stats_threshold_enabled:
+        if getattr(self, "stats_collection_enabled", True) and not self.stats_threshold_enabled:
             self._log_play_event(meta)
             self._play_logged_for_path = meta.path
+        if getattr(self, "lastfm_enabled", False) and getattr(self, "lastfm_session_key", ""):
+            self._lastfm_send_now_playing(meta)
         self._update_current_yt_button()
         if self.youtube_clips_enabled:
             self._schedule_youtube_scan([meta])
@@ -11884,6 +12543,8 @@ class DopamineSpekWindow(QMainWindow):
             self._start_spek_analysis(meta)
 
     def _log_play_event(self, meta: TrackMeta) -> None:
+        if not getattr(self, "stats_collection_enabled", True):
+            return
         if self._is_track_skipped(meta.path):
             return
         try:
@@ -11897,6 +12558,8 @@ class DopamineSpekWindow(QMainWindow):
             conn.close()
             self._stats_dirty = True
             self._disco_dirty = True
+            self._last_played_ts_dirty = True
+            self._last_played_ts_cache[meta.path] = int(time.time())
             if self.active_tab == "stats":
                 QTimer.singleShot(0, self.stats_panel.refresh)
             elif self.active_tab == "discographies":
@@ -12392,6 +13055,14 @@ class DopamineSpekWindow(QMainWindow):
         base = 0.0 if self.is_muted else (self.vol_slider.value() / 100.0)
         self.audio_output.setVolume(max(0.0, min(1.0, base * self._norm_gain())))
 
+    def _restore_volume_after_switch(self, token: int) -> None:
+        if token != getattr(self, "_pop_guard_token", 0):
+            return
+        base = 0.0 if self.is_muted else (self.vol_slider.value() / 100.0)
+        target = max(0.0, min(1.0, base * self._norm_gain()))
+        self.audio_output.setVolume(target * 0.55)
+        QTimer.singleShot(20, lambda tok=token, tgt=target: self.audio_output.setVolume(tgt) if tok == getattr(self, "_pop_guard_token", 0) else None)
+
     def _ensure_normalizer_gain(self, path: str) -> None:
         if path in self.loudness_gain_cache:
             self._apply_output_volume()
@@ -12583,11 +13254,26 @@ class DopamineSpekWindow(QMainWindow):
             ("remember_prev_checkbox", getattr(self, "remember_prev_track_enabled", False)),
             ("trash_checkbox", self.trash_enabled),
             ("yt_clips_checkbox", self.youtube_clips_enabled),
+            ("stats_collect_checkbox", getattr(self, "stats_collection_enabled", True)),
             ("thr_enabled_checkbox", self.stats_threshold_enabled),
+            ("lastfm_enabled_checkbox", getattr(self, "lastfm_enabled", False)),
         ]:
             cb = getattr(self, attr, None)
             if cb is not None:
                 cb.blockSignals(True); cb.setChecked(bool(val)); cb.blockSignals(False)
+        if hasattr(self, "lastfm_user_edit"):
+            self.lastfm_user_edit.setText(self.lastfm_username or "")
+        if hasattr(self, "lastfm_key_edit"):
+            self.lastfm_key_edit.setText(self.lastfm_api_key or "")
+        if hasattr(self, "lastfm_secret_edit"):
+            self.lastfm_secret_edit.setText(self.lastfm_api_secret or "")
+        if hasattr(self, "lastfm_status_lbl"):
+            if self.lastfm_session_key and self.lastfm_username:
+                self.lastfm_status_lbl.setText(f"Подключён: {self.lastfm_username}")
+                self.lastfm_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #4ADE80; border: none;")
+            else:
+                self.lastfm_status_lbl.setText("Не подключён")
+                self.lastfm_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #94A3B8; border: none;")
         if hasattr(self, "dc_save_combo"):
             self.dc_save_combo.blockSignals(True)
             self.dc_save_combo.setCurrentIndex({"ask": 0, "replace": 1, "copy": 2}.get(self.directcut_save_mode, 0))
@@ -12639,8 +13325,18 @@ class DopamineSpekWindow(QMainWindow):
             self.remember_prev_track_enabled = bool(self.remember_prev_checkbox.isChecked())
             if not self.remember_prev_track_enabled:
                 self._prev_resume_info = None
+        if hasattr(self, "stats_collect_checkbox"):
+            self.stats_collection_enabled = bool(self.stats_collect_checkbox.isChecked())
         if hasattr(self, "thr_enabled_checkbox"):
             self.stats_threshold_enabled = bool(self.thr_enabled_checkbox.isChecked())
+        if hasattr(self, "lastfm_enabled_checkbox"):
+            self.lastfm_enabled = bool(self.lastfm_enabled_checkbox.isChecked())
+        if hasattr(self, "lastfm_user_edit"):
+            self.lastfm_username = self.lastfm_user_edit.text().strip()
+        if hasattr(self, "lastfm_key_edit"):
+            self.lastfm_api_key = self.lastfm_key_edit.text().strip()
+        if hasattr(self, "lastfm_secret_edit"):
+            self.lastfm_api_secret = self.lastfm_secret_edit.text().strip()
         if hasattr(self, "thr_mode_combo"):
             self.stats_threshold_mode = "seconds" if self.thr_mode_combo.currentIndex() == 1 else "percent"
         if hasattr(self, "thr_val_spin"):
@@ -12661,6 +13357,102 @@ class DopamineSpekWindow(QMainWindow):
         if hasattr(self, "settings_apply_status"):
             self.settings_apply_status.setText("Настройки применены")
             QTimer.singleShot(2600, lambda: hasattr(self, "settings_apply_status") and self.settings_apply_status.setText(""))
+
+    def _lastfm_connect_clicked(self) -> None:
+        user = self.lastfm_user_edit.text().strip() if hasattr(self, "lastfm_user_edit") else ""
+        pw = self.lastfm_pass_edit.text() if hasattr(self, "lastfm_pass_edit") else ""
+        api_key = self.lastfm_key_edit.text().strip() if hasattr(self, "lastfm_key_edit") else ""
+        api_secret = self.lastfm_secret_edit.text().strip() if hasattr(self, "lastfm_secret_edit") else ""
+        if not (user and pw and api_key and api_secret):
+            self.lastfm_status_lbl.setText("Заполните логин, пароль, API Key и API Secret")
+            self.lastfm_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #F87171; border: none;")
+            return
+        self.lastfm_username = user
+        self.lastfm_api_key = api_key
+        self.lastfm_api_secret = api_secret
+        self.lastfm_connect_btn.setEnabled(False)
+        self.lastfm_status_lbl.setText("Подключение к Last.fm...")
+        self.lastfm_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #93C5FD; border: none;")
+
+        def _worker() -> None:
+            ok, data, err = _lastfm_post(
+                {
+                    "method": "auth.getMobileSession",
+                    "username": user,
+                    "password": pw,
+                    "api_key": api_key,
+                },
+                api_secret,
+                timeout=8,
+            )
+            if ok:
+                sess = data.get("session", {}) if isinstance(data, dict) else {}
+                sk = str(sess.get("key") or "")
+                uname = str(sess.get("name") or user)
+                if sk:
+                    self._lastfm_signals.authDone.emit(True, uname, sk)
+                else:
+                    self._lastfm_signals.authDone.emit(False, "", "Сервер не вернул session key")
+            else:
+                self._lastfm_signals.authDone.emit(False, "", err or "Ошибка авторизации")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_lastfm_auth_done(self, ok: bool, username: str, key_or_err: str) -> None:
+        if hasattr(self, "lastfm_connect_btn"):
+            self.lastfm_connect_btn.setEnabled(True)
+        if ok:
+            self.lastfm_username = username
+            self.lastfm_session_key = key_or_err
+            if hasattr(self, "lastfm_pass_edit"):
+                self.lastfm_pass_edit.clear()
+            if hasattr(self, "lastfm_status_lbl"):
+                self.lastfm_status_lbl.setText(f"Подключён: {username}")
+                self.lastfm_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #4ADE80; border: none;")
+            self._save_state()
+        else:
+            if hasattr(self, "lastfm_status_lbl"):
+                self.lastfm_status_lbl.setText(f"Ошибка: {key_or_err}")
+                self.lastfm_status_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600; color: #F87171; border: none;")
+
+    def _lastfm_send_now_playing(self, meta: TrackMeta) -> None:
+        if not (self.lastfm_enabled and self.lastfm_session_key and self.lastfm_api_key and self.lastfm_api_secret):
+            return
+        if self._is_track_skipped(meta.path):
+            return
+        params = {
+            "method": "track.updateNowPlaying",
+            "api_key": self.lastfm_api_key,
+            "sk": self.lastfm_session_key,
+            "artist": meta.artist or "Unknown Artist",
+            "track": meta.title or Path(meta.path).stem,
+        }
+        if meta.album:
+            params["album"] = meta.album
+        if meta.duration_sec and meta.duration_sec > 0:
+            params["duration"] = str(int(round(meta.duration_sec)))
+        secret = self.lastfm_api_secret
+        threading.Thread(target=_lastfm_post, args=(params, secret, 6), daemon=True).start()
+
+    def _lastfm_send_scrobble(self, meta: TrackMeta) -> None:
+        if not (self.lastfm_enabled and self.lastfm_session_key and self.lastfm_api_key and self.lastfm_api_secret):
+            return
+        if self._is_track_skipped(meta.path):
+            return
+        params = {
+            "method": "track.scrobble",
+            "api_key": self.lastfm_api_key,
+            "sk": self.lastfm_session_key,
+            "artist": meta.artist or "Unknown Artist",
+            "track": meta.title or Path(meta.path).stem,
+            "timestamp": str(int(time.time())),
+        }
+        if meta.album:
+            params["album"] = meta.album
+        if meta.duration_sec and meta.duration_sec > 0:
+            params["duration"] = str(int(round(meta.duration_sec)))
+        secret = self.lastfm_api_secret
+        threading.Thread(target=_lastfm_post, args=(params, secret, 6), daemon=True).start()
 
     def _hide_mini_players(self) -> None:
         if getattr(self, "pip_window", None) is not None and self.pip_window.isVisible():
@@ -12814,8 +13606,10 @@ class DopamineSpekWindow(QMainWindow):
         if self.mini_player and self.mini_player.isVisible() and path == self.current_playing_path:
             self.mini_player.rating_btn.set_score(score)
         self._stats_dirty = True
+        self._ratings_dirty = True
         if self.active_tab == "ratings":
             self._refresh_ratings_panel()
+            self._ratings_dirty = False
         if self.active_tab == "stats":
             self.stats_panel.refresh()
             self._stats_dirty = False
@@ -12828,20 +13622,23 @@ class DopamineSpekWindow(QMainWindow):
         else:
             self.album_ratings[alb_key] = score
             self._log_rating_change("album", alb_key, old, score)
+        self._ratings_dirty = True
+        self._listenlater_dirty = True
+        self._stats_dirty = True
         if self.active_tab == "ratings":
             self._refresh_ratings_panel()
+            self._ratings_dirty = False
         if self.active_tab == "listenlater":
             self._refresh_listenlater_panel()
+            self._listenlater_dirty = False
         if self.active_tab == "stats":
             self.stats_panel.refresh()
+            self._stats_dirty = False
         self._save_state()
 
     def _album_tracks_for_key(self, alb_key: str) -> List[TrackMeta]:
         res = [t for t in self.tracks if make_album_key(t.album_artist or t.artist, t.album) == alb_key]
-        def tnum(m: TrackMeta) -> int:
-            dig = re.match(r"(\d+)", str(m.track_number or ""))
-            return int(dig.group(1)) if dig else 999
-        res.sort(key=lambda m: (tnum(m), m.title.lower()))
+        res.sort(key=_track_sort_key)
         return res
 
     def _toggle_album_listen_later(self, artist: str, album: str) -> None:
@@ -12850,10 +13647,13 @@ class DopamineSpekWindow(QMainWindow):
             self.listen_later = [e for e in self.listen_later if e.get("key") != key]
         else:
             self.listen_later.append({"key": key, "artist": artist or "Неизвестный исполнитель", "album": album or "Без альбома"})
+        self._listenlater_dirty = True
+        self._view_dirty = {"tracks": True, "artists": True, "albums": True}
         self._save_state()
         self._refresh_table()
         if self.active_tab == "listenlater":
             self._refresh_listenlater_panel()
+            self._listenlater_dirty = False
         if self.active_tab == "album":
             self._refresh_album_panel()
 
@@ -13873,7 +14673,7 @@ class DopamineSpekWindow(QMainWindow):
         t_col.addWidget(sub)
         hdr.addLayout(t_col, 1)
 
-        add_btn = QPushButton("+ Добавить папку дискографий")
+        add_btn = QPushButton("Добавить дискографию исполнителя")
         add_btn.setObjectName("BlueBtn")
         add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         add_btn.clicked.connect(self._add_discography_folder)
@@ -13904,13 +14704,28 @@ class DopamineSpekWindow(QMainWindow):
         return w
 
     def _add_discography_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Выберите папку дискографий")
-        if not folder:
+        dlg = AddDiscographyDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        norm = os.path.normpath(folder)
-        if not any(os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(norm)) for f in self.discography_folders):
-            self.discography_folders.append(norm)
-        self._scan_folder_into_library(norm)
+        main_folder, extra_folder = dlg.get_folders()
+        added_any = False
+        if main_folder:
+            norm = os.path.normpath(main_folder)
+            if not any(os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(norm)) for f in self.discography_folders):
+                self.discography_folders.append(norm)
+            self._scan_folder_into_library(norm)
+            added_any = True
+        if extra_folder:
+            norm_ex = os.path.normpath(extra_folder)
+            if not any(os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(norm_ex)) for f in self.discography_extras_folders):
+                self.discography_extras_folders.append(norm_ex)
+            self._scan_folder_into_library(norm_ex)
+            added_any = True
+        if not added_any:
+            return
+        self._library_dirty = True
+        self._table_dirty = True
+        self._view_dirty = {"tracks": True, "artists": True, "albums": True}
         self._disco_dirty = True
         self._stats_dirty = True
         self._save_state()
@@ -13919,6 +14734,7 @@ class DopamineSpekWindow(QMainWindow):
     def _remove_discography_folder(self, folder: str) -> None:
         target = os.path.normcase(os.path.abspath(folder))
         self.discography_folders = [f for f in self.discography_folders if os.path.normcase(os.path.abspath(f)) != target]
+        self.discography_extras_folders = [f for f in self.discography_extras_folders if os.path.normcase(os.path.abspath(f)) != target]
         self._disco_dirty = True
         self._stats_dirty = True
         self._save_state()
@@ -13927,7 +14743,8 @@ class DopamineSpekWindow(QMainWindow):
     def _rescan_discographies_and_refresh(self) -> None:
         """Пересканирует все папки дискографий, докидывая новые альбомы/треки без сброса статистики."""
         added_total = 0
-        for fld in list(getattr(self, "discography_folders", [])):
+        all_dirs = list(getattr(self, "discography_folders", [])) + list(getattr(self, "discography_extras_folders", []))
+        for fld in all_dirs:
             if fld and os.path.isdir(fld):
                 added_total += self._scan_folder_into_library(fld)
         if added_total > 0:
@@ -13941,8 +14758,10 @@ class DopamineSpekWindow(QMainWindow):
         self._refresh_discographies_panel()
 
     def _compute_discography_progress(self) -> List[dict]:
-        folders = getattr(self, "discography_folders", [])
-        if not folders:
+        folders = list(getattr(self, "discography_folders", []))
+        extras_folders = list(getattr(self, "discography_extras_folders", []))
+        all_folders = folders + extras_folders
+        if not all_folders:
             return []
         heard_keys = set()
         heard_paths = set()
@@ -13962,7 +14781,7 @@ class DopamineSpekWindow(QMainWindow):
                 heard_keys.add(tk_p)
         disco_tracks = [
             t for t in self.tracks
-            if any(is_path_in_folder(t.path, fld) for fld in folders)
+            if any(is_path_in_folder(t.path, fld) for fld in all_folders)
         ]
         # Умное объединение по главному исполнителю без дублей и с сохранением всей истории прослушиваний
         by_artist_key: Dict[str, Dict[str, List[TrackMeta]]] = {}
@@ -13989,10 +14808,19 @@ class DopamineSpekWindow(QMainWindow):
             albums_out = []
             tot_tr = 0
             tot_heard = 0
+            main_tr = 0
+            main_heard = 0
+            extra_tr = 0
+            extra_heard = 0
             next_unheard: Optional[TrackMeta] = None
             for alb_name, trs in sorted(alb_map.items(), key=lambda kv: kv[0].lower()):
                 trs = sorted(trs, key=_track_sort_key)
                 active_trs = [t for t in trs if not self._is_track_skipped(t.path)]
+                first_dir = os.path.dirname(trs[0].path) if trs else ""
+                in_extra_fld = bool(
+                    extras_folders and trs and all(any(is_path_in_folder(t.path, ef) for ef in extras_folders) for t in trs)
+                )
+                rel_type, rel_group = _classify_release_type(alb_name, first_dir, len(trs), in_extra_fld)
                 a_heard = 0
                 for t in active_trs:
                     tk = make_track_tag_key(t.artist, t.album, t.title)
@@ -14003,12 +14831,20 @@ class DopamineSpekWindow(QMainWindow):
                         next_unheard = t
                 tot_tr += len(active_trs)
                 tot_heard += a_heard
+                if rel_group == "extra":
+                    extra_tr += len(active_trs)
+                    extra_heard += a_heard
+                else:
+                    main_tr += len(active_trs)
+                    main_heard += a_heard
                 albums_out.append({
                     "album": alb_name,
                     "tracks": trs,
                     "heard": a_heard,
                     "total": len(active_trs),
                     "pct": (100.0 * a_heard / len(active_trs)) if active_trs else (100.0 if trs else 0.0),
+                    "rel_type": rel_type,
+                    "rel_group": rel_group,
                 })
             results.append({
                 "artist": aname,
@@ -14016,6 +14852,12 @@ class DopamineSpekWindow(QMainWindow):
                 "heard": tot_heard,
                 "total": tot_tr,
                 "pct": (100.0 * tot_heard / tot_tr) if tot_tr else 0.0,
+                "main_heard": main_heard,
+                "main_total": main_tr,
+                "main_pct": (100.0 * main_heard / main_tr) if main_tr else 0.0,
+                "extra_heard": extra_heard,
+                "extra_total": extra_tr,
+                "extra_pct": (100.0 * extra_heard / extra_tr) if extra_tr else 0.0,
                 "next_unheard": next_unheard,
             })
         return results
@@ -14063,6 +14905,8 @@ class DopamineSpekWindow(QMainWindow):
         completed: bool = False,
         force_save: bool = False,
     ) -> None:
+        if not getattr(self, "stats_collection_enabled", True):
+            return
         tk = make_track_tag_key(meta.artist, meta.album, meta.title)
         if not tk or tk == "||":
             return
@@ -14123,13 +14967,18 @@ class DopamineSpekWindow(QMainWindow):
         if not hasattr(self, "disco_body_lay"):
             return
         self._clear_layout(self.disco_body_lay)
+        tracked_parts = []
         if self.discography_folders:
-            self.disco_folders_lbl.setText("Отслеживаемые папки: " + " · ".join(self.discography_folders))
+            tracked_parts.append("Основные: " + " · ".join(self.discography_folders))
+        if getattr(self, "discography_extras_folders", []):
+            tracked_parts.append("Лайвы и инструменталы: " + " · ".join(self.discography_extras_folders))
+        if tracked_parts:
+            self.disco_folders_lbl.setText("  |  ".join(tracked_parts))
         else:
             self.disco_folders_lbl.setText("Добавьте папку с полными дискографиями артистов, чтобы видеть % прослушивания.")
         prog = self._compute_discography_progress()
         if not prog:
-            empty = QLabel("Пока нет треков из папок дискографий.\nНажмите «+ Добавить папку дискографий», чтобы начать отслеживание.")
+            empty = QLabel("Пока нет треков из папок дискографий.\nНажмите «Добавить дискографию исполнителя», чтобы начать отслеживание.")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setStyleSheet("color: #64748B; font-size: 13.5px; padding: 48px; border: none;")
             self.disco_body_lay.addWidget(empty)
@@ -14177,8 +15026,13 @@ class DopamineSpekWindow(QMainWindow):
             name_b.clicked.connect(lambda _=False, a=entry["artist"]: self._open_artist_page(a))
             top.addWidget(name_b, 0)
             is_art_done = entry["pct"] >= 99.9
-            pct_lbl = QLabel(f"{int(round(entry['pct']))}% · {entry['heard']} / {entry['total']} треков")
-            pct_lbl.setStyleSheet(f"color: {'#4ADE80' if is_art_done else '#93C5FD'}; font-family: Consolas, monospace; font-size: 12px; font-weight: 600; border: none;")
+            breakdown = f"Общий: {int(round(entry['pct']))}% · {entry['heard']}/{entry['total']}"
+            if entry.get("main_total", 0) > 0:
+                breakdown += f"  |  Основные: {int(round(entry['main_pct']))}% ({entry['main_heard']}/{entry['main_total']})"
+            if entry.get("extra_total", 0) > 0:
+                breakdown += f"  |  Лайвы/инструм.: {int(round(entry['extra_pct']))}% ({entry['extra_heard']}/{entry['extra_total']})"
+            pct_lbl = QLabel(breakdown)
+            pct_lbl.setStyleSheet(f"color: {'#4ADE80' if is_art_done else '#93C5FD'}; font-family: Consolas, monospace; font-size: 11.5px; font-weight: 600; border: none;")
             top.addWidget(pct_lbl, 0)
             top.addStretch(1)
             nxt = entry["next_unheard"]
@@ -14242,6 +15096,15 @@ class DopamineSpekWindow(QMainWindow):
                 anl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                 anl.setStyleSheet("color: #E2E8F0; font-size: 12.5px; font-weight: 600; border: none; background: transparent;")
                 arow.addWidget(anl, 1)
+                r_type = alb.get("rel_type", "АЛЬБОМ")
+                r_fg, r_bg = _release_badge_style(r_type)
+                type_badge = QLabel(r_type)
+                type_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                type_badge.setStyleSheet(
+                    f"QLabel {{ background: {r_bg}; color: {r_fg}; border: none; border-radius: 5px; "
+                    "padding: 2px 7px; font-size: 10px; font-weight: 700; }}"
+                )
+                arow.addWidget(type_badge, 0)
                 if yr_txt:
                     yrl = QLabel(yr_txt)
                     yrl.setStyleSheet("color: #64748B; font-family: Consolas, monospace; font-size: 11px; border: none; background: transparent;")
@@ -14401,7 +15264,7 @@ class DopamineSpekWindow(QMainWindow):
             rb = RatingButton(self.track_ratings.get(m.path, 0), "", 46, 26, parent=row)
             rb.ratingChanged.connect(lambda val, p=m.path: self._set_track_rating(p, val))
             rl.addWidget(rb)
-            row.clicked.connect(lambda idx=i, k=key: self._play_album_key(k, idx))
+            row.clicked.connect(lambda _m=m, _aq=list(atr): (setattr(self, "_active_album_queue", _aq), self._play_track(_m, "album", resume_override_sec=0)))
             row.contextRequested.connect(lambda gpos, mm=m: self._show_track_context_menu(mm, gpos))
             lcl.addWidget(row)
         self.alb_tracks_layout.addWidget(list_card)
@@ -14553,13 +15416,17 @@ class DopamineSpekWindow(QMainWindow):
             self._last_pos_tick_ms = pos
             return
         dur = self.player.duration()
-        # Честный подсчёт прослушивания: копим ТОЛЬКО реальные секунды воспроизведения по monotonic-часам
-        # (перемотка ползунка за порог 60% НИКОГДА не засчитывает трек!)
+        _stats_on = getattr(self, "stats_collection_enabled", True)
+        _lfm_on = bool(getattr(self, "lastfm_enabled", False) and getattr(self, "lastfm_session_key", ""))
+        # Честный подсчёт прослушивания: при выключенной внутренней статистике и выключенном Last.fm — нулевая нагрузка
         if (
-            self.stats_threshold_enabled
+            ((_stats_on and self.stats_threshold_enabled) or _lfm_on)
             and self.current_playing_path
             and not self._is_track_skipped(self.current_playing_path)
-            and self._play_logged_for_path != self.current_playing_path
+            and (
+                (_stats_on and self.stats_threshold_enabled and self._play_logged_for_path != self.current_playing_path)
+                or (_lfm_on and getattr(self, "_lastfm_scrobbled_for_path", "") != self.current_playing_path)
+            )
             and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         ):
             last_w = getattr(self, "_last_wall_tick", 0.0)
@@ -14577,14 +15444,18 @@ class DopamineSpekWindow(QMainWindow):
             if dur > 0 and self._play_acc_ms >= max(1000, need_ms):
                 meta = next((t for t in self.tracks if t.path == self.current_playing_path), None)
                 if meta:
-                    self._log_play_event(meta)
-                    self._record_track_progress(meta, dur / 1000.0, dur / 1000.0, completed=True, force_save=True)
-                    self._play_logged_for_path = meta.path
+                    if _stats_on and self.stats_threshold_enabled and self._play_logged_for_path != meta.path:
+                        self._log_play_event(meta)
+                        self._record_track_progress(meta, dur / 1000.0, dur / 1000.0, completed=True, force_save=True)
+                        self._play_logged_for_path = meta.path
+                    if _lfm_on and getattr(self, "_lastfm_scrobbled_for_path", "") != meta.path:
+                        self._lastfm_send_scrobble(meta)
+                        self._lastfm_scrobbled_for_path = meta.path
         else:
             self._last_wall_tick = now_mono
             self._last_pos_tick_ms = pos
-        # Единый лёгкий таймер прогресса: обновление ТОЛЬКО ползунка и времени (250 мс = 4 раза/сек)
-        if self.current_playing_path and dur > 0 and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+        # Запись прогресса на диск выполняется ТОЛЬКО если включён сбор внутренней статистики
+        if _stats_on and self.current_playing_path and dur > 0 and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             cur_meta = next((t for t in self.tracks if t.path == self.current_playing_path), None)
             if cur_meta is not None:
                 self._record_track_progress(cur_meta, pos / 1000.0, dur / 1000.0)
@@ -14710,9 +15581,12 @@ class DopamineSpekWindow(QMainWindow):
             self._save_state()
 
     def _play_queue_item(self, item: QListWidgetItem) -> None:
-        idx = self.queue_list.row(item)
-        if 0 <= idx < len(self.queue):
-            self._play_track(self.queue[idx], "queue")
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if not path:
+            return
+        meta = next((t for t in self.queue if t.path == path), None)
+        if meta is not None:
+            self._play_track(meta, "queue")
 
     def _save_playlist(self) -> None:
         if not self.queue:
@@ -14773,6 +15647,7 @@ class DopamineSpekWindow(QMainWindow):
             "album_ratings": self.album_ratings,
             "skipped_tracks": sorted(self.skipped_tracks),
             "discography_folders": self.discography_folders,
+            "discography_extras_folders": getattr(self, "discography_extras_folders", []),
             "listen_later": self.listen_later,
             "normalizer_enabled": self.normalizer_enabled,
             "loudness_gain_cache": dict(list(self.loudness_gain_cache.items())[-2000:]),
@@ -14794,9 +15669,15 @@ class DopamineSpekWindow(QMainWindow):
             "trash_enabled": self.trash_enabled,
             "trash_items": self.trash_items,
             "listen_later_auto_remove": self.listen_later_auto_remove,
+            "stats_collection_enabled": getattr(self, "stats_collection_enabled", True),
             "stats_threshold_enabled": self.stats_threshold_enabled,
             "stats_threshold_mode": self.stats_threshold_mode,
             "stats_threshold_value": self.stats_threshold_value,
+            "lastfm_enabled": getattr(self, "lastfm_enabled", False),
+            "lastfm_username": getattr(self, "lastfm_username", ""),
+            "lastfm_api_key": getattr(self, "lastfm_api_key", ""),
+            "lastfm_api_secret": getattr(self, "lastfm_api_secret", ""),
+            "lastfm_session_key": getattr(self, "lastfm_session_key", ""),
             "fft_size": self.fft_size,
             "max_analyze_seconds": self.max_analyze_seconds,
             "show_cutoff_line": self.show_cutoff_line,
@@ -14864,9 +15745,46 @@ class DopamineSpekWindow(QMainWindow):
             return
         try:
             raw = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+            cached_lib: Dict[str, dict] = {}
+            if LIBRARY_CACHE_FILE.exists():
+                try:
+                    raw_cache = json.loads(LIBRARY_CACHE_FILE.read_text(encoding="utf-8"))
+                    if isinstance(raw_cache, dict):
+                        cached_lib = {str(k): v for k, v in raw_cache.items() if isinstance(v, dict)}
+                except Exception:
+                    cached_lib = {}
+            self._library_cache_mem = cached_lib
+            # Мгновенная загрузка библиотеки из library_cache.json (без синхронного чтения тегов на старте!)
             for p in raw.get("tracks", []):
-                if os.path.exists(p):
-                    self.tracks.append(read_track_meta(p))
+                if not p:
+                    continue
+                ce = cached_lib.get(p)
+                if isinstance(ce, dict) and ce.get("title"):
+                    self.tracks.append(_track_meta_from_cache_dict(ce))
+                elif os.path.exists(p):
+                    try:
+                        st = os.stat(p)
+                        ct = float(getattr(st, "st_ctime", st.st_mtime) or 0.0)
+                        sz = int(st.st_size)
+                    except Exception:
+                        ct, sz = 0.0, 0
+                    self.tracks.append(TrackMeta(
+                        path=p,
+                        title=Path(p).stem,
+                        artist="Неизвестный исполнитель",
+                        album="",
+                        album_artist="",
+                        year="",
+                        genre="",
+                        track_number="",
+                        comment="",
+                        fmt=Path(p).suffix.lstrip(".").upper(),
+                        bitrate_kbps=0,
+                        sample_rate=0,
+                        size_bytes=sz,
+                        duration_sec=0.0,
+                        added_time=ct,
+                    ))
             self.playlists = raw.get("playlists", {})
             self.custom_sections = raw.get("custom_sections", [])
             self.custom_orders = raw.get("custom_orders", {})
@@ -14874,6 +15792,7 @@ class DopamineSpekWindow(QMainWindow):
             self.track_tag_ratings = {str(k): int(v) for k, v in raw.get("track_tag_ratings", {}).items() if 1 <= int(v) <= 10}
             self.album_ratings = {str(k): int(v) for k, v in raw.get("album_ratings", {}).items() if 1 <= int(v) <= 10}
             self.discography_folders = [str(f) for f in raw.get("discography_folders", []) if isinstance(f, str) and f]
+            self.discography_extras_folders = [str(f) for f in raw.get("discography_extras_folders", []) if isinstance(f, str) and f]
             # Восстановление вечных оценок по тегам (artist|album|title), если файл перемещался или передобавлялся
             for t in self.tracks:
                 tk = make_track_tag_key(t.artist, t.album, t.title)
@@ -14902,9 +15821,15 @@ class DopamineSpekWindow(QMainWindow):
             self.trash_enabled = bool(raw.get("trash_enabled", False))
             self.trash_items = [x for x in raw.get("trash_items", []) if isinstance(x, dict)]
             self.listen_later_auto_remove = bool(raw.get("listen_later_auto_remove", False))
+            self.stats_collection_enabled = bool(raw.get("stats_collection_enabled", True))
             self.stats_threshold_enabled = bool(raw.get("stats_threshold_enabled", True))
             self.stats_threshold_mode = "seconds" if raw.get("stats_threshold_mode") == "seconds" else "percent"
             self.stats_threshold_value = max(1, min(600, int(raw.get("stats_threshold_value", 50))))
+            self.lastfm_enabled = bool(raw.get("lastfm_enabled", False))
+            self.lastfm_username = str(raw.get("lastfm_username", "") or "")
+            self.lastfm_api_key = str(raw.get("lastfm_api_key", "") or "")
+            self.lastfm_api_secret = str(raw.get("lastfm_api_secret", "") or "")
+            self.lastfm_session_key = str(raw.get("lastfm_session_key", "") or "")
             self.fft_size = 4096 if int(raw.get("fft_size", 2048)) == 4096 else 2048
             ma = int(raw.get("max_analyze_seconds", 60))
             self.max_analyze_seconds = ma if ma in (30, 60, 120) else 60
@@ -14942,7 +15867,7 @@ class DopamineSpekWindow(QMainWindow):
             dc_mode = raw.get("directcut_save_mode", "ask")
             self.directcut_save_mode = dc_mode if dc_mode in ("ask", "replace", "copy") else "ask"
             # Пересканируем все подключённые папки и папки пользовательских разделов без пропуска из-за кэша
-            scan_dirs = set(self.tracked_folders) | set(self.discography_folders)
+            scan_dirs = set(self.tracked_folders) | set(self.discography_folders) | set(self.discography_extras_folders)
             for sec in list(self.custom_sections):
                 folder = sec.get("folder", "")
                 if folder:
