@@ -424,9 +424,11 @@ class CoverCarouselWidget(QWidget):
         self._anim_start: float = 0.0
         self._anim_start_ts: float = 0.0
         self._anim_duration_sec: float = 0.32
+        self._easing = QEasingCurve(QEasingCurve.Type.OutCubic)
         self._hit_rects: List[Tuple[int, QRectF]] = []
         self._border_pen = QPen(QColor(255, 255, 255, 55), 1.5)
         self._anim_timer = QTimer(self)
+        self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._on_anim_tick)
 
@@ -436,8 +438,8 @@ class CoverCarouselWidget(QWidget):
             self._anim_offset = self._anim_target
             self._anim_timer.stop()
         else:
-            # Ease OutCubic (60 FPS)
-            eased = 1.0 - (1.0 - t) ** 3
+            # Ease OutCubic (60 FPS, PreciseTimer 16ms)
+            eased = self._easing.valueForProgress(max(0.0, min(1.0, t)))
             self._anim_offset = self._anim_start + (self._anim_target - self._anim_start) * eased
         self.update()
 
@@ -530,7 +532,7 @@ class CoverCarouselWidget(QWidget):
             rc = QRectF(cx + tx - sz * 0.5, cy - sz * 0.5, sz, sz)
             p.setOpacity(max(0.18, min(1.0, op)))
             p.drawPixmap(rc, pm, QRectF(0.0, 0.0, float(pm.width()), float(pm.height())))
-            if ad < 0.35:
+            if n > 1 and ad < 0.35:
                 p.setOpacity(max(0.0, 1.0 - ad / 0.35))
                 p.setPen(self._border_pen)
                 p.setBrush(Qt.BrushStyle.NoBrush)
@@ -2429,6 +2431,8 @@ class TagAndCoverPickerDialog(QDialog):
             }
             QLineEdit:focus { border: 1px solid #1692ff; }
             QCheckBox { color: #dce3ed; font-size: 12px; spacing: 8px; }
+            QCheckBox::indicator { width: 16px; height: 16px; border: 1.5px solid #64748b; border-radius: 4px; background-color: #1e293b; }
+            QCheckBox::indicator:checked { background-color: #2563eb; border-color: #3b82f6; }
         """)
 
         lay = QVBoxLayout(self)
@@ -6375,22 +6379,24 @@ class PiPCoverWindow(QDialog):
         prog_row.addWidget(self.remain_lbl)
         cl.addLayout(prog_row)
 
-        # Железная центровка ВСЕГО нижнего ряда из 9 кнопок (Фото 1) через QGridLayout (stretch 1 : 0 : 1)
+        # Железная центровка нижнего ряда мини-плеера (Play/Pause строго под серединой обложки) через QGridLayout (1 : 0 : 1)
         btn_wrap = QWidget(self.ctrl_bar)
         btn_wrap.setStyleSheet("background: transparent; border: none;")
         btn_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         btn_grid = QGridLayout(btn_wrap)
         btn_grid.setContentsMargins(0, 0, 0, 0)
-        btn_grid.setHorizontalSpacing(0)
+        btn_grid.setHorizontalSpacing(6)
         btn_grid.setColumnStretch(0, 1)
         btn_grid.setColumnStretch(1, 0)
         btn_grid.setColumnStretch(2, 1)
 
-        btn_inner = QWidget(btn_wrap)
-        btn_inner.setStyleSheet("background: transparent; border: none;")
-        btn_row = QHBoxLayout(btn_inner)
-        btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(6)
+        left_mini_btns = QHBoxLayout()
+        left_mini_btns.setContentsMargins(0, 0, 0, 0)
+        left_mini_btns.setSpacing(6)
+        left_mini_btns.addStretch(1)
+        right_mini_btns = QHBoxLayout()
+        right_mini_btns.setContentsMargins(0, 0, 0, 0)
+        right_mini_btns.setSpacing(6)
         self.vol_btn = _AppleMiniIconBtn("volume", 26)
         self.vol_btn.setToolTip("Громкость (крутите колёсико мыши или нажмите)")
         self.vol_btn.installEventFilter(self)
@@ -6420,34 +6426,15 @@ class PiPCoverWindow(QDialog):
         self.que_btn = _AppleMiniIconBtn("queue", 26)
         self.que_btn.clicked.connect(lambda: self.set_mode("cover" if self._mode == "queue" else "queue"))
 
-        for w_btn in (
-            self.vol_btn,
-            self.rep_off_btn,
-            self.rep_btn,
-            self.prev_btn,
-            self.play_btn,
-            self.next_btn,
-            self.shuf_btn,
-            self.que_btn,
-        ):
-            btn_row.addWidget(w_btn, 0, Qt.AlignmentFlag.AlignCenter)
-        btn_grid.addWidget(btn_inner, 0, 1, Qt.AlignmentFlag.AlignCenter)
+        for w_btn in (self.vol_btn, self.rep_off_btn, self.rep_btn, self.prev_btn):
+            left_mini_btns.addWidget(w_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        btn_grid.addLayout(left_mini_btns, 0, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        btn_grid.addWidget(self.play_btn, 0, 1, Qt.AlignmentFlag.AlignCenter)
+        for w_btn in (self.next_btn, self.shuf_btn, self.que_btn):
+            right_mini_btns.addWidget(w_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        right_mini_btns.addStretch(1)
+        btn_grid.addLayout(right_mini_btns, 0, 2, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         cl.addWidget(btn_wrap)
-
-        # Компактная полупрозрачная пилла громкости поверх обложки вместо чёрного QToolTip
-        self._vol_pill = QLabel("", self)
-        self._vol_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._vol_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._vol_pill.setStyleSheet(
-            "QLabel { background: rgba(15, 23, 42, 215); color: #F8FAFC; "
-            "border: 1px solid rgba(96, 165, 250, 0.35); border-radius: 13px; "
-            "padding: 4px 12px; font-size: 12px; font-weight: 700; }"
-        )
-        self._vol_pill.hide()
-        self._vol_pill_timer = QTimer(self)
-        self._vol_pill_timer.setSingleShot(True)
-        self._vol_pill_timer.setInterval(1100)
-        self._vol_pill_timer.timeout.connect(self._vol_pill.hide)
 
         self.card_lay.addWidget(self.ctrl_bar, 0)
         self.set_mode("cover")
@@ -6474,8 +6461,6 @@ class PiPCoverWindow(QDialog):
 
     def set_mode(self, mode: str) -> None:
         self._mode = mode
-        if hasattr(self, "_vol_pill"):
-            self._vol_pill.hide()
         self.lyr_btn.set_active(mode == "lyrics")
         self.que_btn.set_active(mode == "queue")
         if hasattr(self, "bar_close_btn"):
@@ -6538,17 +6523,8 @@ class PiPCoverWindow(QDialog):
         self._update_cover_pixmap()
 
     def _show_volume_pill(self, vol: int) -> None:
-        if not hasattr(self, "_vol_pill"):
-            return
-        label_prefix = "Без звука" if vol == 0 else "Громкость"
-        self._vol_pill.setText(f"{label_prefix}: {vol}%")
-        self._vol_pill.adjustSize()
-        px = max(12, (self.width() - self._vol_pill.width()) // 2)
-        py = max(44, self.height() - self.ctrl_bar.height() - self._vol_pill.height() - 12)
-        self._vol_pill.move(px, py)
-        self._vol_pill.show()
-        self._vol_pill.raise_()
-        self._vol_pill_timer.start()
+        # Всплывающая плашка «Громкость XX%» поверх обложки отключена
+        return
 
     def _step_host_volume(self, delta: int) -> None:
         nv = max(0, min(100, self.host.vol_slider.value() + delta))
@@ -6565,7 +6541,6 @@ class PiPCoverWindow(QDialog):
                 self._active_vol_pct_lbl.setText(f"{nv}%")
             except RuntimeError:
                 pass
-        self._show_volume_pill(nv)
 
     def eventFilter(self, obj, event) -> bool:
         if event.type() == QEvent.Type.Wheel and obj in (
@@ -6608,12 +6583,25 @@ class PiPCoverWindow(QDialog):
                 owner._step_host_volume(delta)
                 event.accept()
 
+        class _VolWheelSlider(QSlider):
+            def wheelEvent(self, event) -> None:
+                delta = 5 if event.angleDelta().y() > 0 else -5
+                owner._step_host_volume(delta)
+                event.accept()
+
+        class _VolWheelLabel(QLabel):
+            def wheelEvent(self, event) -> None:
+                delta = 5 if event.angleDelta().y() > 0 else -5
+                owner._step_host_volume(delta)
+                event.accept()
+
         dlg = _VolWheelPopup(self, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
         dlg.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         dlg.setMouseTracking(True)
         outer = QVBoxLayout(dlg)
         outer.setContentsMargins(0, 0, 0, 0)
         card = _VolWheelCard(dlg)
+        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         card.setMouseTracking(True)
         card.setStyleSheet(
             "QFrame { background-color: #162235; border: 1px solid #26364d; border-radius: 12px; }"
@@ -6623,12 +6611,12 @@ class PiPCoverWindow(QDialog):
         lay = QHBoxLayout(card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(10)
-        sl = QSlider(Qt.Orientation.Horizontal)
+        sl = _VolWheelSlider(Qt.Orientation.Horizontal)
         sl.setRange(0, 100)
         cur_v = self.host.vol_slider.value()
         sl.setValue(cur_v)
         sl.setFixedWidth(124)
-        pct_lbl = QLabel(f"{cur_v}%")
+        pct_lbl = _VolWheelLabel(f"{cur_v}%")
         pct_lbl.setFixedWidth(34)
         pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         def _on_val(val: int) -> None:
@@ -6820,8 +6808,6 @@ class PiPCoverWindow(QDialog):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if hasattr(self, "_vol_pill") and self._vol_pill.isVisible():
-            self._vol_pill.hide()
         if self._mode == "cover":
             self.cover_top_bar.setGeometry(0, 0, self.width(), 34)
             self.cover_top_bar.raise_()
@@ -7654,7 +7640,7 @@ class StatsPanel(QWidget):
         k2_t = QLabel("САМАЯ ДЛИННАЯ СЕРИЯ")
         k2_t.setStyleSheet("font-size: 10.5px; font-weight: 700; color: #94A3B8; letter-spacing: 0.6px; border: none;")
         self.kpi_streak_lbl = QLabel("0 дней")
-        self.kpi_streak_lbl.setStyleSheet("font-size: 24px; font-weight: 800; color: #FDBA74; border: none;")
+        self.kpi_streak_lbl.setStyleSheet("font-size: 24px; font-weight: 800; color: #f8fafc; border: none;")
         self.kpi_streak_sub = QLabel("Дней подряд с прослушиваниями")
         self.kpi_streak_sub.setStyleSheet("font-size: 11.5px; color: #94A3B8; border: none;")
         k2l.addWidget(k2_t)
@@ -8857,6 +8843,7 @@ class DopamineSpekWindow(QMainWindow):
         self.skipped_tracks: set = set()
         self.listen_later: List[Dict[str, str]] = []  # [{"key", "artist", "album"}]
         self.selected_album_key: Optional[str] = None
+        self._selected_track_by_album: Dict[str, str] = {}
         self.normalizer_enabled: bool = False
         self.normalizer_target_db: float = -14.0  # fixed internal target
         self.album_chain_enabled: bool = False
@@ -9322,11 +9309,13 @@ class DopamineSpekWindow(QMainWindow):
         bl.setColumnStretch(0, 1)
         bl.setColumnStretch(1, 0)
         bl.setColumnStretch(2, 1)
+        bl.setColumnMinimumWidth(0, 220)
+        bl.setColumnMinimumWidth(2, 220)
 
         left_zone = QWidget()
         left_zone.setStyleSheet("background: transparent; border: none;")
-        left_zone.setMinimumWidth(220)
-        left_zone.setMaximumWidth(380)
+        left_zone.setMinimumWidth(0)
+        left_zone.setMaximumWidth(16777215)
         left_zone.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         ll = QHBoxLayout(left_zone)
         ll.setContentsMargins(0, 0, 0, 0)
@@ -9454,6 +9443,9 @@ class DopamineSpekWindow(QMainWindow):
 
         right_zone = QWidget()
         right_zone.setStyleSheet("background: transparent; border: none;")
+        right_zone.setMinimumWidth(0)
+        right_zone.setMaximumWidth(16777215)
+        right_zone.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         rl = QHBoxLayout(right_zone)
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(10)
@@ -9473,7 +9465,7 @@ class DopamineSpekWindow(QMainWindow):
         self.vol_slider.seekRequested.connect(self._on_volume_changed)
         self.vol_slider.installEventFilter(self)
         rl.addWidget(self.vol_slider)
-        bl.addWidget(right_zone, 0, 2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bl.addWidget(right_zone, 0, 2, Qt.AlignmentFlag.AlignVCenter)
 
         main_layout.addWidget(bottom)
 
@@ -12939,16 +12931,18 @@ class DopamineSpekWindow(QMainWindow):
         container.setUpdatesEnabled(False)
         try:
             self._clear_layout(trl)
-            _sel_map = getattr(self, "_artist_selected_track_by_album", None)
+            _sel_map = getattr(self, "_selected_track_by_album", None)
             if not isinstance(_sel_map, dict):
                 _sel_map = {}
-                self._artist_selected_track_by_album = _sel_map
+                self._selected_track_by_album = _sel_map
             _cur_alb_key = make_album_key(active_tracks[0].album_artist or active_tracks[0].artist, active_tracks[0].album) if active_tracks else ""
-            if _cur_alb_key and self.current_playing_path and any(x.path == self.current_playing_path for x in active_tracks):
+            _album_has_playing = bool(self.current_playing_path) and any(x.path == self.current_playing_path for x in active_tracks)
+            if _cur_alb_key and _album_has_playing:
                 _sel_map[_cur_alb_key] = self.current_playing_path
             _remembered_path = _sel_map.get(_cur_alb_key, "")
             for i, m in enumerate(active_tracks):
-                is_cur = (m.path == self.current_playing_path) or (bool(_remembered_path) and m.path == _remembered_path and not self.current_playing_path)
+                is_playing_this = (m.path == self.current_playing_path)
+                is_cur = is_playing_this or ((not _album_has_playing) and bool(_remembered_path) and m.path == _remembered_path)
                 is_skip = self._is_track_skipped(m.path)
                 r = _TrackRowFrame(m.path)
                 r.setFrameShape(QFrame.Shape.NoFrame)
@@ -12958,7 +12952,7 @@ class DopamineSpekWindow(QMainWindow):
                 )
                 rl = QHBoxLayout(r)
                 rl.setContentsMargins(10, 7, 10, 7)
-                rl.setSpacing(10)
+                rl.setSpacing(0)
 
                 slot = QWidget(r)
                 slot.setFixedSize(22, 18)
@@ -12970,7 +12964,7 @@ class DopamineSpekWindow(QMainWindow):
                 num_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 num_lbl.setStyleSheet(f"color: {'#60A5FA' if is_cur else '#64748B'}; font-size: 11.5px; border: none; background: transparent;")
                 eq_w = LiveEqualizerWidget("#60A5FA", slot)
-                show_eq = is_cur and is_playing
+                show_eq = is_playing_this and is_playing
                 eq_w.setVisible(show_eq)
                 eq_w.set_active(show_eq)
                 num_lbl.setVisible(not show_eq)
@@ -13014,11 +13008,14 @@ class DopamineSpekWindow(QMainWindow):
                 dl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 dl.setStyleSheet(f"color: {'#60A5FA' if is_cur else '#94A3B8'}; font-family: Consolas, monospace; font-size: 11.5px; border: none; background: transparent;")
                 rl.addWidget(slot, 0)
+                rl.addSpacing(10)
                 rl.addWidget(tl, 1)
+                rl.addSpacing(16)
                 rl.addWidget(skip_btn, 0)
+                rl.addSpacing(10)
                 rl.addWidget(dl, 0)
                 r.clicked.connect(lambda mm=m, _aq=list(active_tracks), _ak=_cur_alb_key: (
-                    getattr(self, "_artist_selected_track_by_album", {}).update({_ak: mm.path}) if _ak else None,
+                    getattr(self, "_selected_track_by_album", {}).update({_ak: mm.path}) if _ak else None,
                     setattr(self, "_active_album_queue", _aq),
                     self._play_track(mm, "album"),
                 ))
@@ -13039,6 +13036,8 @@ class DopamineSpekWindow(QMainWindow):
                 _ak, active_tracks = groups[idx]
                 first_playable = next((t for t in active_tracks if not self._is_track_skipped(t.path)), None)
                 if first_playable is not None:
+                    if _ak and hasattr(self, "_selected_track_by_album"):
+                        self._selected_track_by_album[_ak] = first_playable.path
                     self._active_artist_queue = list(active_tracks)
                     self._active_album_queue = list(active_tracks)
                     self._play_track(first_playable, "album", resume_override_sec=0)
@@ -13269,21 +13268,28 @@ class DopamineSpekWindow(QMainWindow):
         left_col.addStretch(1)
         cols.addWidget(left_wrap, 26, Qt.AlignmentFlag.AlignTop)
 
-        # CENTER COLUMN: 60 FPS QPainter-карусель + центровка названия + мгновенное обновление треков
+        # CENTER COLUMN: 60 FPS QPainter-карусель + центровка названия + компактная высота под контент
+        _is_single_album = (len(alb_list) == 1)
         mid_card = QFrame()
         mid_card.setFrameShape(QFrame.Shape.NoFrame)
         mid_card.setMinimumWidth(0)
-        mid_card.setMinimumHeight(460)
         self._artist_mid_card = mid_card
-        mid_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+        if _is_single_album:
+            mid_card.setMaximumWidth(420)
+            mid_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        else:
+            mid_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         mid_card.setStyleSheet("QFrame { background: #131C2E; border: none; border-radius: 14px; }")
         mcl = QVBoxLayout(mid_card)
-        mcl.setContentsMargins(16, 14, 16, 14)
-        mcl.setSpacing(6)
+        mcl.setContentsMargins(16, 16, 16, 16)
+        mcl.setSpacing(8)
         mcl.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         prev_idx = getattr(self, "_artist_prev_album_idx", sel_idx)
         carousel = CoverCarouselWidget(mid_card)
+        if _is_single_album:
+            carousel.setFixedHeight(160)
+            carousel.setMinimumWidth(160)
         raw_covers = [extract_cover_pixmap(al_tr[0].path, 420) for _ak, al_tr in alb_list]
         carousel.set_covers(raw_covers, sel_idx, start_idx=prev_idx if animate_coverflow else None)
         carousel.indexSelected.connect(lambda new_i: self._select_artist_album(new_i, animate=True))
@@ -13307,8 +13313,10 @@ class DopamineSpekWindow(QMainWindow):
         self._artist_tracks_layout.setSpacing(2)
         mcl.addWidget(self._artist_tracks_container)
         self._fill_artist_track_rows(active_tracks)
-        mcl.addStretch(1)
-        cols.addWidget(mid_card, 44, Qt.AlignmentFlag.AlignTop)
+        if _is_single_album:
+            cols.addWidget(mid_card, 44, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        else:
+            cols.addWidget(mid_card, 44, Qt.AlignmentFlag.AlignTop)
 
         # RIGHT COLUMN: строго треки текущего исполнителя
         right_wrap = QWidget()
