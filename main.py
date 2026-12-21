@@ -4148,7 +4148,7 @@ def _search_itunes_catalog(query: str, limit: int = 25, timeout_sec: int = 4, co
 def _fast_ytdlp_audio_opts(timeout_sec: int = 8, mobile_clients: bool = False) -> dict:
     """Надёжные опции yt_dlp для быстрого получения прямого аудиопотока."""
     opts: dict = {
-        "format": "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio/best",
+        "format": "bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[ext=mp3][protocol^=http][protocol!*=m3u8]/bestaudio[protocol^=http][protocol!*=m3u8][protocol!*=dash]/bestaudio[ext=m4a]/bestaudio/best",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
@@ -4165,6 +4165,18 @@ def _fast_ytdlp_audio_opts(timeout_sec: int = 8, mobile_clients: bool = False) -
             }
         }
     return opts
+
+
+def _is_progressive_http_url(url: str, proto: str = "") -> bool:
+    if not url or not url.startswith("http"):
+        return False
+    ul = url.lower()
+    pl = (proto or "").lower()
+    if any(bad in pl for bad in ("m3u8", "hls", "dash", "ism", "f4m")):
+        return False
+    if any(bad in ul for bad in (".m3u8", "/manifest/", ".mpd", "hls_playlist")):
+        return False
+    return True
 
 
 def _extract_stream_url_from_info(info: dict, target_dur: float = 0.0) -> str:
@@ -4188,15 +4200,42 @@ def _extract_stream_url_from_info(info: dict, target_dur: float = 0.0) -> str:
         valid_entries.sort(key=lambda x: x[0])
         return valid_entries[0][1]
     stream_url = str(info.get("url") or "")
-    if stream_url.startswith("http"):
+    stream_proto = str(info.get("protocol") or "")
+    if _is_progressive_http_url(stream_url, stream_proto):
         return stream_url
-    fmts = info.get("formats") or []
-    for f in reversed(fmts):
-        if isinstance(f, dict) and f.get("acodec") not in (None, "none") and str(f.get("url") or "").startswith("http"):
-            return str(f["url"])
-    for f in reversed(fmts):
-        if isinstance(f, dict) and str(f.get("url") or "").startswith("http"):
-            return str(f["url"])
+    fmts = [f for f in (info.get("formats") or []) if isinstance(f, dict)]
+    # 1) Приоритет: прямой прогрессивный аудиопоток без видео (m4a / mp3 / aac / ogg)
+    preferred_audio = []
+    any_audio = []
+    any_prog = []
+    for f in fmts:
+        fu = str(f.get("url") or "")
+        fp = str(f.get("protocol") or "")
+        if not _is_progressive_http_url(fu, fp):
+            continue
+        ac = str(f.get("acodec") or "none").lower()
+        vc = str(f.get("vcodec") or "none").lower()
+        ext = str(f.get("ext") or "").lower()
+        abr = float(f.get("abr") or f.get("tbr") or 0.0)
+        if ac != "none":
+            if vc == "none":
+                score = abr
+                if ext in ("m4a", "mp4", "mp3", "aac"):
+                    score += 500.0
+                preferred_audio.append((score, fu))
+            else:
+                any_audio.append((abr, fu))
+        else:
+            any_prog.append((abr, fu))
+    if preferred_audio:
+        preferred_audio.sort(key=lambda x: x[0], reverse=True)
+        return preferred_audio[0][1]
+    if any_audio:
+        any_audio.sort(key=lambda x: x[0], reverse=True)
+        return any_audio[0][1]
+    if any_prog:
+        any_prog.sort(key=lambda x: x[0], reverse=True)
+        return any_prog[0][1]
     return ""
 
 
@@ -4304,10 +4343,10 @@ def _extract_stream_url_fast(source_id: str, online_source: str = "youtube", tim
             timeout=max(6, int(timeout_sec) + 4),
             **_silent_subprocess_kwargs(),
         )
-        lines = (proc.stdout or "").strip().splitlines()
-        stream_url = lines[0].strip() if lines else ""
-        if stream_url.startswith("http"):
-            return stream_url
+        lines = [ln.strip() for ln in (proc.stdout or "").strip().splitlines() if ln.strip()]
+        for ln in lines:
+            if _is_progressive_http_url(ln):
+                return ln
     except Exception:
         pass
     return ""
@@ -4376,40 +4415,79 @@ def _download_online_audio_bg(
     out_dir.mkdir(parents=True, exist_ok=True)
     safe_key = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{online_source}_{source_id}")[-48:]
     out_tpl = str(out_dir / f"{safe_key}.%(ext)s")
+    for existing_cand in out_dir.glob(f"{safe_key}.*"):
+        if existing_cand.is_file() and existing_cand.suffix.lower() not in (".part", ".ytdl", ".tmp"):
+            if existing_cand.stat().st_size > 16384:
+                return str(existing_cand)
+    target_urls: List[str] = []
+    art_t = f"{artist} - {title}".strip(" -") if artist else (title or "").strip()
     if online_source in ("deezer", "itunes"):
-        art_t = f"{artist} {title}".strip()
-        cand = _search_ytmusic_via_lib(art_t, limit=5) or _search_ytmusic_inner_api(art_t, limit=5, timeout_sec=5)
-        if cand:
-            cand.sort(key=lambda pair: pair[0] - (abs(pair[1].duration_sec - duration_sec) if duration_sec > 0 and pair[1].duration_sec > 0 else 0), reverse=True)
-            url = _source_url_for_online(cand[0][1].online_id, "youtube")
-        else:
-            return ""
+        q_ytm = f"{artist} {title}".strip()
+        try:
+            cand = _search_ytmusic_via_lib(q_ytm, limit=5) or _search_ytmusic_inner_api(q_ytm, limit=5, timeout_sec=5)
+            if cand:
+                cand.sort(key=lambda pair: pair[0] - (abs(pair[1].duration_sec - duration_sec) if duration_sec > 0 and pair[1].duration_sec > 0 else 0), reverse=True)
+                u0 = _source_url_for_online(cand[0][1].online_id, "youtube")
+                if u0:
+                    target_urls.append(u0)
+        except Exception:
+            pass
+        if art_t:
+            target_urls.append(f"ytsearch1:{art_t}")
+            target_urls.append(f"scsearch1:{art_t}")
     else:
-        url = _source_url_for_online(source_id, online_source)
-    try:
-        import yt_dlp  # type: ignore
-        opts = {
-            "format": "bestaudio[ext=m4a]/bestaudio",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "socket_timeout": 12,
-            "outtmpl": out_tpl,
-        }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
-    except Exception:
-        cmd = _find_ytdlp_cli()
-        if cmd:
-            subprocess.run(
-                cmd + ["-f", "bestaudio[ext=m4a]/bestaudio", "--no-playlist", "--quiet", "-o", out_tpl, url],
-                capture_output=True,
-                timeout=90,
-                **_silent_subprocess_kwargs(),
-            )
-    for cand in out_dir.glob(f"{safe_key}.*"):
-        if cand.is_file():
-            return str(cand)
+        base_u = _source_url_for_online(source_id, online_source)
+        if base_u:
+            target_urls.append(base_u)
+        if art_t:
+            target_urls.append(f"ytsearch1:{art_t}")
+            target_urls.append(f"scsearch1:{art_t}")
+    if not target_urls:
+        return ""
+    ff_loc = None
+    if imageio_ffmpeg is not None:
+        try:
+            ff_loc = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            ff_loc = None
+    for url in target_urls:
+        try:
+            import yt_dlp  # type: ignore
+            opts = {
+                "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "socket_timeout": 15,
+                "retries": 2,
+                "outtmpl": out_tpl,
+            }
+            if ff_loc:
+                opts["ffmpeg_location"] = ff_loc
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+        except Exception:
+            cmd = _find_ytdlp_cli()
+            if cmd:
+                try:
+                    subprocess.run(
+                        cmd + ["-f", "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best", "--no-playlist", "--quiet", "-o", out_tpl, url],
+                        capture_output=True,
+                        timeout=90,
+                        **_silent_subprocess_kwargs(),
+                    )
+                except Exception:
+                    pass
+        for cand_fp in out_dir.glob(f"{safe_key}.*"):
+            if cand_fp.is_file() and cand_fp.suffix.lower() not in (".part", ".ytdl", ".tmp"):
+                if cand_fp.stat().st_size > 16384:
+                    return str(cand_fp)
+    # Чистим обрывки
+    for leftover in out_dir.glob(f"{safe_key}.*.part"):
+        try:
+            leftover.unlink(missing_ok=True)
+        except Exception:
+            pass
     return ""
 
 
@@ -4649,6 +4727,882 @@ class YtDlpStreamUrlThread(QThread):
             self.urlError.emit(self.track_path, "Не удалось получить аудиопоток — попробуйте другой вариант трека.")
 
 
+class _OnlineCacheFallbackThread(QThread):
+    """Фоновая загрузка онлайн-трека в локальный .online_cache, если прямой поток недоступен для QMediaPlayer."""
+    ready = pyqtSignal(str, str, str)  # (track_path, online_id, local_file_path)
+    failed = pyqtSignal(str, str)      # (track_path, error_text)
+
+    def __init__(self, meta: TrackMeta, cache_dir: Path, parent=None) -> None:
+        super().__init__(parent)
+        self.meta = meta
+        self.cache_dir = cache_dir
+
+    def run(self) -> None:
+        try:
+            fp = _download_online_audio_bg(
+                self.meta.online_id,
+                self.cache_dir,
+                online_source=getattr(self.meta, "online_source", "youtube") or "youtube",
+                artist=self.meta.artist,
+                title=self.meta.title,
+                duration_sec=float(self.meta.duration_sec or 0.0),
+            )
+            if fp and os.path.isfile(fp):
+                self.ready.emit(self.meta.path, self.meta.online_id, fp)
+            else:
+                self.failed.emit(self.meta.path, "Источник не отдал аудиофайл. Попробуйте другой вариант трека.")
+        except Exception as exc:
+            self.failed.emit(self.meta.path, f"Ошибка загрузки аудио в кэш: {exc}")
+
+
+def _ab_fmt_time_cs(ms: float) -> str:
+    ms = max(0.0, float(ms))
+    total_cs = int(round(ms / 10.0))
+    cs = total_cs % 100
+    total_s = total_cs // 100
+    s = total_s % 60
+    m = total_s // 60
+    return f"{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _ab_fmt_ruler_sec(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def _ab_read_audio_badge(file_path: str) -> Tuple[str, float]:
+    """Возвращает строку качества (FLAC 24-bit · 96.0 kHz / MP3 320 kbps · 44.1 kHz) и длительность в мс."""
+    ext = os.path.splitext(file_path)[1].lstrip(".").upper() or "AUDIO"
+    parts = [ext]
+    dur_ms = 0.0
+    try:
+        meta = read_track_meta(file_path)
+        if meta.duration_sec > 0:
+            dur_ms = float(meta.duration_sec) * 1000.0
+        bits = 0
+        try:
+            if mutagen is not None:
+                mf = mutagen.File(file_path)
+                if mf is not None and getattr(mf, "info", None) is not None:
+                    bits = int(getattr(mf.info, "bits_per_sample", 0) or 0)
+                    if dur_ms <= 0 and getattr(mf.info, "length", 0):
+                        dur_ms = float(mf.info.length) * 1000.0
+        except Exception:
+            pass
+        if bits > 0 and ext in ("FLAC", "WAV", "AIFF", "ALAC", "WV"):
+            parts[0] = f"{ext} {bits}-bit"
+        elif meta.bitrate_kbps > 0:
+            parts.append(f"{meta.bitrate_kbps} kbps")
+        if meta.sample_rate > 0:
+            sr_khz = meta.sample_rate / 1000.0
+            sr_txt = f"{sr_khz:.1f} kHz" if abs(sr_khz - round(sr_khz)) > 0.05 else f"{int(round(sr_khz))} kHz"
+            parts.append(sr_txt)
+    except Exception:
+        pass
+    return " · ".join(parts), dur_ms
+
+
+class _AbWaveformThread(QThread):
+    """Быстрое фоновое декодирование волны (до 260 баров) через bundled imageio_ffmpeg."""
+    peaksReady = pyqtSignal(str, list, float)  # (file_path, peaks[0..1], duration_ms)
+
+    def __init__(self, file_path: str, bars: int = 240, parent=None) -> None:
+        super().__init__(parent)
+        self.file_path = file_path
+        self.bars = max(80, int(bars))
+
+    def run(self) -> None:
+        peaks: List[float] = []
+        dur_ms = 0.0
+        try:
+            if imageio_ffmpeg is not None and os.path.isfile(self.file_path):
+                ff = imageio_ffmpeg.get_ffmpeg_exe()
+                cmd = [
+                    ff, "-v", "error", "-i", self.file_path,
+                    "-vn", "-ac", "1", "-ar", "4000",
+                    "-f", "s16le", "-",
+                ]
+                proc = subprocess.run(cmd, capture_output=True, timeout=35, **_silent_subprocess_kwargs())
+                raw = proc.stdout or b""
+                if len(raw) >= 4:
+                    import array
+                    samples = array.array("h")
+                    n_bytes = (len(raw) // 2) * 2
+                    samples.frombytes(raw[:n_bytes])
+                    total = len(samples)
+                    dur_ms = (total / 4000.0) * 1000.0
+                    step = max(1, total // self.bars)
+                    for i in range(self.bars):
+                        s0 = i * step
+                        if s0 >= total:
+                            peaks.append(0.05)
+                            continue
+                        s1 = min(total, s0 + step)
+                        mx = 0
+                        # Выбираем максимум с шагом для скорости
+                        sub_step = max(1, (s1 - s0) // 64)
+                        for j in range(s0, s1, sub_step):
+                            v = samples[j]
+                            if v < 0:
+                                v = -v
+                            if v > mx:
+                                mx = v
+                        peaks.append(min(1.0, mx / 32768.0))
+        except Exception:
+            peaks = []
+        if not peaks:
+            # Безопасная резервная огибающая из хэша файла
+            seed = 0
+            try:
+                with open(self.file_path, "rb") as fh:
+                    buf = fh.read(8192)
+                for b in buf[:256]:
+                    seed = (seed * 31 + b) & 0xFFFFFFFF
+            except Exception:
+                seed = 1337
+            rng = random.Random(seed)
+            for i in range(self.bars):
+                t = i / max(1, self.bars - 1)
+                env = 0.25 + 0.65 * math.sin(math.pi * t) ** 0.7
+                peaks.append(max(0.08, min(1.0, env * (0.45 + 0.55 * rng.random()))))
+        mx_p = max(peaks) if peaks else 1.0
+        if mx_p > 0.01:
+            peaks = [max(0.06, min(1.0, v / mx_p)) for v in peaks]
+        self.peaksReady.emit(self.file_path, peaks, dur_ms)
+
+
+class _AbWaveformWidget(QWidget):
+    """Интерактивная волна A/B сравнения: перетаскиваемые ручки Start/End, 60 FPS курсор, клик-перемотка, шкала времени."""
+    seekRequested = pyqtSignal(float)             # fraction 0..1
+    rangeChanged = pyqtSignal(float, float)       # (start_frac, end_frac)
+
+    def __init__(self, accent_color: str = "#F43F5E", active_bg_tint: str = "#4C1D3D", parent=None) -> None:
+        super().__init__(parent)
+        self.setMinimumHeight(190)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.accent_color = QColor(accent_color)
+        self.active_tint = QColor(active_bg_tint)
+        self.peaks: List[float] = []
+        self.duration_ms: float = 0.0
+        self.play_frac: float = 0.0
+        self.start_frac: float = 0.0
+        self.end_frac: float = 1.0
+        self.is_active_deck: bool = False
+        self.loading_text: str = ""
+        self._drag_mode: Optional[str] = None  # "start" | "end" | "seek"
+
+    def set_peaks(self, peaks: List[float], duration_ms: float) -> None:
+        self.peaks = list(peaks or [])
+        if duration_ms > 0:
+            self.duration_ms = float(duration_ms)
+        self.loading_text = ""
+        self.update()
+
+    def set_loading(self, text: str) -> None:
+        self.loading_text = text
+        self.update()
+
+    def set_play_frac(self, frac: float, active: bool) -> None:
+        f = max(0.0, min(1.0, float(frac)))
+        changed = abs(f - self.play_frac) > 0.0002 or active != self.is_active_deck
+        self.play_frac = f
+        self.is_active_deck = bool(active)
+        if changed:
+            self.update()
+
+    def set_range(self, start_frac: float, end_frac: float) -> None:
+        sf = max(0.0, min(0.98, float(start_frac)))
+        ef = max(sf + 0.02, min(1.0, float(end_frac)))
+        self.start_frac = sf
+        self.end_frac = ef
+        self.update()
+
+    def _wave_rect(self) -> QRectF:
+        return QRectF(14.0, 26.0, max(40.0, self.width() - 28.0), max(80.0, self.height() - 62.0))
+
+    def _x_to_frac(self, x: float) -> float:
+        r = self._wave_rect()
+        return max(0.0, min(1.0, (x - r.left()) / max(1.0, r.width())))
+
+    def _hit_handle(self, pos: QPointF) -> Optional[str]:
+        r = self._wave_rect()
+        sx = r.left() + self.start_frac * r.width()
+        ex = r.left() + self.end_frac * r.width()
+        if abs(pos.x() - sx) <= 14.0 or (pos.y() <= r.top() + 8 and abs(pos.x() - sx) <= 28.0):
+            return "start"
+        if abs(pos.x() - ex) <= 14.0 or (pos.y() <= r.top() + 8 and abs(pos.x() - ex) <= 28.0):
+            return "end"
+        return None
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = event.position()
+        hit = self._hit_handle(pos)
+        if hit in ("start", "end"):
+            self._drag_mode = hit
+        else:
+            self._drag_mode = "seek"
+            f = self._x_to_frac(pos.x())
+            self.play_frac = f
+            self.seekRequested.emit(f)
+            self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.position()
+        if self._drag_mode == "start":
+            f = min(self._x_to_frac(pos.x()), self.end_frac - 0.02)
+            self.start_frac = max(0.0, f)
+            self.rangeChanged.emit(self.start_frac, self.end_frac)
+            self.update()
+        elif self._drag_mode == "end":
+            f = max(self._x_to_frac(pos.x()), self.start_frac + 0.02)
+            self.end_frac = min(1.0, f)
+            self.rangeChanged.emit(self.start_frac, self.end_frac)
+            self.update()
+        elif self._drag_mode == "seek":
+            f = self._x_to_frac(pos.x())
+            self.play_frac = f
+            self.seekRequested.emit(f)
+            self.update()
+        else:
+            hit = self._hit_handle(pos)
+            self.setCursor(Qt.CursorShape.SizeHorCursor if hit else Qt.CursorShape.PointingHandCursor)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_mode = None
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        r = self._wave_rect()
+
+        # Фон контейнера волны
+        painter.setPen(QPen(QColor("#242938"), 1))
+        painter.setBrush(QColor("#0F131C"))
+        painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 12.0, 12.0)
+
+        # Затенение за пределами диапазона Start/End
+        sx = r.left() + self.start_frac * r.width()
+        ex = r.left() + self.end_frac * r.width()
+        dim_col = QColor(15, 19, 28, 170)
+        if self.start_frac > 0.001:
+            painter.fillRect(QRectF(r.left(), r.top(), sx - r.left(), r.height()), QColor("#1D2130"))
+        if self.end_frac < 0.999:
+            painter.fillRect(QRectF(ex, r.top(), r.right() - ex, r.height()), QColor("#1D2130"))
+
+        # Лёгкая подсветка пройденной части в активной области
+        px = r.left() + self.play_frac * r.width()
+        if self.is_active_deck and px > sx:
+            grad_w = max(0.0, min(px, ex) - sx)
+            if grad_w > 1.0:
+                lg = QLinearGradient(sx, r.top(), sx + grad_w, r.top())
+                c1 = QColor(self.active_tint)
+                c1.setAlpha(115)
+                c2 = QColor(self.accent_color)
+                c2.setAlpha(140)
+                lg.setColorAt(0.0, c1)
+                lg.setColorAt(1.0, c2)
+                painter.fillRect(QRectF(sx, r.top(), grad_w, r.height()), lg)
+
+        # Волна (бары)
+        cy = r.center().y()
+        max_bar_h = r.height() * 0.44
+        if self.peaks:
+            n = len(self.peaks)
+            bw = max(1.2, r.width() / max(1, n))
+            for i, amp in enumerate(self.peaks):
+                bx = r.left() + (i + 0.5) * bw
+                frac = i / max(1, n - 1)
+                bh = max(2.0, amp * max_bar_h)
+                if frac < self.start_frac or frac > self.end_frac:
+                    col = QColor("#2D3346")
+                elif self.is_active_deck and frac <= self.play_frac:
+                    col = QColor(self.accent_color)
+                    col.setAlpha(215)
+                else:
+                    col = QColor("#50586E")
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(col)
+                painter.drawRoundedRect(QRectF(bx - max(0.6, bw * 0.28), cy - bh, max(1.2, bw * 0.56), bh * 2.0), 1.0, 1.0)
+        else:
+            painter.setPen(QColor("#64748B"))
+            f_info = painter.font()
+            f_info.setPixelSize(12)
+            painter.setFont(f_info)
+            msg = self.loading_text or "Выберите аудиофайл для анализа волны"
+            painter.drawText(r, Qt.AlignmentFlag.AlignCenter, msg)
+
+        # Лёгкая накладка поверх затенённых зон для чистоты границ
+        if self.start_frac > 0.001:
+            painter.fillRect(QRectF(r.left(), r.top(), sx - r.left(), r.height()), dim_col)
+        if self.end_frac < 0.999:
+            painter.fillRect(QRectF(ex, r.top(), r.right() - ex, r.height()), dim_col)
+
+        # Шкала времени снизу
+        ruler_y = r.bottom() + 6.0
+        painter.setPen(QPen(QColor("#32384A"), 1))
+        painter.drawLine(QPointF(r.left(), ruler_y), QPointF(r.right(), ruler_y))
+        dur_s = max(1.0, self.duration_ms / 1000.0) if self.duration_ms > 0 else 300.0
+        major_step = 60.0 if dur_s >= 180 else (30.0 if dur_s >= 60 else 10.0)
+        minor_step = major_step / 5.0
+        t = 0.0
+        f_tick = painter.font()
+        f_tick.setPixelSize(10)
+        painter.setFont(f_tick)
+        while t <= dur_s + 0.1:
+            tx = r.left() + (min(t, dur_s) / dur_s) * r.width()
+            is_major = abs((t / major_step) - round(t / major_step)) < 0.01
+            painter.setPen(QPen(QColor("#475569" if is_major else "#2E3548"), 1))
+            painter.drawLine(QPointF(tx, ruler_y), QPointF(tx, ruler_y + (9.0 if is_major else 4.5)))
+            if is_major and self.duration_ms > 0:
+                painter.setPen(QColor("#94A3B8"))
+                lbl = _ab_fmt_ruler_sec(t)
+                lx = max(r.left(), min(r.right() - 34.0, tx - 14.0))
+                painter.drawText(QRectF(lx, ruler_y + 10.0, 42.0, 16.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, lbl)
+            t += minor_step
+
+        # Ручки Start / End (белые пилюли как в референсе)
+        def _draw_handle(hx: float, text: str, align_left: bool) -> None:
+            painter.setPen(QPen(QColor("#E2E8F0"), 1.5))
+            painter.drawLine(QPointF(hx, r.top() - 4.0), QPointF(hx, r.bottom()))
+            pw, ph = 38.0, 17.0
+            rx = hx - 2.0 if align_left else hx - pw + 2.0
+            rx = max(4.0, min(w - pw - 4.0, rx))
+            ry = 5.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#F8FAFC"))
+            painter.drawRoundedRect(QRectF(rx, ry, pw, ph), 5.0, 5.0)
+            painter.setPen(QColor("#0F172A"))
+            fh = painter.font()
+            fh.setPixelSize(9)
+            fh.setBold(True)
+            painter.setFont(fh)
+            painter.drawText(QRectF(rx, ry, pw, ph), Qt.AlignmentFlag.AlignCenter, text)
+
+        _draw_handle(sx, "Start", True)
+        _draw_handle(ex, "End", False)
+
+        # Вертикальный курсор воспроизведения с точками сверху и снизу
+        if self.peaks:
+            cur_col = QColor(self.accent_color if self.is_active_deck else "#94A3B8")
+            painter.setPen(QPen(cur_col, 2.2))
+            painter.drawLine(QPointF(px, r.top() - 2.0), QPointF(px, r.bottom() + 2.0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(cur_col)
+            painter.drawEllipse(QPointF(px, r.top() - 2.0), 4.5, 4.5)
+            painter.drawEllipse(QPointF(px, r.bottom() + 2.0), 4.5, 4.5)
+
+
+class ABTestPanel(QWidget):
+    """Горизонтальное десктопное A/B-сравнение двух аудиофайлов (A слева, B справа, Zero-Load Rule)."""
+
+    def __init__(self, host, parent=None) -> None:
+        super().__init__(parent)
+        self.host = host
+        self._players_ready = False
+        self._player_a: Optional[QMediaPlayer] = None
+        self._audio_a: Optional[QAudioOutput] = None
+        self._player_b: Optional[QMediaPlayer] = None
+        self._audio_b: Optional[QAudioOutput] = None
+        self._path_a: str = ""
+        self._path_b: str = ""
+        self._dur_a_ms: float = 0.0
+        self._dur_b_ms: float = 0.0
+        self._active_side: str = "A"
+        self._is_playing: bool = False
+        self._shared_pos_ms: float = 0.0
+        self._range_start_frac: float = 0.0
+        self._range_end_frac: float = 1.0
+        self._wave_threads: set = set()
+        self._switch_token: int = 0
+        self._pending_seek_a: Optional[int] = None
+        self._pending_seek_b: Optional[int] = None
+        self._raf_timer = QTimer(self)
+        self._raf_timer.setInterval(16)  # 60 FPS — запускается ТОЛЬКО пока открыта вкладка и идёт звук
+        self._raf_timer.timeout.connect(self._on_tick)
+        self._build_ui()
+
+    def _ensure_players(self) -> None:
+        if self._players_ready:
+            return
+        self._audio_a = QAudioOutput(self)
+        self._player_a = QMediaPlayer(self)
+        self._player_a.setAudioOutput(self._audio_a)
+        self._audio_b = QAudioOutput(self)
+        self._player_b = QMediaPlayer(self)
+        self._player_b.setAudioOutput(self._audio_b)
+        self._player_a.durationChanged.connect(lambda d: self._on_dur_changed("A", d))
+        self._player_b.durationChanged.connect(lambda d: self._on_dur_changed("B", d))
+        self._player_a.mediaStatusChanged.connect(lambda st: self._on_media_status("A", st))
+        self._player_b.mediaStatusChanged.connect(lambda st: self._on_media_status("B", st))
+        self._apply_target_volume()
+        self._players_ready = True
+
+    def _host_volume(self) -> float:
+        try:
+            if getattr(self.host, "is_muted", False):
+                return 0.0
+            return max(0.0, min(1.0, float(self.host.vol_slider.value()) / 100.0))
+        except Exception:
+            return 0.75
+
+    def _apply_target_volume(self) -> None:
+        if not self._players_ready:
+            return
+        v = self._host_volume()
+        if self._audio_a:
+            self._audio_a.setVolume(v if self._active_side == "A" else 0.0)
+        if self._audio_b:
+            self._audio_b.setVolume(v if self._active_side == "B" else 0.0)
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(12)
+
+        # Заголовок + пилюля выбранного диапазона
+        hdr = QHBoxLayout()
+        hdr.setSpacing(12)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        t_lbl = QLabel("A/B сравнение")
+        t_lbl.setStyleSheet("font-size: 20px; font-weight: 700; color: #F8FAFC; border: none; background: transparent;")
+        s_lbl = QLabel("Мгновенное переключение между двумя файлами в той же секунде")
+        s_lbl.setStyleSheet("font-size: 12px; color: #94A3B8; border: none; background: transparent;")
+        title_box.addWidget(t_lbl)
+        title_box.addWidget(s_lbl)
+        hdr.addLayout(title_box, 1)
+
+        self.range_pill = QFrame()
+        self.range_pill.setStyleSheet("QFrame { background: #1E2433; border: 1px solid rgba(255,255,255,0.10); border-radius: 16px; }")
+        rpl = QHBoxLayout(self.range_pill)
+        rpl.setContentsMargins(14, 5, 8, 5)
+        rpl.setSpacing(8)
+        self.range_lbl = QLabel("Selected: 00:00.00–00:00.00")
+        self.range_lbl.setStyleSheet("font-family: Consolas, monospace; font-size: 12px; color: #E2E8F0; border: none; background: transparent;")
+        self.range_reset_btn = QPushButton("×")
+        self.range_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.range_reset_btn.setFixedSize(22, 22)
+        self.range_reset_btn.setToolTip("Сбросить выделенный диапазон")
+        self.range_reset_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #CBD5E1; border: none; font-size: 15px; font-weight: 700; border-radius: 11px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.12); color: #FFFFFF; }"
+        )
+        self.range_reset_btn.clicked.connect(self._reset_range)
+        rpl.addWidget(self.range_lbl)
+        rpl.addWidget(self.range_reset_btn)
+        hdr.addWidget(self.range_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(hdr)
+
+        # ДВЕ КОЛОНКИ ГОРИЗОНТАЛЬНО: A слева, B справа
+        cols = QHBoxLayout()
+        cols.setSpacing(14)
+
+        def _make_deck(side: str, accent: str, tint: str):
+            card = QFrame()
+            card.setStyleSheet("QFrame { background: #141925; border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; }")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(16, 14, 16, 14)
+            cl.setSpacing(10)
+
+            top = QHBoxLayout()
+            top.setSpacing(10)
+            badge = QLabel(side)
+            badge.setStyleSheet(f"font-size: 28px; font-weight: 800; color: {accent}; border: none; background: transparent;")
+            top.addWidget(badge, 0)
+            timer_lbl = QLabel("00:00.00")
+            timer_lbl.setStyleSheet(f"font-family: Consolas, monospace; font-size: 15px; font-weight: 600; color: {accent}; border: none; background: transparent;")
+            top.addWidget(timer_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            top.addStretch(1)
+
+            pick_btn = QPushButton(f"Выбрать файл {side}  >")
+            pick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            pick_btn.setStyleSheet(
+                "QPushButton { background: #2D3244; color: #F1F5F9; border: 1px solid rgba(255,255,255,0.10); "
+                "border-radius: 15px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
+                "QPushButton:hover { background: #3A4158; }"
+            )
+            pick_btn.clicked.connect(lambda _=False, s=side: self._pick_file(s))
+            top.addWidget(pick_btn, 0)
+            cl.addLayout(top)
+
+            meta_lbl = QLabel("Файл не выбран")
+            meta_lbl.setStyleSheet("font-size: 12px; color: #94A3B8; border: none; background: transparent;")
+            meta_lbl.setWordWrap(False)
+            cl.addWidget(meta_lbl)
+
+            wave = _AbWaveformWidget(accent_color="#F43F5E" if side == "A" else "#3B82F6", active_bg_tint=tint, parent=card)
+            wave.seekRequested.connect(self._on_wave_seek)
+            wave.rangeChanged.connect(self._on_range_changed)
+            cl.addWidget(wave, 1)
+            return card, badge, timer_lbl, pick_btn, meta_lbl, wave
+
+        self.card_a, self.badge_a, self.timer_a, self.pick_a, self.meta_a, self.wave_a = _make_deck("A", "#2DD4BF", "#5B213A")
+        self.card_b, self.badge_b, self.timer_b, self.pick_b, self.meta_b, self.wave_b = _make_deck("B", "#94A3B8", "#1E3A5F")
+        cols.addWidget(self.card_a, 1)
+        cols.addWidget(self.card_b, 1)
+        root.addLayout(cols, 1)
+
+        # Нижняя панель транспорта (по центру, стиль референса)
+        ctrl_wrap = QVBoxLayout()
+        ctrl_wrap.setSpacing(12)
+
+        t_row = QHBoxLayout()
+        t_row.setSpacing(16)
+        t_row.addStretch(1)
+
+        skip_style = (
+            "QPushButton { background: transparent; color: #E2E8F0; border: 1.5px solid rgba(255,255,255,0.28); "
+            "border-radius: 21px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.08); border-color: #FFFFFF; }"
+        )
+        self.btn_back10 = QPushButton("↺ 10")
+        self.btn_back10.setFixedSize(42, 42)
+        self.btn_back10.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_back10.setToolTip("Назад на 10 секунд")
+        self.btn_back10.setStyleSheet(skip_style)
+        self.btn_back10.clicked.connect(lambda: self._nudge_ms(-10000))
+
+        self.btn_pause = QPushButton("⏸")
+        self.btn_pause.setFixedSize(50, 50)
+        self.btn_pause.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pause.setToolTip("Пауза / Продолжить")
+        self.btn_pause.setStyleSheet(
+            "QPushButton { background: #262A3A; color: #F43F5E; border: 1px solid rgba(244,63,94,0.35); "
+            "border-radius: 25px; font-size: 18px; font-weight: 700; }"
+            "QPushButton:hover { background: #32374A; }"
+        )
+        self.btn_pause.clicked.connect(self._toggle_pause)
+
+        self.btn_stop = QPushButton("■")
+        self.btn_stop.setFixedSize(50, 50)
+        self.btn_stop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_stop.setToolTip("Стоп")
+        self.btn_stop.setStyleSheet(
+            "QPushButton { background: #262A3A; color: #F43F5E; border: 1px solid rgba(244,63,94,0.35); "
+            "border-radius: 25px; font-size: 16px; font-weight: 700; }"
+            "QPushButton:hover { background: #32374A; }"
+        )
+        self.btn_stop.clicked.connect(self._stop_all)
+
+        self.btn_fwd10 = QPushButton("10 ↻")
+        self.btn_fwd10.setFixedSize(42, 42)
+        self.btn_fwd10.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_fwd10.setToolTip("Вперёд на 10 секунд")
+        self.btn_fwd10.setStyleSheet(skip_style)
+        self.btn_fwd10.clicked.connect(lambda: self._nudge_ms(10000))
+
+        t_row.addWidget(self.btn_back10)
+        t_row.addWidget(self.btn_pause)
+        t_row.addWidget(self.btn_stop)
+        t_row.addWidget(self.btn_fwd10)
+        t_row.addStretch(1)
+        ctrl_wrap.addLayout(t_row)
+
+        sw_row = QHBoxLayout()
+        sw_row.setSpacing(14)
+        self.play_a_btn = QPushButton("Play A")
+        self.play_a_btn.setFixedHeight(48)
+        self.play_a_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.play_a_btn.clicked.connect(lambda: self._switch_active("A"))
+
+        self.play_b_btn = QPushButton("Play B")
+        self.play_b_btn.setFixedHeight(48)
+        self.play_b_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.play_b_btn.clicked.connect(lambda: self._switch_active("B"))
+
+        sw_row.addWidget(self.play_a_btn, 1)
+        sw_row.addWidget(self.play_b_btn, 1)
+        ctrl_wrap.addLayout(sw_row)
+        root.addLayout(ctrl_wrap)
+        self._refresh_button_styles()
+
+    def _refresh_button_styles(self) -> None:
+        a_on = self._active_side == "A"
+        active_st = (
+            "QPushButton { background: #149A8E; color: #FFFFFF; border: none; border-radius: 10px; "
+            "font-size: 16px; font-weight: 700; }"
+            "QPushButton:hover { background: #19B2A4; }"
+        )
+        idle_st = (
+            "QPushButton { background: #474A5E; color: #F1F5F9; border: none; border-radius: 10px; "
+            "font-size: 16px; font-weight: 700; }"
+            "QPushButton:hover { background: #565A70; }"
+        )
+        self.play_a_btn.setStyleSheet(active_st if a_on else idle_st)
+        self.play_b_btn.setStyleSheet(idle_st if a_on else active_st)
+        self.badge_a.setStyleSheet(f"font-size: 28px; font-weight: 800; color: {'#2DD4BF' if a_on else '#CBD5E1'}; border: none; background: transparent;")
+        self.badge_b.setStyleSheet(f"font-size: 28px; font-weight: 800; color: {'#60A5FA' if not a_on else '#CBD5E1'}; border: none; background: transparent;")
+        self.timer_a.setStyleSheet(f"font-family: Consolas, monospace; font-size: 15px; font-weight: 600; color: {'#2DD4BF' if a_on else '#64748B'}; border: none; background: transparent;")
+        self.timer_b.setStyleSheet(f"font-family: Consolas, monospace; font-size: 15px; font-weight: 600; color: {'#60A5FA' if not a_on else '#64748B'}; border: none; background: transparent;")
+        self.btn_pause.setText("⏸" if self._is_playing else "▶")
+
+    def _ref_duration_ms(self) -> float:
+        d = max(self._dur_a_ms, self._dur_b_ms)
+        return d if d > 0 else 0.0
+
+    def _update_range_label(self) -> None:
+        dur = self._ref_duration_ms()
+        s_ms = dur * self._range_start_frac
+        e_ms = dur * self._range_end_frac
+        self.range_lbl.setText(f"Selected: {_ab_fmt_time_cs(s_ms)}–{_ab_fmt_time_cs(e_ms)}")
+
+    def _reset_range(self) -> None:
+        self._range_start_frac = 0.0
+        self._range_end_frac = 1.0
+        self.wave_a.set_range(0.0, 1.0)
+        self.wave_b.set_range(0.0, 1.0)
+        self._update_range_label()
+
+    def _on_range_changed(self, sf: float, ef: float) -> None:
+        self._range_start_frac = sf
+        self._range_end_frac = ef
+        self.wave_a.set_range(sf, ef)
+        self.wave_b.set_range(sf, ef)
+        self._update_range_label()
+
+    def _pick_file(self, side: str) -> None:
+        fp, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Выберите аудиофайл {side}",
+            getattr(self.host, "local_music_folder", "") or "",
+            "Аудиофайлы (*.flac *.wav *.mp3 *.m4a *.aac *.ogg *.opus *.alac *.wv);;Все файлы (*.*)",
+        )
+        if not fp:
+            return
+        self._load_file(side, fp)
+
+    def _load_file(self, side: str, file_path: str) -> None:
+        self._ensure_players()
+        badge_txt, dur_ms = _ab_read_audio_badge(file_path)
+        fname = os.path.basename(file_path)
+        disp = fname if len(fname) <= 34 else fname[:31] + "..."
+        if side == "A":
+            self._path_a = file_path
+            if dur_ms > 0:
+                self._dur_a_ms = dur_ms
+            self.pick_a.setText(f"{disp}  >")
+            self.meta_a.setText(badge_txt)
+            self.wave_a.set_loading("Анализ формы волны...")
+            self._pending_seek_a = int(self._shared_pos_ms)
+            self._player_a.setSource(QUrl.fromLocalFile(file_path))
+        else:
+            self._path_b = file_path
+            if dur_ms > 0:
+                self._dur_b_ms = dur_ms
+            self.pick_b.setText(f"{disp}  >")
+            self.meta_b.setText(badge_txt)
+            self.wave_b.set_loading("Анализ формы волны...")
+            self._pending_seek_b = int(self._shared_pos_ms)
+            self._player_b.setSource(QUrl.fromLocalFile(file_path))
+
+        th = _AbWaveformThread(file_path, bars=240, parent=self)
+        self._wave_threads.add(th)
+        def _on_peaks(fp_done: str, peaks: list, d_ms: float, s=side, t=th) -> None:
+            self._wave_threads.discard(t)
+            if s == "A" and self._path_a == fp_done:
+                if d_ms > 0:
+                    self._dur_a_ms = d_ms
+                self.wave_a.set_peaks(peaks, self._dur_a_ms)
+            elif s == "B" and self._path_b == fp_done:
+                if d_ms > 0:
+                    self._dur_b_ms = d_ms
+                self.wave_b.set_peaks(peaks, self._dur_b_ms)
+            self._update_range_label()
+            self._sync_wave_visuals()
+        th.peaksReady.connect(_on_peaks)
+        th.finished.connect(lambda t=th: self._wave_threads.discard(t))
+        th.start()
+        self._update_range_label()
+
+    def _on_dur_changed(self, side: str, dur_ms: int) -> None:
+        if dur_ms <= 0:
+            return
+        if side == "A":
+            self._dur_a_ms = float(dur_ms)
+            self.wave_a.duration_ms = float(dur_ms)
+        else:
+            self._dur_b_ms = float(dur_ms)
+            self.wave_b.duration_ms = float(dur_ms)
+        self._update_range_label()
+
+    def _on_media_status(self, side: str, status) -> None:
+        if status not in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            return
+        if side == "A" and self._pending_seek_a is not None and self._player_a:
+            p = self._pending_seek_a
+            self._pending_seek_a = None
+            if p > 0:
+                self._player_a.setPosition(min(p, int(self._dur_a_ms or p)))
+        elif side == "B" and self._pending_seek_b is not None and self._player_b:
+            p = self._pending_seek_b
+            self._pending_seek_b = None
+            if p > 0:
+                self._player_b.setPosition(min(p, int(self._dur_b_ms or p)))
+
+    def _switch_active(self, side: str) -> None:
+        self._ensure_players()
+        target_path = self._path_a if side == "A" else self._path_b
+        if not target_path:
+            self._pick_file(side)
+            return
+        # Приостанавливаем основной плеер, чтобы не было наложения звука
+        try:
+            if self.host.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self.host.player.pause()
+        except Exception:
+            pass
+        # Снимаем точную текущую позицию в мс перед переключением
+        cur_p = self._player_a if self._active_side == "A" else self._player_b
+        if cur_p and cur_p.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._shared_pos_ms = float(cur_p.position() or self._shared_pos_ms)
+        dur = self._ref_duration_ms()
+        if dur > 0:
+            s_ms = dur * self._range_start_frac
+            e_ms = dur * self._range_end_frac
+            if self._shared_pos_ms < s_ms or self._shared_pos_ms >= e_ms - 50:
+                self._shared_pos_ms = s_ms
+
+        self._switch_token += 1
+        tok = self._switch_token
+        self._active_side = side
+        self._is_playing = True
+        inc_p = self._player_a if side == "A" else self._player_b
+        inc_a = self._audio_a if side == "A" else self._audio_b
+        out_p = self._player_b if side == "A" else self._player_a
+        out_a = self._audio_b if side == "A" else self._audio_a
+
+        # Анти-щелчок: мгновенное глушение перед позиционированием и запуском
+        if out_a:
+            out_a.setVolume(0.0)
+        if inc_a:
+            inc_a.setVolume(0.0)
+        if out_p and out_p.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            out_p.pause()
+        if inc_p:
+            target_dur = self._dur_a_ms if side == "A" else self._dur_b_ms
+            pos_int = int(max(0.0, min(self._shared_pos_ms, target_dur)) if target_dur > 0 else max(0.0, self._shared_pos_ms))
+            inc_p.setPosition(pos_int)
+            inc_p.play()
+        QTimer.singleShot(18, lambda t=tok: self._apply_target_volume() if t == self._switch_token else None)
+        if not self._raf_timer.isActive():
+            self._raf_timer.start()
+        self._refresh_button_styles()
+        self._sync_wave_visuals()
+
+    def _toggle_pause(self) -> None:
+        if not self._players_ready:
+            return
+        cur_p = self._player_a if self._active_side == "A" else self._player_b
+        if not cur_p:
+            return
+        target_path = self._path_a if self._active_side == "A" else self._path_b
+        if not target_path:
+            return
+        if self._is_playing:
+            self._shared_pos_ms = float(cur_p.position() or self._shared_pos_ms)
+            cur_p.pause()
+            self._is_playing = False
+            self._raf_timer.stop()
+        else:
+            try:
+                if self.host.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    self.host.player.pause()
+            except Exception:
+                pass
+            cur_p.setPosition(int(max(0.0, self._shared_pos_ms)))
+            self._apply_target_volume()
+            cur_p.play()
+            self._is_playing = True
+            self._raf_timer.start()
+        self._refresh_button_styles()
+        self._sync_wave_visuals()
+
+    def _stop_all(self) -> None:
+        self._is_playing = False
+        self._raf_timer.stop()
+        dur = self._ref_duration_ms()
+        self._shared_pos_ms = dur * self._range_start_frac if dur > 0 else 0.0
+        if self._player_a:
+            self._player_a.pause()
+            self._player_a.setPosition(int(self._shared_pos_ms))
+        if self._player_b:
+            self._player_b.pause()
+            self._player_b.setPosition(int(self._shared_pos_ms))
+        self._refresh_button_styles()
+        self._sync_wave_visuals()
+
+    def _nudge_ms(self, delta_ms: int) -> None:
+        dur = self._ref_duration_ms()
+        if dur <= 0:
+            return
+        self._shared_pos_ms = max(0.0, min(dur, self._shared_pos_ms + delta_ms))
+        pos_i = int(self._shared_pos_ms)
+        if self._player_a and self._path_a:
+            self._player_a.setPosition(min(pos_i, int(self._dur_a_ms or pos_i)))
+        if self._player_b and self._path_b:
+            self._player_b.setPosition(min(pos_i, int(self._dur_b_ms or pos_i)))
+        self._sync_wave_visuals()
+
+    def _on_wave_seek(self, frac: float) -> None:
+        dur = self._ref_duration_ms()
+        if dur <= 0:
+            return
+        self._shared_pos_ms = max(0.0, min(dur, frac * dur))
+        pos_i = int(self._shared_pos_ms)
+        if self._player_a and self._path_a:
+            self._player_a.setPosition(min(pos_i, int(self._dur_a_ms or pos_i)))
+        if self._player_b and self._path_b:
+            self._player_b.setPosition(min(pos_i, int(self._dur_b_ms or pos_i)))
+        self._sync_wave_visuals()
+
+    def _sync_wave_visuals(self) -> None:
+        fa = (self._shared_pos_ms / self._dur_a_ms) if self._dur_a_ms > 0 else 0.0
+        fb = (self._shared_pos_ms / self._dur_b_ms) if self._dur_b_ms > 0 else 0.0
+        self.wave_a.set_play_frac(fa, self._active_side == "A")
+        self.wave_b.set_play_frac(fb, self._active_side == "B")
+        txt = _ab_fmt_time_cs(self._shared_pos_ms)
+        self.timer_a.setText(txt)
+        self.timer_b.setText(txt)
+
+    def _on_tick(self) -> None:
+        if not self._is_playing or not self._players_ready:
+            self._raf_timer.stop()
+            return
+        cur_p = self._player_a if self._active_side == "A" else self._player_b
+        if cur_p:
+            self._shared_pos_ms = float(cur_p.position() or self._shared_pos_ms)
+            dur = self._dur_a_ms if self._active_side == "A" else self._dur_b_ms
+            if dur > 0:
+                s_ms = dur * self._range_start_frac
+                e_ms = dur * self._range_end_frac
+                if self._shared_pos_ms >= e_ms - 25:
+                    self._shared_pos_ms = s_ms
+                    cur_p.setPosition(int(s_ms))
+        self._sync_wave_visuals()
+
+    def on_activated(self) -> None:
+        self._apply_target_volume()
+        if self._is_playing and not self._raf_timer.isActive():
+            self._raf_timer.start()
+
+    def on_deactivated(self) -> None:
+        self._raf_timer.stop()
+        if self._is_playing:
+            self._is_playing = False
+            if self._player_a:
+                self._player_a.pause()
+            if self._player_b:
+                self._player_b.pause()
+            self._refresh_button_styles()
+
+    def shutdown(self) -> None:
+        self.on_deactivated()
+
+
 class YtDlpInstallThread(QThread):
     """Автоматическая установка/обновление yt-dlp (pip из исходников или yt-dlp.exe рядом с плеером)."""
     done = pyqtSignal(bool, str)
@@ -4703,7 +5657,7 @@ class TelethonInstallThread(QThread):
                 self.done.emit(False, "Модуль Telegram не найден в сборке. Пересоберите портативный плеер.")
                 return
             proc = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-U", "telethon", "qrcode"],
+                [sys.executable, "-m", "pip", "install", "-U", "telethon", "qrcode[pil]"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -13745,12 +14699,19 @@ class DopamineSpekWindow(QMainWindow):
         self.local_music_folder: str = ""
         self.online_mode_enabled: bool = False  # По умолчанию выключено (нулевая нагрузка)
         self.deezer_tg_enabled: bool = False    # По умолчанию выключено (нулевая нагрузка)
+        self.ab_test_enabled: bool = False      # По умолчанию выключено (нулевая нагрузка)
         self.deezer_tg_api_id: str = ""
         self.deezer_tg_api_hash: str = ""
         self.deezer_tg_phone: str = ""
         self._online_db = OnlineLibraryDB(get_app_dir() / "library.db")
         self._online_search_thread: Optional[YtDlpSearchThread] = None
         self._online_stream_thread: Optional[YtDlpStreamUrlThread] = None
+        self._online_stream_threads: set = set()
+        self._online_search_threads: set = set()
+        self._online_dl_threads: set = set()
+        self._online_search_req_id: int = 0
+        self._online_stream_fallback_tried: set = set()
+        self._online_buffering_path: str = ""
         self._online_install_thread: Optional[YtDlpInstallThread] = None
         self._online_stream_cache: Dict[str, str] = {}
         self._online_search_cache: Dict[str, List[TrackMeta]] = {}
@@ -13909,6 +14870,7 @@ class DopamineSpekWindow(QMainWindow):
         self.player.durationChanged.connect(self._on_dur_changed)
         self.player.mediaStatusChanged.connect(self._on_media_status)
         self.player.playbackStateChanged.connect(self._on_state_changed)
+        self.player.errorOccurred.connect(self._on_player_error)
 
         self._apply_styles()
         self._build_ui()
@@ -14460,6 +15422,8 @@ class DopamineSpekWindow(QMainWindow):
         self.stack.addWidget(self.lyrics_panel)       # 12
         self.deezer_tg_panel = DeezerTgPanel(self, self)
         self.stack.addWidget(self.deezer_tg_panel)    # 13
+        self.ab_test_panel = ABTestPanel(self, self)
+        self.stack.addWidget(self.ab_test_panel)      # 14
         body_row.addWidget(self.stack, 1)
         if hasattr(self, "right_side_panel"):
             body_row.addWidget(self.right_side_panel)
@@ -15201,6 +16165,18 @@ class DopamineSpekWindow(QMainWindow):
         tgl.addWidget(tg_hint)
         left_col.addWidget(tg_card)
 
+        ab_card, abl = make_card("A/B-сравнение аудиофайлов")
+        self.ab_test_checkbox = add_switch_row(
+            abl,
+            "Раздел A/B-сравнения двух аудиофайлов",
+            self._on_ab_test_toggled,
+        )
+        ab_hint = QLabel("По умолчанию выключено (0% нагрузки). Добавляет вкладку «A/B ТЕСТ» для мгновенного сравнения двух файлов (A слева, B справа) в той же секунде.")
+        ab_hint.setWordWrap(True)
+        ab_hint.setStyleSheet("font-size: 11px; color: #64748B; border: none;")
+        abl.addWidget(ab_hint)
+        left_col.addWidget(ab_card)
+
         pb_card, pbl = make_card("Аудио и воспроизведение")
         self.norm_checkbox = add_switch_row(pbl, "Нормализация громкости", self._on_normalizer_toggled)
         self.album_chain_checkbox = add_switch_row(
@@ -15567,6 +16543,8 @@ class DopamineSpekWindow(QMainWindow):
             labels["directcut"] = "DIRECTCUT"
         if getattr(self, "deezer_tg_enabled", False):
             labels["deezertg"] = "DEEZER TG"
+        if getattr(self, "ab_test_enabled", False):
+            labels["abtest"] = "A/B ТЕСТ"
         labels.update({
             "playlists": "ПЛЕЙЛИСТЫ",
             "ratings": "ОЦЕНКИ",
@@ -15971,11 +16949,20 @@ class DopamineSpekWindow(QMainWindow):
             self.stack.setCurrentIndex(13)
             if hasattr(self, "deezer_tg_panel"):
                 self.deezer_tg_panel.on_activated()
+        elif key == "abtest":
+            if not getattr(self, "ab_test_enabled", False):
+                self._switch_view("tracks")
+                return
+            self.stack.setCurrentIndex(14)
+            if hasattr(self, "ab_test_panel"):
+                self.ab_test_panel.on_activated()
         elif key == "settings":
             self.stack.setCurrentIndex(3)
             self._sync_settings_ui()
         if key != "deezertg" and hasattr(self, "deezer_tg_panel"):
             self.deezer_tg_panel.on_deactivated()
+        if key != "abtest" and hasattr(self, "ab_test_panel"):
+            self.ab_test_panel.on_deactivated()
         if key != "lyrics" and hasattr(self, "main_lyrics_btn"):
             self.main_lyrics_btn.blockSignals(True)
             self.main_lyrics_btn.setChecked(False)
@@ -16663,6 +17650,8 @@ class DopamineSpekWindow(QMainWindow):
             self.albums_container.setUpdatesEnabled(True)
 
     def _on_search_enter(self) -> None:
+        if hasattr(self, "_search_debounce_timer") and self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
         if getattr(self, "online_mode_enabled", False):
             q = self.search_input.text().strip()
             if q:
@@ -16793,20 +17782,21 @@ class DopamineSpekWindow(QMainWindow):
             return
         if not force and q == getattr(self, "_online_search_query_last", "") and self._online_search_results:
             return
-        if self._online_search_thread and self._online_search_thread.isRunning():
-            if not force:
-                return
-            try:
-                self._online_search_thread.disconnect()
-            except Exception:
-                pass
+        if self._online_search_thread and self._online_search_thread.isRunning() and not force:
+            return
+        self._online_search_req_id = getattr(self, "_online_search_req_id", 0) + 1
+        req_id = self._online_search_req_id
         self._online_search_query_last = q
         self._online_search_in_progress = True
         self._set_online_status(f"Поиск в каталогах (iTunes RU/US + Deezer): «{q}»...", show_install=False, visible=True, is_error=False)
         thread = YtDlpSearchThread(q, self)
         self._online_search_thread = thread
+        self._online_search_threads.add(thread)
+        thread.finished.connect(lambda th=thread: self._online_search_threads.discard(th))
 
-        def _on_results(req_q: str, items: list) -> None:
+        def _on_results(req_q: str, items: list, _rid: int = req_id) -> None:
+            if _rid != getattr(self, "_online_search_req_id", 0):
+                return
             if not getattr(self, "online_mode_enabled", False):
                 return
             if req_q != self.search_input.text().strip():
@@ -17817,6 +18807,13 @@ class DopamineSpekWindow(QMainWindow):
             self._switch_view("tracks")
         self._save_state()
 
+    def _on_ab_test_toggled(self, checked: bool) -> None:
+        self.ab_test_enabled = bool(checked)
+        self._rebuild_nav()
+        if not self.ab_test_enabled and self.active_tab == "abtest":
+            self._switch_view("tracks")
+        self._save_state()
+
     def _ingest_downloaded_local_track(self, file_path: str) -> None:
         norm = _normalize_folder_path(file_path)
         if not norm or not os.path.isfile(norm):
@@ -17995,17 +18992,23 @@ class DopamineSpekWindow(QMainWindow):
         prev_dur = int(self.player.duration() or 0) if (prev_path and prev_path != meta.path) else 0
         if getattr(self, "_fade_timer", None) and self._fade_timer.isActive():
             self._fade_timer.stop()
+        self._online_buffering_path = ""
+        if prev_path != meta.path:
+            self._online_stream_fallback_tried.discard(meta.path)
         if getattr(meta, "is_online", False) and meta.online_id:
             cached_fp = self._online_db.get_cached_path(meta.online_id)
-            if cached_fp:
+            if cached_fp and os.path.isfile(cached_fp):
                 next_url = QUrl.fromLocalFile(cached_fp)
-            elif meta.path in self._online_stream_cache:
+            elif meta.path in self._online_stream_cache and _is_progressive_http_url(self._online_stream_cache[meta.path]):
                 next_url = QUrl(self._online_stream_cache[meta.path])
             else:
+                self._online_stream_cache.pop(meta.path, None)
                 next_url = None
+                self._online_buffering_path = meta.path
                 self._online_db.upsert_track(meta)
                 self._set_now_labels(meta.title, f"{meta.artist} · Буферизация потока...")
-                self._online_stream_thread = YtDlpStreamUrlThread(
+                self._set_online_status(f"Подготовка аудиопотока: {meta.artist} — {meta.title}...", show_install=False, visible=True, is_error=False)
+                st_thread = YtDlpStreamUrlThread(
                     meta.path,
                     meta.online_id,
                     self,
@@ -18014,23 +19017,40 @@ class DopamineSpekWindow(QMainWindow):
                     title=meta.title,
                     duration_sec=float(meta.duration_sec or 0.0),
                 )
-                def _on_stream_ready(tp: str, s_url: str) -> None:
+                self._online_stream_thread = st_thread
+                self._online_stream_threads.add(st_thread)
+                st_thread.finished.connect(lambda th=st_thread: self._online_stream_threads.discard(th))
+                def _on_stream_ready(tp: str, s_url: str, _m: TrackMeta = meta) -> None:
                     self._online_stream_cache[tp] = s_url
                     if self.current_playing_path == tp:
+                        self._online_buffering_path = ""
+                        self._pop_guard_token = getattr(self, "_pop_guard_token", 0) + 1
+                        _rtok = self._pop_guard_token
                         self.player.setSource(QUrl(s_url))
                         self.player.play()
-                        self._set_now_labels(meta.title, meta.artist)
-                def _on_stream_err(tp: str, err_txt: str) -> None:
-                    if self.current_playing_path == tp:
-                        self._set_now_labels(meta.title, meta.artist)
-                        if err_txt == "__MISSING_YTDLP__":
-                            self._set_online_status("Тихая установка yt-dlp в фоне... Повторите воспроизведение через несколько секунд.", show_install=False, visible=True, is_error=False)
-                            self._start_silent_ytdlp_setup()
-                        else:
-                            self._set_online_status(f"Не удалось воспроизвести «{meta.artist} — {meta.title}»: {err_txt}", show_install=False, visible=True, is_error=True)
-                self._online_stream_thread.urlReady.connect(_on_stream_ready)
-                self._online_stream_thread.urlError.connect(_on_stream_err)
-                self._online_stream_thread.start()
+                        self._apply_output_volume()
+                        QTimer.singleShot(25, lambda t=_rtok: self._restore_volume_after_switch(t))
+                        self._set_now_labels(_m.title, _m.artist)
+                        self._set_online_status(f"Воспроизведение: {_m.artist} — {_m.title}", show_install=False, visible=True, is_error=False)
+                def _on_stream_err(tp: str, err_txt: str, _m: TrackMeta = meta) -> None:
+                    if self.current_playing_path != tp:
+                        return
+                    if err_txt == "__MISSING_YTDLP__":
+                        self._online_buffering_path = ""
+                        self._set_now_labels(_m.title, _m.artist)
+                        self._set_online_status("Тихая установка yt-dlp в фоне... Повторите воспроизведение через несколько секунд.", show_install=False, visible=True, is_error=False)
+                        self._start_silent_ytdlp_setup()
+                        return
+                    if tp not in self._online_stream_fallback_tried:
+                        self._online_stream_fallback_tried.add(tp)
+                        self._start_online_playback_cache_fallback(_m)
+                    else:
+                        self._online_buffering_path = ""
+                        self._set_now_labels(_m.title, _m.artist)
+                        self._set_online_status(f"Не удалось воспроизвести «{_m.artist} — {_m.title}»: {err_txt}", show_install=False, visible=True, is_error=True)
+                st_thread.urlReady.connect(_on_stream_ready)
+                st_thread.urlError.connect(_on_stream_err)
+                st_thread.start()
         elif getattr(self, "_preloaded_next_path", "") == meta.path and getattr(self, "_preloaded_next_url", None) is not None:
             next_url = self._preloaded_next_url
         else:
@@ -18063,13 +19083,16 @@ class DopamineSpekWindow(QMainWindow):
         if resume_override_sec is not None and resume_override_sec >= 2:
             self._pending_seek_ms = int(resume_override_sec * 1000)
         self.directcut_panel.stop_preview()
+        if hasattr(self, "ab_test_panel"):
+            self.ab_test_panel.on_deactivated()
         self.repeat_step = 0
         if source == "queue":
             self.playing_repeat_step = 1
         self.rating_btn.set_score(self.track_ratings.get(meta.path, 0))
         self._update_repeat_buttons()
         QTimer.singleShot(220, self._preload_next_track_url)
-        self._set_now_labels(meta.title, meta.artist)
+        if self._online_buffering_path != meta.path:
+            self._set_now_labels(meta.title, meta.artist)
         _peers_cur = self._get_album_peers_fast(meta)
         _raw_cur = _extract_cover_bytes_with_album_fallback(meta.path, album_peers=_peers_cur, expected_album=meta.album)
         pix = make_cover_pixmap(_raw_cur, 96)
@@ -18903,6 +19926,7 @@ class DopamineSpekWindow(QMainWindow):
             ("auto_lyrics_checkbox", getattr(self, "auto_lyrics_enabled", False)),
             ("online_mode_checkbox", getattr(self, "online_mode_enabled", False)),
             ("deezer_tg_checkbox", getattr(self, "deezer_tg_enabled", False)),
+            ("ab_test_checkbox", getattr(self, "ab_test_enabled", False)),
         ]:
             cb = getattr(self, attr, None)
             if cb is not None:
@@ -19028,6 +20052,8 @@ class DopamineSpekWindow(QMainWindow):
             self.deezer_tg_enabled = bool(self.deezer_tg_checkbox.isChecked())
             if self.deezer_tg_enabled and not prev_tg and hasattr(self, "deezer_tg_panel"):
                 self.deezer_tg_panel.on_activated()
+        if hasattr(self, "ab_test_checkbox"):
+            self.ab_test_enabled = bool(self.ab_test_checkbox.isChecked())
         if hasattr(self, "lyrics_lang_combo"):
             self.lyrics_target_lang = str(self.lyrics_lang_combo.currentData() or "ru")
         if hasattr(self, "thr_mode_combo"):
@@ -19041,7 +20067,7 @@ class DopamineSpekWindow(QMainWindow):
         self._apply_output_volume()
         self._update_current_yt_button()
         self._rebuild_nav()
-        if (self.active_tab == "spek" and not self.spek_enabled) or (self.active_tab == "directcut" and not self.directcut_enabled):
+        if (self.active_tab == "spek" and not self.spek_enabled) or (self.active_tab == "directcut" and not self.directcut_enabled) or (self.active_tab == "abtest" and not self.ab_test_enabled):
             self._switch_view("tracks")
         self._refresh_table()
         if self.youtube_clips_enabled:
@@ -21450,10 +22476,73 @@ class DopamineSpekWindow(QMainWindow):
                     self._record_track_progress(cm, (self.player.position() or 0) / 1000.0, (self.player.duration() or 0) / 1000.0, force_save=True)
             if hasattr(self, "deezer_tg_panel"):
                 self.deezer_tg_panel.shutdown()
+            if hasattr(self, "ab_test_panel"):
+                self.ab_test_panel.shutdown()
             self._save_state(sync=True)
         except Exception:
             pass
         super().closeEvent(event)
+
+    def _start_online_playback_cache_fallback(self, meta: TrackMeta) -> None:
+        self._online_buffering_path = meta.path
+        self._set_now_labels(meta.title, f"{meta.artist} · Загрузка в кэш...")
+        self._set_online_status(
+            f"Прямой поток недоступен — загружаю «{meta.artist} — {meta.title}» в локальный кэш...",
+            show_install=False,
+            visible=True,
+            is_error=False,
+        )
+        cache_dir = get_app_dir() / ".online_cache"
+        dl_th = _OnlineCacheFallbackThread(meta, cache_dir, self)
+        self._online_dl_threads.add(dl_th)
+        dl_th.finished.connect(lambda th=dl_th: self._online_dl_threads.discard(th))
+
+        def _on_ready(tp: str, oid: str, fp: str, _m: TrackMeta = meta) -> None:
+            try:
+                if oid:
+                    self._online_db.set_cached_path(oid, fp)
+            except Exception:
+                pass
+            if self.current_playing_path == tp:
+                self._online_buffering_path = ""
+                self._pop_guard_token = getattr(self, "_pop_guard_token", 0) + 1
+                _rtok = self._pop_guard_token
+                self.player.setSource(QUrl.fromLocalFile(fp))
+                self.player.play()
+                self._apply_output_volume()
+                QTimer.singleShot(25, lambda t=_rtok: self._restore_volume_after_switch(t))
+                self._set_now_labels(_m.title, _m.artist)
+                self._set_online_status(f"Воспроизведение из кэша: {_m.artist} — {_m.title}", show_install=False, visible=True, is_error=False)
+
+        def _on_failed(tp: str, err_msg: str, _m: TrackMeta = meta) -> None:
+            if self.current_playing_path == tp:
+                self._online_buffering_path = ""
+                self._set_now_labels(_m.title, _m.artist)
+                self._set_online_status(f"Не удалось воспроизвести «{_m.artist} — {_m.title}»: {err_msg}", show_install=False, visible=True, is_error=True)
+
+        dl_th.ready.connect(_on_ready)
+        dl_th.failed.connect(_on_failed)
+        dl_th.start()
+
+    def _on_player_error(self, error, error_string: str) -> None:
+        cp = self.current_playing_path
+        if not cp:
+            return
+        meta = self._get_track_by_path(cp)
+        if meta is not None and getattr(meta, "is_online", False) and meta.online_id:
+            self._online_stream_cache.pop(cp, None)
+            if cp not in self._online_stream_fallback_tried:
+                self._online_stream_fallback_tried.add(cp)
+                self._start_online_playback_cache_fallback(meta)
+                return
+            self._online_buffering_path = ""
+            self._set_now_labels(meta.title, meta.artist)
+            self._set_online_status(
+                f"Ошибка воспроизведения «{meta.artist} — {meta.title}»: {error_string or 'неподдерживаемый формат потока'}",
+                show_install=False,
+                visible=True,
+                is_error=True,
+            )
 
     def _on_media_status(self, status) -> None:
         if (
@@ -21597,6 +22686,7 @@ class DopamineSpekWindow(QMainWindow):
             "local_music_folder": getattr(self, "local_music_folder", ""),
             "online_mode_enabled": bool(getattr(self, "online_mode_enabled", False)),
             "deezer_tg_enabled": bool(getattr(self, "deezer_tg_enabled", False)),
+            "ab_test_enabled": bool(getattr(self, "ab_test_enabled", False)),
             "deezer_tg_api_id": str(getattr(self, "deezer_tg_api_id", "") or ""),
             "deezer_tg_api_hash": str(getattr(self, "deezer_tg_api_hash", "") or ""),
             "deezer_tg_phone": str(getattr(self, "deezer_tg_phone", "") or ""),
@@ -21763,6 +22853,7 @@ class DopamineSpekWindow(QMainWindow):
             self.local_music_folder = _normalize_folder_path(raw.get("local_music_folder", "") or "")
             self.online_mode_enabled = bool(raw.get("online_mode_enabled", False))
             self.deezer_tg_enabled = bool(raw.get("deezer_tg_enabled", False))
+            self.ab_test_enabled = bool(raw.get("ab_test_enabled", False))
             self.deezer_tg_api_id = str(raw.get("deezer_tg_api_id", "") or "")
             self.deezer_tg_api_hash = str(raw.get("deezer_tg_api_hash", "") or "")
             self.deezer_tg_phone = str(raw.get("deezer_tg_phone", "") or "")
