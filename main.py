@@ -1777,7 +1777,7 @@ def _clean_lyrics_query(artist: str, title: str) -> Tuple[str, str]:
 
 
 def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec: float = 0.0) -> Tuple[str, bool]:
-    """Ищет синхронизированный текст трека через LRCLIB API (с очисткой тегов и надёжными фолбэками)."""
+    """Ищет синхронизированный текст трека через LRCLIB API со строгим приоритетом совпадения длительности (<= 3 сек)."""
     raw_a = (artist or "").strip()
     raw_t = (title or "").strip()
     clean_a, clean_t = _clean_lyrics_query(raw_a, raw_t)
@@ -1789,56 +1789,78 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
     if clean_alb.lower().startswith("без альбома"):
         clean_alb = ""
 
-    headers = {"User-Agent": "DopamineSpekPlayer/1.1 (https://lrclib.net)"}
+    target_dur = float(duration_sec or 0.0)
+    has_dur = target_dur > 5.0
+    headers = {"User-Agent": "DopamineSpekPlayer/1.2 (https://lrclib.net)"}
 
-    def _pick_best(items: list, dur: float) -> Tuple[str, bool]:
-        valid = [x for x in items if isinstance(x, dict)]
-        if not valid:
-            return "", False
-        synced = [x for x in valid if str(x.get("syncedLyrics") or "").strip()]
-        if synced:
-            if dur and dur > 5:
-                synced.sort(key=lambda x: abs(float(x.get("duration") or dur) - dur))
-            return str(synced[0]["syncedLyrics"]).strip(), True
-        plain = [x for x in valid if str(x.get("plainLyrics") or "").strip()]
-        if plain:
-            if dur and dur > 5:
-                plain.sort(key=lambda x: abs(float(x.get("duration") or dur) - dur))
-            return str(plain[0]["plainLyrics"]).strip(), False
-        return "", False
+    def _dur_diff(item: dict) -> float:
+        if not has_dur:
+            return 0.0
+        try:
+            d = float(item.get("duration") or 0.0)
+            if d > 5.0:
+                return abs(d - target_dur)
+        except Exception:
+            pass
+        # Неизвестная длительность получает большой штраф, чтобы не побеждать точное совпадение
+        return 9999.0
 
-    # 1. Точный запрос /api/get (сначала с альбомом+длительностью, потом без альбома)
+    def _rank_candidate(item: dict) -> Tuple[int, float]:
+        s_lyr = str(item.get("syncedLyrics") or "").strip()
+        p_lyr = str(item.get("plainLyrics") or "").strip()
+        diff = _dur_diff(item)
+        if s_lyr:
+            if not has_dur or diff <= 3.0:
+                return (0, diff)
+            if diff <= 8.0:
+                return (1, diff)
+            return (2, diff)
+        if p_lyr:
+            if not has_dur or diff <= 3.0:
+                return (3, diff)
+            return (4, diff)
+        return (9, 9999.0)
+
+    candidates: List[dict] = []
+
+    def _add_candidate(obj: dict) -> bool:
+        if not isinstance(obj, dict):
+            return False
+        s_lyr = str(obj.get("syncedLyrics") or "").strip()
+        p_lyr = str(obj.get("plainLyrics") or "").strip()
+        if not s_lyr and not p_lyr:
+            return False
+        candidates.append(obj)
+        # Немедленно возвращаем только идеальное совпадение: syncedLyrics + abs(lrc_dur - track_dur) <= 3 сек
+        if s_lyr and (not has_dur or _dur_diff(obj) <= 3.0):
+            return True
+        return False
+
+    # 1. Точный запрос /api/get (сначала с альбомом+длительностью, потом только с длительностью, потом без неё)
     get_variants: List[Dict[str, str]] = []
     for a_cand in dict.fromkeys([clean_a, primary_a, raw_a]):
-        if not t_query:
-            continue
         if a_cand and not a_cand.lower().startswith("неизвестный"):
-            p1: Dict[str, str] = {"track_name": t_query, "artist_name": a_cand}
-            if clean_alb:
-                p1["album_name"] = clean_alb
-            if duration_sec and duration_sec > 5:
-                p1["duration"] = str(int(round(duration_sec)))
-            get_variants.append(p1)
-            p2: Dict[str, str] = {"track_name": t_query, "artist_name": a_cand}
-            get_variants.append(p2)
-    fallback_plain: Tuple[str, bool] = ("", False)
+            if has_dur:
+                p1: Dict[str, str] = {"track_name": t_query, "artist_name": a_cand, "duration": str(int(round(target_dur)))}
+                if clean_alb:
+                    p1["album_name"] = clean_alb
+                get_variants.append(p1)
+                if clean_alb:
+                    get_variants.append({"track_name": t_query, "artist_name": a_cand, "duration": str(int(round(target_dur)))})
+            get_variants.append({"track_name": t_query, "artist_name": a_cand})
+
     for params in get_variants[:4]:
         try:
             url = "https://lrclib.net/api/get?" + urllib.parse.urlencode(params)
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=8) as resp:
                 obj = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if isinstance(obj, dict):
-                s_lyr = str(obj.get("syncedLyrics") or "").strip()
-                if s_lyr:
-                    return s_lyr, True
-                p_lyr = str(obj.get("plainLyrics") or "").strip()
-                if p_lyr and not fallback_plain[0]:
-                    fallback_plain = (p_lyr, False)
+            if isinstance(obj, dict) and _add_candidate(obj):
+                return str(obj["syncedLyrics"]).strip(), True
         except Exception:
             continue
 
-    # 2. Фолбэк через /api/search (всё равно приоритет syncedLyrics!)
+    # 2. Поиск /api/search: собираем все подходящие варианты и выбираем лучший по совпадению длительности
     search_queries: List[str] = []
     if clean_a and clean_t:
         search_queries.append(f"{clean_a} {clean_t}")
@@ -1853,18 +1875,27 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
         try:
             url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q})
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=8) as resp:
                 items = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if isinstance(items, list) and items:
-                found_raw, found_sync = _pick_best(items, duration_sec)
-                if found_raw and found_sync:
-                    return found_raw, True
-                if found_raw and not fallback_plain[0]:
-                    fallback_plain = (found_raw, False)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        _add_candidate(item)
+                # Если уже нашли syncedLyrics с точным совпадением длительности (<= 3 сек) — дальше не ищем
+                if candidates:
+                    best_so_far = min(candidates, key=_rank_candidate)
+                    if _rank_candidate(best_so_far)[0] == 0:
+                        return str(best_so_far["syncedLyrics"]).strip(), True
         except Exception:
             continue
 
-    return fallback_plain
+    if not candidates:
+        return "", False
+    best = min(candidates, key=_rank_candidate)
+    s_best = str(best.get("syncedLyrics") or "").strip()
+    if s_best:
+        return s_best, True
+    return str(best.get("plainLyrics") or "").strip(), False
 
 
 def _translate_chunk_gtx(ch: List[str], target_lang: str) -> List[str]:
@@ -2162,6 +2193,10 @@ class LyricsOverlayWidget(QFrame):
         self._scroll_cur_y = 0.0
         self._scroll_target_y = 0.0
         self._scroll_animating = False
+        self._last_track_path = ""
+        self._last_synced_pos_ms = -1
+        self._last_synced_dur_ms = -1
+        self._pending_scroll_idx = -1
         self._radius = 14.0 if self._compact else 0.0
 
         # 60 FPS таймер синхронизации (работает только пока панель видима)
@@ -2473,20 +2508,21 @@ class LyricsOverlayWidget(QFrame):
         self.host._sync_other_lyrics_views(except_widget=self)
 
     def _on_seek(self, val: int) -> None:
-        dur = self.host.player.duration()
+        dur = int(self.host.player.duration() or 0)
         if dur > 0:
+            target_ms = int((val / 1000.0) * dur)
             self.host._seek_to(val)
-            QTimer.singleShot(30, lambda: self.update_progress(self.host.player.position(), dur, force_recalc=True))
+            self.update_progress(target_ms, dur, force_recalc=True, instant_jump=True)
 
     def _on_line_seek(self, ts_sec: float) -> None:
         if self._is_synced and ts_sec >= 0.0:
             off = self._current_offset()
             target_ms = max(0, int((ts_sec - off) * 1000))
-            dur = self.host.player.duration()
+            dur = int(self.host.player.duration() or 0)
             if dur > 0:
                 val = int(max(0, min(1000, target_ms * 1000 / dur)))
                 self.host._seek_to(val)
-                self.update_progress(target_ms, dur, force_recalc=True)
+                self.update_progress(target_ms, dur, force_recalc=True, instant_jump=True)
 
     def _edit_offline(self) -> None:
         p = self.host.current_playing_path
@@ -2567,9 +2603,34 @@ class LyricsOverlayWidget(QFrame):
             self.status_lbl.setText("")
             self.status_lbl.hide()
 
+    def reset_for_new_track(self, new_path: str = "") -> None:
+        """Мгновенно сбрасывает старые таймкоды и подсветку при смене трека."""
+        self._last_track_path = new_path or ""
+        self._last_render_sig = None
+        self._parsed_lines = []
+        self._is_synced = False
+        self._active_idx = -1
+        self._last_synced_pos_ms = -1
+        self._last_synced_dur_ms = -1
+        self._pending_scroll_idx = -1
+        self._scroll_cur_y = 0.0
+        self._scroll_target_y = 0.0
+        self._scroll_animating = False
+        self._clear_lines()
+        try:
+            self.scroll.verticalScrollBar().setValue(0)
+        except Exception:
+            pass
+        if self._compact:
+            self.seek_bar.setValue(0)
+            self.elapsed_lbl.setText("0:00")
+            self.total_lbl.setText("0:00")
+
     def sync_from_host(self) -> None:
         h = self.host
         p = h.current_playing_path or ""
+        if p != self._last_track_path:
+            self.reset_for_new_track(p)
         meta = h._get_track_by_path(p) if hasattr(h, "_get_track_by_path") else next((t for t in h.tracks if t.path == p), None)
         if self._compact:
             raw_t = meta.title if meta else (getattr(h, "_raw_now_title", h.now_title.text()) or "Выберите трек")
@@ -2582,9 +2643,21 @@ class LyricsOverlayWidget(QFrame):
         self._sync_mode_buttons()
         self._sync_offset_label()
         self.refresh_lyrics(force=False)
-        self.update_progress(h.player.position(), h.player.duration(), force_recalc=True)
+        cur_pos = int(h.player.position() or 0)
+        cur_dur = int(h.player.duration() or 0)
+        self.update_progress(cur_pos, cur_dur, force_recalc=True, instant_jump=True)
+        # Повторное выравнивание после завершения раскладки Qt, чтобы прокрутка не застревала вверху
+        if self._active_idx >= 0:
+            self._pending_scroll_idx = self._active_idx
+            QTimer.singleShot(35, self._apply_deferred_scroll)
         if self.isVisible() and not self._fps_timer.isActive():
             self._fps_timer.start()
+
+    def _apply_deferred_scroll(self) -> None:
+        idx = self._pending_scroll_idx
+        self._pending_scroll_idx = -1
+        if self.isVisible() and 0 <= idx < len(self._line_widgets):
+            self._scroll_to_line(idx, instant=True)
 
     def _clear_lines(self) -> None:
         self._line_widgets.clear()
@@ -2625,9 +2698,17 @@ class LyricsOverlayWidget(QFrame):
             self._fps_timer.stop()
             return
         h = self.host
-        # Точная синхронизация напрямую к реальному player.position() каждые 16 мс
-        if h.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self.update_progress(h.player.position(), h.player.duration(), force_recalc=False)
+        cur_path = h.current_playing_path or ""
+        # Мгновенный сброс при смене трека, даже если sync_from_host ещё не успел вызваться
+        if cur_path != self._last_track_path:
+            self.sync_from_host()
+            return
+        # Прямое чтение актуальной позиции player.position() и длительности player.duration() на каждом кадре (60 FPS)
+        pos_ms = int(h.player.position() or 0)
+        dur_ms = int(h.player.duration() or 0)
+        jumped = self._last_synced_pos_ms >= 0 and abs(pos_ms - self._last_synced_pos_ms) > 1200
+        if pos_ms != self._last_synced_pos_ms or dur_ms != self._last_synced_dur_ms or h.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.update_progress(pos_ms, dur_ms, force_recalc=jumped, instant_jump=jumped)
 
         # Плавная прокрутка (ease-out 60 FPS)
         if self._scroll_animating:
@@ -2696,7 +2777,15 @@ class LyricsOverlayWidget(QFrame):
             self._style_lines(self._active_idx, instant=True)
         self.update_progress(h.player.position(), h.player.duration(), force_recalc=True)
 
-    def update_progress(self, pos_ms: int, dur_ms: int, force_recalc: bool = False) -> None:
+    def update_progress(self, pos_ms: int, dur_ms: int, force_recalc: bool = False, instant_jump: bool = False) -> None:
+        pos_ms = max(0, int(pos_ms or 0))
+        dur_ms = max(0, int(dur_ms or 0))
+        if dur_ms <= 0 and self.host.current_playing_path:
+            meta = self.host._get_track_by_path(self.host.current_playing_path) if hasattr(self.host, "_get_track_by_path") else None
+            if meta is not None and float(meta.duration_sec or 0.0) > 0:
+                dur_ms = int(meta.duration_sec * 1000)
+        self._last_synced_pos_ms = pos_ms
+        self._last_synced_dur_ms = dur_ms
         if self._compact and dur_ms > 0:
             self.seek_bar.setValue(int(min(1000, max(0, pos_ms * 1000 / dur_ms))))
             self.elapsed_lbl.setText(format_time_sec(pos_ms / 1000.0))
@@ -2707,19 +2796,26 @@ class LyricsOverlayWidget(QFrame):
         new_idx = -1
         if self._is_synced:
             for i, (ts_s, _tx) in enumerate(self._parsed_lines):
-                if ts_s <= pos_sec + 0.08:
+                if ts_s <= pos_sec + 0.06:
                     new_idx = i
                 else:
                     break
             if new_idx < 0:
                 new_idx = 0
         elif dur_ms > 0:
-            new_idx = min(len(self._parsed_lines) - 1, int((pos_ms / dur_ms) * len(self._parsed_lines)))
+            new_idx = min(len(self._parsed_lines) - 1, max(0, int((pos_ms / dur_ms) * len(self._parsed_lines))))
+        else:
+            new_idx = 0
         if new_idx != self._active_idx or force_recalc:
-            was_initial = (self._active_idx < 0)
+            was_initial = (self._active_idx < 0) or instant_jump
             self._active_idx = new_idx
             self._style_lines(new_idx, instant=was_initial)
-            self._scroll_to_line(new_idx, instant=was_initial)
+            if new_idx > 0 and len(self._line_widgets) > 1 and self._line_widgets[-1].y() == 0:
+                # Виджеты строк ещё не разложены Qt — докрутим сразу после layout
+                self._pending_scroll_idx = new_idx
+                QTimer.singleShot(25, self._apply_deferred_scroll)
+            else:
+                self._scroll_to_line(new_idx, instant=was_initial)
 
 
 class _BlurredAlbumCard(QFrame):
@@ -3879,16 +3975,18 @@ def _search_deezer_catalog(query: str, limit: int = 30, timeout_sec: int = 5) ->
     return _filter_strict_artist_matches(out, q)
 
 
-def _search_itunes_catalog(query: str, limit: int = 30, timeout_sec: int = 5) -> List[Tuple[int, TrackMeta]]:
-    """Быстрый фолбэк-поиск официальных студийных треков через iTunes Search API."""
+def _search_itunes_catalog(query: str, limit: int = 25, timeout_sec: int = 4, country: str = "RU") -> List[Tuple[int, TrackMeta]]:
+    """Мгновенный поиск официальных студийных треков через iTunes Search API (RU / US)."""
     q = (query or "").strip()
     if not q:
         return []
+    cc = (country or "RU").upper()
+    lang = "ru_ru" if cc == "RU" else "en_us"
     out: List[Tuple[int, TrackMeta]] = []
     try:
         url = (
             f"https://itunes.apple.com/search?term={urllib.parse.quote(q)}"
-            f"&media=music&entity=song&limit={int(limit)}&country=RU&lang=ru_ru"
+            f"&media=music&entity=song&limit={int(limit)}&country={cc}&lang={lang}"
         )
         req = urllib.request.Request(
             url,
@@ -3948,112 +4046,132 @@ def _search_itunes_catalog(query: str, limit: int = 30, timeout_sec: int = 5) ->
     return _filter_strict_artist_matches(out, q)
 
 
-def _resolve_catalog_track_stream_url(artist: str, title: str, duration_sec: float = 0.0, timeout_sec: int = 8) -> str:
-    """Этап 2: по нажатию Play находит точную официальную студийную аудиодорожку (YouTube Music topic / official audio) без рекламы."""
+def _fast_ytdlp_audio_opts(timeout_sec: int = 3) -> dict:
+    """Быстрые мобильные клиенты YouTube без скачивания и расшифровки медленного JS-плеера веб-версии."""
+    return {
+        "format": "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "socket_timeout": max(2, int(timeout_sec)),
+        "retries": 1,
+        "extractor_retries": 1,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android_music", "android", "ios"],
+                "skip": ["webpage", "configs"],
+            }
+        },
+    }
+
+
+def _extract_stream_url_from_info(info: dict) -> str:
+    if not isinstance(info, dict):
+        return ""
+    if "entries" in info and isinstance(info["entries"], list) and info["entries"]:
+        info = info["entries"][0] or {}
+    stream_url = str(info.get("url") or "")
+    if stream_url.startswith("http"):
+        return stream_url
+    fmts = info.get("formats") or []
+    for f in reversed(fmts):
+        if isinstance(f, dict) and f.get("acodec") not in (None, "none") and str(f.get("url") or "").startswith("http"):
+            return str(f["url"])
+    return ""
+
+
+def _resolve_catalog_track_stream_url(artist: str, title: str, duration_sec: float = 0.0, timeout_sec: int = 3) -> str:
+    """Гонка потоков: параллельно YouTube Music / ytsearch1 и SoundCloud scsearch1 — берём ПЕРВЫЙ рабочий поток (<1 сек)."""
     art = (artist or "").strip()
     ttl = (title or "").strip()
     q_ytm = f"{art} {ttl}".strip()
     if not q_ytm:
         return ""
 
-    def _pick_best_vid(candidates: List[Tuple[int, TrackMeta]]) -> str:
-        best_vid = ""
-        best_sc = -10**9
-        for sc, m in candidates:
-            if not m.online_id:
-                continue
-            adj = sc
-            if duration_sec > 0 and m.duration_sec > 0:
-                diff = abs(m.duration_sec - duration_sec)
-                if diff <= 5:
-                    adj += 90
-                elif diff <= 15:
-                    adj += 45
-                elif diff > 45:
-                    adj -= 70
-            if adj > best_sc:
-                best_sc = adj
-                best_vid = m.online_id
-        return best_vid
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    # 1) Ищем точный official studio videoId в YouTube Music (filter=songs)
-    vid = _pick_best_vid(_search_ytmusic_via_lib(q_ytm, limit=8))
-    if not vid:
-        vid = _pick_best_vid(_search_ytmusic_inner_api(q_ytm, limit=8, timeout_sec=5))
-    if vid:
-        s_url = _extract_stream_url_fast(vid, "youtube", timeout_sec=timeout_sec)
-        if s_url:
-            return s_url
+    def _try_youtube_fast() -> str:
+        # Сначала быстрый запрос videoId в YouTube Music (songs, ~0.35s)
+        vid = ""
+        try:
+            cands = _search_ytmusic_inner_api(q_ytm, limit=5, timeout_sec=3)
+            if not cands:
+                cands = _search_ytmusic_via_lib(q_ytm, limit=5)
+            best_sc = -10**9
+            for sc, m in cands:
+                if not m.online_id:
+                    continue
+                adj = sc
+                if duration_sec > 0 and m.duration_sec > 0:
+                    diff = abs(m.duration_sec - duration_sec)
+                    if diff <= 5:
+                        adj += 90
+                    elif diff <= 15:
+                        adj += 45
+                    elif diff > 45:
+                        adj -= 70
+                if adj > best_sc:
+                    best_sc = adj
+                    vid = m.online_id
+        except Exception:
+            vid = ""
+        if vid:
+            u = _extract_stream_url_fast(vid, "youtube", timeout_sec=timeout_sec)
+            if u:
+                return u
+        # Мгновенный прямой ytsearch1: через мобильный клиент без JS-парсера
+        try:
+            import yt_dlp  # type: ignore
+            q_spec = f"ytsearch1:{art} - {ttl} official audio" if art else f"ytsearch1:{ttl} official audio"
+            with yt_dlp.YoutubeDL(_fast_ytdlp_audio_opts(timeout_sec=timeout_sec)) as ydl:
+                info = ydl.extract_info(q_spec, download=False)
+            return _extract_stream_url_from_info(info)
+        except Exception:
+            return ""
 
-    # 2) Запасной поиск точной студийной аудиодорожки через yt_dlp
-    search_q = f'ytsearch6:"{art}" - "{ttl}" official audio' if art else f"ytsearch6:{ttl} official audio"
+    def _try_soundcloud_fast() -> str:
+        try:
+            import yt_dlp  # type: ignore
+            q_spec = f"scsearch1:{art} {ttl}".strip()
+            with yt_dlp.YoutubeDL(_fast_ytdlp_audio_opts(timeout_sec=timeout_sec)) as ydl:
+                info = ydl.extract_info(q_spec, download=False)
+            return _extract_stream_url_from_info(info)
+        except Exception:
+            return ""
+
+    pool = ThreadPoolExecutor(max_workers=2)
     try:
-        import yt_dlp  # type: ignore
-        flat_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": "in_playlist",
-            "skip_download": True,
-            "noplaylist": True,
-            "socket_timeout": timeout_sec,
-            "retries": 1,
-        }
-        with yt_dlp.YoutubeDL(flat_opts) as ydl:
-            info = ydl.extract_info(search_q, download=False)
-        entries = (info or {}).get("entries") or [] if isinstance(info, dict) else []
-        best_id = ""
-        best_sc = -10**9
-        for e in entries:
-            if not isinstance(e, dict) or not e.get("id"):
+        futs = [
+            pool.submit(_try_youtube_fast),
+            pool.submit(_try_soundcloud_fast),
+        ]
+        for fut in as_completed(futs, timeout=max(6, timeout_sec + 4)):
+            try:
+                res = fut.result()
+                if res and res.startswith("http"):
+                    return res
+            except Exception:
                 continue
-            dur = float(e.get("duration") or 0.0)
-            if _is_junk_song_title(str(e.get("title") or ""), q_ytm, dur):
-                continue
-            sc = _score_studio_candidate(e, q_ytm, "youtube")
-            if duration_sec > 0 and dur > 0:
-                diff = abs(dur - duration_sec)
-                if diff <= 5:
-                    sc += 90
-                elif diff <= 15:
-                    sc += 45
-                elif diff > 45:
-                    sc -= 70
-            if sc > best_sc:
-                best_sc = sc
-                best_id = str(e["id"])
-        if best_id:
-            return _extract_stream_url_fast(best_id, "youtube", timeout_sec=timeout_sec)
     except Exception:
         pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return ""
 
 
-def _extract_stream_url_fast(source_id: str, online_source: str = "youtube", timeout_sec: int = 8) -> str:
-    """Быстрое извлечение прямого аудио-потока в процессе (yt_dlp module -> CLI fallback)."""
+def _extract_stream_url_fast(source_id: str, online_source: str = "youtube", timeout_sec: int = 3) -> str:
+    """Быстрое извлечение прямого аудио-потока (мобильные клиенты android_music/android/ios без медленного JS-парсера)."""
     url = _source_url_for_online(source_id, online_source)
     if not url:
         return ""
     try:
         import yt_dlp  # type: ignore
-        opts = {
-            "format": "bestaudio[ext=m4a]/bestaudio/best",
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "skip_download": True,
-            "socket_timeout": timeout_sec,
-            "retries": 1,
-            "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
-        }
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with yt_dlp.YoutubeDL(_fast_ytdlp_audio_opts(timeout_sec=timeout_sec)) as ydl:
             info = ydl.extract_info(url, download=False)
-        stream_url = str((info or {}).get("url") or "")
-        if stream_url.startswith("http"):
+        stream_url = _extract_stream_url_from_info(info)
+        if stream_url:
             return stream_url
-        fmts = (info or {}).get("formats") or []
-        for f in reversed(fmts):
-            if isinstance(f, dict) and f.get("acodec") not in (None, "none") and str(f.get("url") or "").startswith("http"):
-                return str(f["url"])
     except Exception:
         pass
     cmd = _find_ytdlp_cli()
@@ -4061,12 +4179,18 @@ def _extract_stream_url_fast(source_id: str, online_source: str = "youtube", tim
         return ""
     try:
         proc = subprocess.run(
-            cmd + ["-f", "bestaudio[ext=m4a]/bestaudio/best", "--get-url", "--no-playlist", "--no-warnings", "--socket-timeout", str(timeout_sec), url],
+            cmd + [
+                "-f", "bestaudio[ext=m4a]/bestaudio[acodec=opus]/bestaudio",
+                "--extractor-args", "youtube:player_client=android_music,android,ios;skip=webpage,configs",
+                "--get-url", "--no-playlist", "--no-warnings",
+                "--socket-timeout", str(max(2, int(timeout_sec))),
+                url,
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(12, timeout_sec + 8),
+            timeout=max(6, int(timeout_sec) + 4),
             **_silent_subprocess_kwargs(),
         )
         lines = (proc.stdout or "").strip().splitlines()
@@ -4249,27 +4373,62 @@ class YtDlpSearchThread(QThread):
     def run(self) -> None:
         if not self.query:
             return
-        # 1) Мгновенный поиск официальных студийных треков через Deezer API (0.2–0.4 сек, без видео и мусора)
-        dz_hits = _search_deezer_catalog(self.query, limit=30, timeout_sec=5)
-        if dz_hits:
-            self.resultsReady.emit(self.query, self._dedupe_ranked_metas(dz_hits))
+        from concurrent.futures import ThreadPoolExecutor
+
+        # 1) ПАРАЛЛЕЛЬНЫЙ поиск сразу по 3 музыкальным базам за ~0.3 сек:
+        #    iTunes RU (включая Jubilee и русских артистов) + iTunes US + Deezer API
+        combined_scored: List[Tuple[int, TrackMeta]] = []
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_it_ru = pool.submit(_search_itunes_catalog, self.query, 25, 4, "RU")
+            f_it_us = pool.submit(_search_itunes_catalog, self.query, 25, 4, "US")
+            f_dz = pool.submit(_search_deezer_catalog, self.query, 25, 4)
+            for fut in (f_it_ru, f_it_us, f_dz):
+                try:
+                    res = fut.result(timeout=5)
+                    if res:
+                        combined_scored.extend(res)
+                except Exception:
+                    continue
+
+        merged = self._dedupe_ranked_metas(combined_scored)
+        if len(merged) >= 5:
+            self.resultsReady.emit(self.query, merged)
             return
 
-        # 2) Быстрый фолбэк: iTunes Search API (0.3–0.5 сек, официальные студийные треки и обложки)
-        it_hits = _search_itunes_catalog(self.query, limit=30, timeout_sec=5)
-        if it_hits:
-            self.resultsReady.emit(self.query, self._dedupe_ranked_metas(it_hits))
-            return
+        # 2) Фолбэк для редких / андеграундных артистов: параллельно YouTube Music (songs) + SoundCloud
+        extra_scored: List[Tuple[int, TrackMeta]] = list(combined_scored)
 
-        # 3) Резервный вариант: YouTube Music (filter="songs")
-        ytm_hits = _search_ytmusic_via_lib(self.query, limit=20)
-        if ytm_hits:
-            self.resultsReady.emit(self.query, self._dedupe_ranked_metas(ytm_hits))
-            return
+        def _fetch_sc_fallback() -> List[Tuple[int, TrackMeta]]:
+            out_sc: List[Tuple[int, TrackMeta]] = []
+            try:
+                import yt_dlp  # type: ignore
+                for _sc, e, src_tag in self._run_ytdlp_query(yt_dlp, f"scsearch10:{self.query}", "soundcloud"):
+                    dur = float(e.get("duration") or 0.0)
+                    if _is_junk_song_title(str(e.get("title") or ""), self.query, dur):
+                        continue
+                    m = _parse_ytdlp_entry_to_meta(e, source_tag=src_tag)
+                    if m is not None:
+                        out_sc.append((_score_ytmusic_song(m.title, m.artist, m.album, dur, self.query, is_song_source=True), m))
+            except Exception:
+                pass
+            return out_sc
 
-        inner_hits = _search_ytmusic_inner_api(self.query, limit=20, timeout_sec=6)
-        if inner_hits:
-            self.resultsReady.emit(self.query, self._dedupe_ranked_metas(inner_hits))
+        with ThreadPoolExecutor(max_workers=2) as pool2:
+            f_ytm = pool2.submit(
+                lambda: _search_ytmusic_via_lib(self.query, limit=20) or _search_ytmusic_inner_api(self.query, limit=20, timeout_sec=4)
+            )
+            f_sc = pool2.submit(_fetch_sc_fallback)
+            for fut in (f_ytm, f_sc):
+                try:
+                    res = fut.result(timeout=6)
+                    if res:
+                        extra_scored.extend(res)
+                except Exception:
+                    continue
+
+        merged_all = self._dedupe_ranked_metas(extra_scored)
+        if merged_all:
+            self.resultsReady.emit(self.query, merged_all)
             return
 
         # 3) Запасной вариант: быстрый in-process yt_dlp со строгим фильтром 12 мин и мусорных заголовков
@@ -4365,9 +4524,9 @@ class YtDlpStreamUrlThread(QThread):
 
     def run(self) -> None:
         if self.online_source in ("deezer", "itunes"):
-            stream_url = _resolve_catalog_track_stream_url(self.artist, self.title, self.duration_sec, timeout_sec=8)
+            stream_url = _resolve_catalog_track_stream_url(self.artist, self.title, self.duration_sec, timeout_sec=3)
         else:
-            stream_url = _extract_stream_url_fast(self.source_id, self.online_source, timeout_sec=8)
+            stream_url = _extract_stream_url_fast(self.source_id, self.online_source, timeout_sec=3)
         if stream_url:
             self.urlReady.emit(self.track_path, stream_url)
         else:
@@ -4414,25 +4573,25 @@ class YtDlpInstallThread(QThread):
             self.done.emit(False, f"Ошибка установки yt-dlp: {exc}")
 
 class TelethonInstallThread(QThread):
-    """Тихая фоновая установка telethon (без окна консоли)."""
+    """Тихая фоновая установка telethon и qrcode (без окна консоли)."""
     done = pyqtSignal(bool, str)
 
     def run(self) -> None:
         try:
             if getattr(sys, "frozen", False):
-                self.done.emit(False, "В готовом .exe telethon должен быть встроен при сборке (добавлен в requirements.txt и build.yml).")
+                self.done.emit(False, "В готовом .exe telethon и qrcode должны быть встроены при сборке (добавлены в requirements.txt и build.yml).")
                 return
             proc = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-U", "telethon"],
+                [sys.executable, "-m", "pip", "install", "-U", "telethon", "qrcode"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=120,
+                timeout=150,
                 **_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
-                self.done.emit(True, "Telethon успешно установлен. Можно войти в Telegram.")
+                self.done.emit(True, "Telethon и QR-модуль успешно установлены. Можно войти по QR-коду.")
             else:
                 msg = (proc.stderr or proc.stdout or "Ошибка pip").strip().splitlines()[-1]
                 self.done.emit(False, f"Не удалось установить telethon: {msg}")
@@ -4448,12 +4607,489 @@ def _is_telethon_available() -> bool:
         return False
 
 
+def _qr_encode_matrix_pure(text: str) -> List[List[bool]]:
+    """Компактный автономный генератор QR-кода (ISO/IEC 18004, Byte, ECC-L, версии 1–6) для tg://login без внешних библиотек."""
+    data = text.encode("utf-8")
+    # (version, size, total_data_cw, ec_cw_per_block, num_blocks, align_centers)
+    specs = [
+        (1, 21, 19, 7, 1, []),
+        (2, 25, 34, 10, 1, [6, 18]),
+        (3, 29, 55, 15, 1, [6, 22]),
+        (4, 33, 80, 20, 1, [6, 26]),
+        (5, 37, 108, 26, 1, [6, 30]),
+        (6, 41, 136, 18, 2, [6, 34]),
+    ]
+    chosen = None
+    for sp in specs:
+        # 4 bits mode + 8 bits len + 8*N data bits <= total_data_cw * 8
+        if len(data) <= sp[2] - 2:
+            chosen = sp
+            break
+    if chosen is None:
+        raise ValueError("QR payload too long for built-in V1-V6 encoder")
+    _ver, size, total_data_cw, ec_cw, num_blocks, aligns = chosen
+
+    # GF(256) с примитивным полиномом 0x11D
+    exp = [0] * 512
+    log = [0] * 256
+    val = 1
+    for i in range(255):
+        exp[i] = val
+        log[val] = i
+        val <<= 1
+        if val & 0x100:
+            val ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+
+    def _gf_mul(a: int, b: int) -> int:
+        return 0 if (a == 0 or b == 0) else exp[log[a] + log[b]]
+
+    def _poly_mul(p: List[int], q: List[int]) -> List[int]:
+        out = [0] * (len(p) + len(q) - 1)
+        for i, pi in enumerate(p):
+            for j, qj in enumerate(q):
+                out[i + j] ^= _gf_mul(pi, qj)
+        return out
+
+    def _rs_encode(msg: List[int], n_ec: int) -> List[int]:
+        gen = [1]
+        for i in range(n_ec):
+            gen = _poly_mul(gen, [1, exp[i]])
+        buf = list(msg) + [0] * n_ec
+        for i in range(len(msg)):
+            coef = buf[i]
+            if coef != 0:
+                for j in range(1, len(gen)):
+                    buf[i + j] ^= _gf_mul(gen[j], coef)
+        return buf[len(msg):]
+
+    # Кодирование битового потока
+    bits: List[int] = []
+
+    def _push(v: int, n: int) -> None:
+        for i in range(n - 1, -1, -1):
+            bits.append((v >> i) & 1)
+
+    _push(0b0100, 4)  # Byte mode
+    _push(len(data), 8)
+    for b in data:
+        _push(b, 8)
+    term_len = min(4, total_data_cw * 8 - len(bits))
+    _push(0, term_len)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    cw: List[int] = []
+    for i in range(0, len(bits), 8):
+        byte_v = 0
+        for b in bits[i:i + 8]:
+            byte_v = (byte_v << 1) | b
+        cw.append(byte_v)
+    pad_seq = (0xEC, 0x11)
+    pi = 0
+    while len(cw) < total_data_cw:
+        cw.append(pad_seq[pi % 2])
+        pi += 1
+
+    # Разбиение на блоки + RS ECC + чередование
+    blk_sz = total_data_cw // num_blocks
+    data_blocks = [cw[i * blk_sz:(i + 1) * blk_sz] for i in range(num_blocks)]
+    ecc_blocks = [_rs_encode(b, ec_cw) for b in data_blocks]
+    final_cw: List[int] = []
+    for i in range(blk_sz):
+        for b in data_blocks:
+            final_cw.append(b[i])
+    for i in range(ec_cw):
+        for eb in ecc_blocks:
+            final_cw.append(eb[i])
+
+    # Размещение функциональных паттернов
+    mod: List[List[Optional[bool]]] = [[None] * size for _ in range(size)]
+    is_func = [[False] * size for _ in range(size)]
+
+    def _set_func(r: int, c: int, dark: bool) -> None:
+        if 0 <= r < size and 0 <= c < size:
+            mod[r][c] = dark
+            is_func[r][c] = True
+
+    def _place_finder(r0: int, c0: int) -> None:
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = r0 + dr, c0 + dc
+                if not (0 <= r < size and 0 <= c < size):
+                    continue
+                if 0 <= dr <= 6 and 0 <= dc <= 6:
+                    dark = (dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4))
+                else:
+                    dark = False
+                _set_func(r, c, dark)
+
+    _place_finder(0, 0)
+    _place_finder(0, size - 7)
+    _place_finder(size - 7, 0)
+
+    # Alignment patterns
+    for ar in aligns:
+        for ac in aligns:
+            if (ar == 6 and ac == 6) or (ar == 6 and ac == size - 7) or (ar == size - 7 and ac == 6):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    dark = max(abs(dr), abs(dc)) in (0, 2)
+                    _set_func(ar + dr, ac + dc, dark)
+
+    # Timing patterns
+    for i in range(8, size - 8):
+        _set_func(6, i, (i % 2 == 0))
+        _set_func(i, 6, (i % 2 == 0))
+
+    # Reserve format info areas
+    for i in range(9):
+        if i != 6:
+            _set_func(8, i, False)
+            _set_func(i, 8, False)
+    for i in range(8):
+        _set_func(8, size - 1 - i, False)
+    for i in range(7):
+        _set_func(size - 1 - i, 8, False)
+
+    # Dark module (всегда тёмный модуль на (size - 8, 8) согласно ISO/IEC 18004)
+    _set_func(size - 8, 8, True)
+
+    # Заполнение данными (зигзаг снизу вверх)
+    data_bits: List[int] = []
+    for byte_v in final_cw:
+        for b in range(7, -1, -1):
+            data_bits.append((byte_v >> b) & 1)
+    bit_idx = 0
+    upward = True
+    c = size - 1
+    while c > 0:
+        if c == 6:
+            c -= 1
+        rows = range(size - 1, -1, -1) if upward else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                cc = c + dc
+                if not is_func[r][cc]:
+                    dark = bool(data_bits[bit_idx]) if bit_idx < len(data_bits) else False
+                    bit_idx += 1
+                    mod[r][cc] = dark
+        upward = not upward
+        c -= 2
+
+    def _mask_cond(m: int, r: int, cc: int) -> bool:
+        if m == 0: return (r + cc) % 2 == 0
+        if m == 1: return r % 2 == 0
+        if m == 2: return cc % 3 == 0
+        if m == 3: return (r + cc) % 3 == 0
+        if m == 4: return ((r // 2) + (cc // 3)) % 2 == 0
+        if m == 5: return ((r * cc) % 2 + (r * cc) % 3) == 0
+        if m == 6: return (((r * cc) % 2 + (r * cc) % 3) % 2) == 0
+        return (((r + cc) % 2 + (r * cc) % 3) % 2) == 0
+
+    def _format_bits_ecc_l(mask_id: int) -> int:
+        d = (0b01 << 3) | mask_id  # ECC-L = 01
+        v = d << 10
+        gen = 0b10100110111
+        for i in range(14, 9, -1):
+            if (v >> i) & 1:
+                v ^= gen << (i - 10)
+        return ((d << 10) | v) ^ 0b101010000010010
+
+    def _apply_format(grid: List[List[bool]], mask_id: int) -> None:
+        fmt = _format_bits_ecc_l(mask_id)
+        for i in range(6):
+            grid[8][i] = bool((fmt >> (14 - i)) & 1)
+        grid[8][7] = bool((fmt >> 8) & 1)
+        grid[8][8] = bool((fmt >> 7) & 1)
+        grid[7][8] = bool((fmt >> 6) & 1)
+        for i in range(6):
+            grid[5 - i][8] = bool((fmt >> (5 - i)) & 1)
+        for i in range(7):
+            grid[size - 1 - i][8] = bool((fmt >> (14 - i)) & 1)
+        for i in range(8):
+            grid[8][size - 8 + i] = bool((fmt >> (7 - i)) & 1)
+        grid[size - 8][8] = True
+
+    def _penalty(grid: List[List[bool]]) -> int:
+        score = 0
+        for r in range(size):
+            run = 1
+            for cc in range(1, size):
+                if grid[r][cc] == grid[r][cc - 1]:
+                    run += 1
+                    if run == 5:
+                        score += 3
+                    elif run > 5:
+                        score += 1
+                else:
+                    run = 1
+        for cc in range(size):
+            run = 1
+            for r in range(1, size):
+                if grid[r][cc] == grid[r - 1][cc]:
+                    run += 1
+                    if run == 5:
+                        score += 3
+                    elif run > 5:
+                        score += 1
+                else:
+                    run = 1
+        for r in range(size - 1):
+            for cc in range(size - 1):
+                v = grid[r][cc]
+                if v == grid[r][cc + 1] == grid[r + 1][cc] == grid[r + 1][cc + 1]:
+                    score += 3
+        pat1 = [True, False, True, True, True, False, True, False, False, False, False]
+        pat2 = [False, False, False, False, True, False, True, True, True, False, True]
+        for r in range(size):
+            row = grid[r]
+            for cc in range(size - 10):
+                sl = row[cc:cc + 11]
+                if sl == pat1 or sl == pat2:
+                    score += 40
+        for cc in range(size):
+            col = [grid[r][cc] for r in range(size)]
+            for r in range(size - 10):
+                sl = col[r:r + 11]
+                if sl == pat1 or sl == pat2:
+                    score += 40
+        dark_cnt = sum(1 for r in range(size) for cc in range(size) if grid[r][cc])
+        pct = dark_cnt * 100 // (size * size)
+        score += min(abs(pct - 50) // 5, abs(pct - 50 + 4) // 5) * 10
+        return score
+
+    best_grid: Optional[List[List[bool]]] = None
+    best_score = 10**9
+    for m_id in range(8):
+        cand = [
+            [
+                bool(mod[r][cc]) if is_func[r][cc] else (bool(mod[r][cc]) ^ _mask_cond(m_id, r, cc))
+                for cc in range(size)
+            ]
+            for r in range(size)
+        ]
+        _apply_format(cand, m_id)
+        sc = _penalty(cand)
+        if sc < best_score:
+            best_score = sc
+            best_grid = cand
+    assert best_grid is not None
+    return best_grid
+
+
+def _render_qr_pixmap(data: str, target_px: int = 232) -> Optional[QPixmap]:
+    """Рисует чёткий чёрно-белый QR-код с белой рамкой (сначала qrcode, при отсутствии — встроенный ISO-генератор)."""
+    matrix: Optional[List[List[bool]]] = None
+    quiet = 4
+    try:
+        import qrcode  # type: ignore
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_L,
+            box_size=1,
+            border=quiet,
+        )
+        qr.add_data(data)
+        qr.make(fit=True)
+        matrix = [[bool(cell) for cell in row] for row in qr.get_matrix()]
+        quiet = 0  # уже включена в get_matrix()
+    except Exception:
+        try:
+            matrix = _qr_encode_matrix_pure(data)
+            quiet = 4
+        except Exception:
+            return None
+    if not matrix:
+        return None
+    n = len(matrix)
+    total_mods = n + quiet * 2
+    mod_px = max(2, target_px // max(1, total_mods))
+    draw_sz = total_mods * mod_px
+    pm = QPixmap(target_px, target_px)
+    pm.fill(QColor("#FFFFFF"))
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#000000"))
+    off = (target_px - draw_sz) // 2
+    for r, row in enumerate(matrix):
+        y = off + (r + quiet) * mod_px
+        for c, is_dark in enumerate(row):
+            if is_dark:
+                painter.drawRect(off + (c + quiet) * mod_px, y, mod_px, mod_px)
+    painter.end()
+    return pm
+
+
+_TG_COVER_CACHE: "OrderedDict[str, bytes]" = OrderedDict()
+_TG_COVER_LOCK = threading.Lock()
+
+
+def _fetch_tg_cover_bytes(artist: str, title: str, album: str = "") -> bytes:
+    """Подтягивает квадратную обложку альбома по артисту/треку через Deezer API с фолбэком на iTunes API."""
+    q_parts = [p.strip() for p in (artist, title or album) if p and p.strip()]
+    query = " ".join(q_parts).strip()
+    if not query:
+        return b""
+    ck = query.lower()
+    with _TG_COVER_LOCK:
+        hit = _TG_COVER_CACHE.get(ck)
+        if hit is not None:
+            _TG_COVER_CACHE.move_to_end(ck)
+            return hit
+
+    headers = {"User-Agent": "DopamineSpekPlayer/1.2"}
+    img_url = ""
+
+    # 1) Deezer API
+    try:
+        u = "https://api.deezer.com/search?" + urllib.parse.urlencode({"q": query, "limit": "1"})
+        req = urllib.request.Request(u, headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        arr = data.get("data") or []
+        if arr and isinstance(arr[0], dict):
+            alb = arr[0].get("album") or {}
+            img_url = str(alb.get("cover_medium") or alb.get("cover_big") or alb.get("cover") or "").strip()
+    except Exception:
+        pass
+
+    # 2) Фолбэк: iTunes Search API (RU -> US)
+    if not img_url:
+        for country in ("RU", "US"):
+            try:
+                u = "https://itunes.apple.com/search?" + urllib.parse.urlencode({
+                    "term": query, "media": "music", "entity": "song", "limit": "1", "country": country
+                })
+                req = urllib.request.Request(u, headers=headers)
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                arr = data.get("results") or []
+                if arr and isinstance(arr[0], dict):
+                    raw_art = str(arr[0].get("artworkUrl100") or "").strip()
+                    if raw_art:
+                        img_url = raw_art.replace("100x100bb", "300x300bb")
+                        break
+            except Exception:
+                continue
+
+    img_bytes = b""
+    if img_url:
+        try:
+            req = urllib.request.Request(img_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                img_bytes = resp.read()
+        except Exception:
+            img_bytes = b""
+
+    with _TG_COVER_LOCK:
+        _TG_COVER_CACHE[ck] = img_bytes
+        _TG_COVER_CACHE.move_to_end(ck)
+        while len(_TG_COVER_CACHE) > 250:
+            _TG_COVER_CACHE.popitem(last=False)
+    return img_bytes
+
+
+def _parse_tg_bot_item(raw_title: str, raw_desc: str, doc=None) -> dict:
+    """Разбирает метаданные результата @DeezerMusicBot (артист, трек, альбом, длительность, качество)."""
+    title = (raw_title or "").strip()
+    desc = (raw_desc or "").strip()
+    artist = ""
+    album = ""
+    dur_sec = 0
+    quality = "320 kbps"
+
+    blob = f"{title} {desc}".lower()
+    if "flac" in blob:
+        quality = "FLAC"
+
+    # Попытка взять точные поля из DocumentAttributeAudio Telegram
+    if doc is not None:
+        mime = str(getattr(doc, "mime_type", "") or "").lower()
+        if "flac" in mime:
+            quality = "FLAC"
+        for attr in (getattr(doc, "attributes", None) or []):
+            cls_name = type(attr).__name__
+            if cls_name == "DocumentAttributeAudio":
+                at = str(getattr(attr, "title", "") or "").strip()
+                ap = str(getattr(attr, "performer", "") or "").strip()
+                ad = int(getattr(attr, "duration", 0) or 0)
+                if at:
+                    title = at
+                if ap:
+                    artist = ap
+                if ad > 0:
+                    dur_sec = ad
+            elif cls_name == "DocumentAttributeFilename":
+                fn = str(getattr(attr, "file_name", "") or "").lower()
+                if fn.endswith(".flac"):
+                    quality = "FLAC"
+
+    # Вытаскиваем длительность вида 03:45 из описания или заголовка
+    if dur_sec <= 0:
+        m_dur = re.search(r"\b(\d{1,2}):(\d{2})\b", f"{desc} {title}")
+        if m_dur:
+            dur_sec = int(m_dur.group(1)) * 60 + int(m_dur.group(2))
+
+    # Разбор "Artist - Title" / "Artist — Title"
+    if not artist:
+        for sep in (" — ", " – ", " - "):
+            if sep in title:
+                p1, p2 = title.split(sep, 1)
+                if p1.strip() and p2.strip():
+                    artist, title = p1.strip(), p2.strip()
+                    break
+
+    # Разбор описания (часто "Artist · Album · 03:45" или "Artist\nAlbum")
+    if desc:
+        parts = [x.strip() for x in re.split(r"[\n·•|]+", desc) if x.strip()]
+        cleaned_parts = []
+        for p in parts:
+            pl = p.lower()
+            if re.fullmatch(r"\d{1,2}:\d{2}", p):
+                continue
+            if pl in ("flac", "mp3", "320 kbps", "320kbps", "128 kbps", "320 kbps / flac", "@deezermusicbot"):
+                continue
+            cleaned_parts.append(p)
+        if not artist and cleaned_parts:
+            artist = cleaned_parts[0]
+            if len(cleaned_parts) > 1:
+                album = cleaned_parts[1]
+        elif cleaned_parts:
+            for cp in cleaned_parts:
+                if cp.lower() != artist.lower() and cp.lower() != title.lower():
+                    album = cp
+                    break
+
+    # Чистим возможный суффикс длительности из названия
+    title = re.sub(r"\s*[-–—]?\s*\(\d{1,2}:\d{2}\)\s*$", "", title).strip() or "Трек"
+    artist = artist or "@DeezerMusicBot"
+    dur_str = f"{dur_sec // 60}:{dur_sec % 60:02d}" if dur_sec > 0 else "—"
+    return {
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "duration_sec": dur_sec,
+        "duration_str": dur_str,
+        "quality": quality,
+        "desc": desc or f"{artist} · {quality}",
+    }
+
+
 class _DeezerTgSignals(QObject):
-    statusChanged = pyqtSignal(str, bool)       # (text, is_error)
-    authStateChanged = pyqtSignal(bool, str)    # (authorized, display_name)
-    codeSent = pyqtSignal(str)                  # info text
-    resultsReady = pyqtSignal(list)             # list of dicts
-    downloadFinished = pyqtSignal(str, str)     # (saved_path, display_title)
+    statusChanged = pyqtSignal(str, bool)          # (text, is_error)
+    authStateChanged = pyqtSignal(bool, str)       # (authorized, display_name)
+    codeSent = pyqtSignal(str)                     # info text
+    qrUpdated = pyqtSignal(str, int)               # (tg_login_url, expires_in_sec)
+    qrNeedsPassword = pyqtSignal(str)              # 2FA prompt after QR scan
+    qrExpired = pyqtSignal(str)                    # QR loop stopped / expired
+    resultsReady = pyqtSignal(list)                # list of structured dicts
+    coverReady = pyqtSignal(str, bytes)            # (cover_key, image_bytes)
+    downloadProgress = pyqtSignal(str, int, str)   # (queue_id, percent, status_text)
+    downloadFinished = pyqtSignal(str, str, str)   # (queue_id, saved_path, display_title)
+    downloadFailed = pyqtSignal(str, str)          # (queue_id, error_text)
 
 
 class _DeezerTgBackend:
@@ -4473,6 +5109,9 @@ class _DeezerTgBackend:
         self._phone_code_hash: str = ""
         self._inline_results: list = []
         self._last_bot_msg = None
+        self._qr_task = None
+        self._dl_queue = None
+        self._dl_worker_task = None
         self._ready = threading.Event()
 
     def _ensure_loop(self) -> None:
@@ -4514,6 +5153,10 @@ class _DeezerTgBackend:
             return
         try:
             import asyncio
+            if self._qr_task is not None and not self._qr_task.done():
+                self._loop.call_soon_threadsafe(self._qr_task.cancel)
+            if self._dl_worker_task is not None and not self._dl_worker_task.done():
+                self._loop.call_soon_threadsafe(self._dl_worker_task.cancel)
             if self._client is not None:
                 fut = asyncio.run_coroutine_threadsafe(self._client.disconnect(), self._loop)
                 try:
@@ -4523,6 +5166,16 @@ class _DeezerTgBackend:
             self._loop.call_soon_threadsafe(self._loop.stop)
         except Exception:
             pass
+
+    @staticmethod
+    def _format_user_label(me) -> str:
+        uname = str(getattr(me, "username", "") or "").strip()
+        fname = str(getattr(me, "first_name", "") or "").strip()
+        if uname:
+            return f"@{uname}"
+        if fname:
+            return fname
+        return "Telegram"
 
     async def _ensure_client(self, api_id: int, api_hash: str):
         from telethon import TelegramClient  # type: ignore
@@ -4554,7 +5207,7 @@ class _DeezerTgBackend:
             client = await self._ensure_client(api_id, api_hash)
             if await client.is_user_authorized():
                 me = await client.get_me()
-                label = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'username', '') and ('@' + me.username) or ''}".strip() or "Telegram"
+                label = self._format_user_label(me)
                 self.signals.authStateChanged.emit(True, label)
                 self.signals.statusChanged.emit("Сессия Telegram активна. Можно искать и скачивать треки.", False)
             else:
@@ -4563,7 +5216,87 @@ class _DeezerTgBackend:
             self.signals.authStateChanged.emit(False, "")
             self.signals.statusChanged.emit(f"Ошибка проверки сессии: {exc}", True)
 
+    def start_qr_login(self, api_id: int, api_hash: str) -> None:
+        self._submit(self._coro_start_qr_login(api_id, api_hash))
+
+    def cancel_qr_login(self) -> None:
+        if self._loop is None:
+            return
+        if self._qr_task is not None and not self._qr_task.done():
+            try:
+                self._loop.call_soon_threadsafe(self._qr_task.cancel)
+            except Exception:
+                pass
+
+    async def _coro_start_qr_login(self, api_id: int, api_hash: str) -> None:
+        import asyncio
+        if self._qr_task is not None and not self._qr_task.done():
+            self._qr_task.cancel()
+            try:
+                await self._qr_task
+            except Exception:
+                pass
+        self._qr_task = asyncio.current_task()
+        try:
+            from telethon.errors import SessionPasswordNeededError  # type: ignore
+            self.signals.statusChanged.emit("Генерация QR-кода входа в Telegram...", False)
+            client = await self._ensure_client(api_id, api_hash)
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                self.signals.authStateChanged.emit(True, self._format_user_label(me))
+                self.signals.statusChanged.emit("Вы уже подключены к Telegram!", False)
+                return
+
+            qr_login = await client.qr_login()
+            for attempt in range(12):  # Автообновление токена (~6 минут ожидания)
+                try:
+                    exp_ts = qr_login.expires.timestamp() if getattr(qr_login, "expires", None) else (time.time() + 30)
+                    wait_sec = max(8, min(45, int(exp_ts - time.time())))
+                except Exception:
+                    wait_sec = 30
+                self.signals.qrUpdated.emit(str(qr_login.url), wait_sec)
+                self.signals.statusChanged.emit("Отсканируйте QR-код в Telegram: Настройки → Устройства → Подключить устройство.", False)
+                try:
+                    await qr_login.wait(timeout=wait_sec)
+                    me = await client.get_me()
+                    label = self._format_user_label(me)
+                    self.signals.authStateChanged.emit(True, label)
+                    self.signals.statusChanged.emit(f"Подключён: {label}. Сессия tg_deezer.session сохранена.", False)
+                    return
+                except asyncio.TimeoutError:
+                    if attempt < 11:
+                        await qr_login.recreate()
+                        continue
+                    self.signals.qrExpired.emit("Время ожидания QR-кода истекло. Нажмите «Показать QR-код» снова.")
+                    return
+                except SessionPasswordNeededError:
+                    self.signals.qrNeedsPassword.emit("QR-код принят! Введите облачный пароль 2FA и нажмите «Подтвердить 2FA».")
+                    self.signals.statusChanged.emit("Включена двухфакторная аутентификация (2FA). Введите облачный пароль.", False)
+                    return
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            self.signals.qrExpired.emit(f"Не удалось выполнить вход по QR-коду: {exc}")
+            self.signals.statusChanged.emit(f"Ошибка QR-входа: {exc}", True)
+
+    def submit_qr_password(self, password: str) -> None:
+        self._submit(self._coro_submit_qr_password(password))
+
+    async def _coro_submit_qr_password(self, password: str) -> None:
+        try:
+            if self._client is None:
+                self.signals.statusChanged.emit("Сначала отсканируйте QR-код.", True)
+                return
+            await self._client.sign_in(password=password.strip())
+            me = await self._client.get_me()
+            label = self._format_user_label(me)
+            self.signals.authStateChanged.emit(True, label)
+            self.signals.statusChanged.emit(f"Подключён: {label}. Сессия tg_deezer.session сохранена.", False)
+        except Exception as exc:
+            self.signals.statusChanged.emit(f"Неверный пароль 2FA или ошибка входа: {exc}", True)
+
     def send_code(self, api_id: int, api_hash: str, phone: str) -> None:
+        self.cancel_qr_login()
         self._submit(self._coro_send_code(api_id, api_hash, phone))
 
     async def _coro_send_code(self, api_id: int, api_hash: str, phone: str) -> None:
@@ -4572,8 +5305,7 @@ class _DeezerTgBackend:
             client = await self._ensure_client(api_id, api_hash)
             if await client.is_user_authorized():
                 me = await client.get_me()
-                label = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'username', '') and ('@' + me.username) or ''}".strip() or "Telegram"
-                self.signals.authStateChanged.emit(True, label)
+                self.signals.authStateChanged.emit(True, self._format_user_label(me))
                 self.signals.statusChanged.emit("Вы уже авторизованы!", False)
                 return
             self._phone = phone.strip()
@@ -4602,13 +5334,14 @@ class _DeezerTgBackend:
                     return
                 await self._client.sign_in(password=password.strip())
             me = await self._client.get_me()
-            label = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'username', '') and ('@' + me.username) or ''}".strip() or "Telegram"
+            label = self._format_user_label(me)
             self.signals.authStateChanged.emit(True, label)
-            self.signals.statusChanged.emit("Успешный вход! Сессия tg_deezer.session сохранена.", False)
+            self.signals.statusChanged.emit(f"Подключён: {label}. Сессия tg_deezer.session сохранена.", False)
         except Exception as exc:
             self.signals.statusChanged.emit(f"Ошибка входа: {exc}", True)
 
     def logout(self) -> None:
+        self.cancel_qr_login()
         self._submit(self._coro_logout())
 
     async def _coro_logout(self) -> None:
@@ -4645,7 +5378,11 @@ class _DeezerTgBackend:
                 for idx, res in enumerate(self._inline_results[:20]):
                     ttl = str(getattr(res, "title", "") or f"Результат {idx + 1}").strip()
                     desc = str(getattr(res, "description", "") or "").strip()
-                    items.append({"kind": "inline", "idx": idx, "title": ttl, "desc": desc or "320 kbps / FLAC"})
+                    doc = getattr(res, "document", None) or getattr(getattr(res, "result", None), "document", None)
+                    parsed = _parse_tg_bot_item(ttl, desc, doc=doc)
+                    parsed["kind"] = "inline"
+                    parsed["idx"] = idx
+                    items.append(parsed)
             except Exception:
                 self._inline_results = []
 
@@ -4671,19 +5408,49 @@ class _DeezerTgBackend:
                                 btxt = str(getattr(btn, "text", "") or "").strip()
                                 if not btxt or btxt in ("<", ">", "<<", ">>", "×", "X", "⬅️", "➡️", "◀️", "▶️"):
                                     continue
-                                items.append({"kind": "button", "row": ri, "col": ci, "title": btxt, "desc": "@DeezerMusicBot"})
+                                parsed = _parse_tg_bot_item(btxt, "@DeezerMusicBot")
+                                parsed["kind"] = "button"
+                                parsed["row"] = ri
+                                parsed["col"] = ci
+                                items.append(parsed)
                     elif reply.audio or reply.document:
-                        items.append({"kind": "direct_msg", "msg_id": reply.id, "title": f"Готовый аудиофайл: {q}", "desc": "Нажмите «Скачать»"})
+                        doc = reply.audio or reply.document
+                        parsed = _parse_tg_bot_item(q, "Готовый аудиофайл", doc=doc)
+                        parsed["kind"] = "direct_msg"
+                        parsed["msg_id"] = reply.id
+                        items.append(parsed)
             self.signals.resultsReady.emit(items)
             if items:
-                self.signals.statusChanged.emit(f"Найдено {len(items)} позиций в @{self.BOT_USERNAME}. Нажмите «Скачать».", False)
+                self.signals.statusChanged.emit(f"Найдено {len(items)} позиций в @{self.BOT_USERNAME}. Нажмите «Скачать» или отметьте галочками.", False)
             else:
                 self.signals.statusChanged.emit(f"@{self.BOT_USERNAME} не вернул результатов по запросу «{q}».", True)
         except Exception as exc:
             self.signals.statusChanged.emit(f"Ошибка поиска в @{self.BOT_USERNAME}: {exc}", True)
 
-    def download_item(self, item: dict, dest_dir: str) -> None:
-        self._submit(self._coro_download(item, dest_dir))
+    def enqueue_download(self, queue_id: str, item: dict, dest_dir: str) -> None:
+        self._submit(self._coro_enqueue_download(queue_id, item, dest_dir))
+
+    async def _coro_enqueue_download(self, queue_id: str, item: dict, dest_dir: str) -> None:
+        import asyncio
+        if self._dl_queue is None:
+            self._dl_queue = asyncio.Queue()
+        await self._dl_queue.put((queue_id, item, dest_dir))
+        if self._dl_worker_task is None or self._dl_worker_task.done():
+            self._dl_worker_task = asyncio.create_task(self._coro_download_worker())
+
+    async def _coro_download_worker(self) -> None:
+        import asyncio
+        while self._dl_queue is not None:
+            try:
+                queue_id, item, dest_dir = await asyncio.wait_for(self._dl_queue.get(), timeout=30.0)
+            except asyncio.TimeoutError:
+                return
+            except asyncio.CancelledError:
+                return
+            try:
+                await self._coro_download(queue_id, item, dest_dir)
+            finally:
+                self._dl_queue.task_done()
 
     async def _wait_for_bot_audio(self, bot_entity, after_id: int, timeout_s: int = 60):
         import asyncio
@@ -4699,7 +5466,6 @@ class _DeezerTgBackend:
                 if m.audio or (m.document and str(getattr(m.document, "mime_type", "") or "").startswith("audio")):
                     return m
                 if not clicked_quality and m.reply_markup and hasattr(m.reply_markup, "rows"):
-                    # Если бот спросил качество — автоматически выбираем FLAC, затем 320
                     preferred = None
                     for ri, row in enumerate(m.reply_markup.rows):
                         for ci, btn in enumerate(row.buttons):
@@ -4719,15 +5485,18 @@ class _DeezerTgBackend:
                             pass
         return None
 
-    async def _coro_download(self, item: dict, dest_dir: str) -> None:
+    async def _coro_download(self, queue_id: str, item: dict, dest_dir: str) -> None:
         try:
             target_dir = Path(dest_dir) if dest_dir else (get_app_dir() / "Downloads")
             target_dir.mkdir(parents=True, exist_ok=True)
+            title = str(item.get("title") or "Трек")
+            artist = str(item.get("artist") or "")
+            display_title = f"{artist} — {title}" if (artist and not artist.startswith("@")) else title
+            self.signals.downloadProgress.emit(queue_id, 5, "Запрос файла у @DeezerMusicBot...")
+
             bot_entity = await self._client.get_entity(self.BOT_USERNAME)
             last_msgs = await self._client.get_messages(bot_entity, limit=1)
             after_id = last_msgs[0].id if last_msgs else 0
-            title = str(item.get("title") or "Трек")
-            self.signals.statusChanged.emit(f"Запрос файла «{title}» у @{self.BOT_USERNAME}...", False)
 
             audio_msg = None
             kind = item.get("kind")
@@ -4736,9 +5505,11 @@ class _DeezerTgBackend:
                 if 0 <= idx < len(self._inline_results):
                     res = self._inline_results[idx]
                     await res.click(bot_entity)
+                    self.signals.downloadProgress.emit(queue_id, 10, "Ожидание аудиофайла...")
                     audio_msg = await self._wait_for_bot_audio(bot_entity, after_id, timeout_s=65)
             elif kind == "button" and self._last_bot_msg is not None:
                 await self._last_bot_msg.click(int(item.get("row", 0)), int(item.get("col", 0)))
+                self.signals.downloadProgress.emit(queue_id, 10, "Ожидание аудиофайла...")
                 audio_msg = await self._wait_for_bot_audio(bot_entity, after_id, timeout_s=65)
             elif kind == "direct_msg":
                 m = await self._client.get_messages(bot_entity, ids=int(item.get("msg_id", 0)))
@@ -4746,21 +5517,41 @@ class _DeezerTgBackend:
                     audio_msg = m
 
             if audio_msg is None:
-                self.signals.statusChanged.emit(f"Тайм-аут ожидания аудиофайла «{title}» от @{self.BOT_USERNAME}.", True)
+                msg = f"Тайм-аут ожидания файла «{display_title}» от @{self.BOT_USERNAME}."
+                self.signals.downloadFailed.emit(queue_id, msg)
+                self.signals.statusChanged.emit(msg, True)
                 return
 
-            self.signals.statusChanged.emit(f"Скачивание «{title}» в {target_dir}...", False)
-            saved_path = await self._client.download_media(audio_msg, file=str(target_dir))
+            last_emit = [0.0, -1]
+
+            def _progress_cb(current: int, total: int) -> None:
+                now = time.monotonic()
+                real_pct = int(min(100, max(0, (current * 100) / max(1, total)))) if total else 50
+                bar_pct = int(min(99, max(12, 12 + int(real_pct * 0.87))))
+                if (now - last_emit[0]) >= 0.12 or (real_pct - last_emit[1]) >= 3 or real_pct >= 100:
+                    last_emit[0] = now
+                    last_emit[1] = real_pct
+                    self.signals.downloadProgress.emit(queue_id, bar_pct, f"Скачивается {real_pct}%")
+
+            self.signals.downloadProgress.emit(queue_id, 12, "Скачивается 0%")
+            saved_path = await self._client.download_media(
+                audio_msg, file=str(target_dir), progress_callback=_progress_cb
+            )
             if saved_path and os.path.isfile(saved_path):
-                self.signals.downloadFinished.emit(str(os.path.normpath(saved_path)), title)
+                self.signals.downloadProgress.emit(queue_id, 100, "Готово · добавлено в «Треки»")
+                self.signals.downloadFinished.emit(queue_id, str(os.path.normpath(saved_path)), display_title)
             else:
-                self.signals.statusChanged.emit("Не удалось сохранить аудиофайл на диск.", True)
+                msg = "Не удалось сохранить аудиофайл на диск."
+                self.signals.downloadFailed.emit(queue_id, msg)
+                self.signals.statusChanged.emit(msg, True)
         except Exception as exc:
-            self.signals.statusChanged.emit(f"Ошибка скачивания: {exc}", True)
+            msg = f"Ошибка скачивания: {exc}"
+            self.signals.downloadFailed.emit(queue_id, msg)
+            self.signals.statusChanged.emit(msg, True)
 
 
 class DeezerTgPanel(QWidget):
-    """Вкладка DEEZER TG: однократный вход в Telegram и скачивание 320 kbps / FLAC через @DeezerMusicBot."""
+    """Вкладка DEEZER TG: вход по QR-коду (или телефону), карточки с обложками и очередь загрузки с прогрессом."""
 
     def __init__(self, host: "DopamineSpekWindow", parent=None) -> None:
         super().__init__(parent)
@@ -4769,25 +5560,43 @@ class DeezerTgPanel(QWidget):
         self._signals.statusChanged.connect(self._on_status)
         self._signals.authStateChanged.connect(self._on_auth_state)
         self._signals.codeSent.connect(self._on_code_sent)
+        self._signals.qrUpdated.connect(self._on_qr_updated)
+        self._signals.qrNeedsPassword.connect(self._on_qr_needs_password)
+        self._signals.qrExpired.connect(self._on_qr_expired)
         self._signals.resultsReady.connect(self._on_results_ready)
+        self._signals.coverReady.connect(self._on_cover_ready)
+        self._signals.downloadProgress.connect(self._on_download_progress)
         self._signals.downloadFinished.connect(self._on_download_finished)
+        self._signals.downloadFailed.connect(self._on_download_failed)
         self._backend = _DeezerTgBackend(get_app_dir() / "tg_deezer.session", self._signals)
         self._install_thread: Optional[TelethonInstallThread] = None
         self._authorized: bool = False
         self._session_checked: bool = False
+        self._auth_mode: str = "qr"
+        self._qr_countdown_left: int = 0
+        self._qr_timer = QTimer(self)
+        self._qr_timer.setInterval(1000)
+        self._qr_timer.timeout.connect(self._on_qr_tick)
+        self._cover_labels: Dict[str, List[Tuple[QLabel, int]]] = {}
+        self._cover_pixmaps: Dict[str, QPixmap] = {}
+        self._selected_items: Dict[str, Tuple[dict, QPushButton, QCheckBox]] = {}
+        self._queue_widgets: Dict[str, dict] = {}
+        self._queue_seq: int = 0
+        self._result_items: List[dict] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 12)
-        root.setSpacing(12)
+        root.setSpacing(10)
 
+        # ---- Заголовок ----
         hdr = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
         ttl = QLabel("DEEZER TG — @DeezerMusicBot (320 kbps / FLAC)")
         ttl.setStyleSheet("font-size: 18px; font-weight: 700; color: #F8FAFC; border: none;")
-        sub = QLabel("Скачивает напрямую в локальную папку музыки и сразу добавляет трек в раздел «Треки».")
+        sub = QLabel("Вход по QR-коду или телефону. Треки сохраняются в локальную папку и сразу появляются в «Треках».")
         sub.setStyleSheet("font-size: 12px; color: #94A3B8; border: none;")
         title_box.addWidget(ttl)
         title_box.addWidget(sub)
@@ -4813,6 +5622,7 @@ class DeezerTgPanel(QWidget):
             "QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 8px; "
             "padding: 7px 16px; font-size: 12.5px; font-weight: 700; }"
             "QPushButton:hover { background: #3B82F6; }"
+            "QPushButton:disabled { background: #1E293B; color: #64748B; }"
         )
         btn_sec_css = (
             "QPushButton { background: #1E293B; color: #E2E8F0; border: 1px solid rgba(255,255,255,0.10); "
@@ -4820,24 +5630,118 @@ class DeezerTgPanel(QWidget):
             "QPushButton:hover { background: #2A3A52; }"
         )
 
-        # Карточка однократного входа
+        # ---- Карточка однократного входа (QR-код основной + телефон запасной) ----
         self.login_card = QFrame()
-        self.login_card.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.07); border-radius: 12px; }")
+        self.login_card.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
         ll = QVBoxLayout(self.login_card)
         ll.setContentsMargins(14, 12, 14, 12)
-        ll.setSpacing(8)
-        lt = QLabel("Однократный вход в Telegram (сессия сохраняется в tg_deezer.session)")
+        ll.setSpacing(10)
+
+        top_auth_row = QHBoxLayout()
+        top_auth_row.setSpacing(8)
+        lt = QLabel("Однократный вход в Telegram (tg_deezer.session)")
         lt.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC; border: none;")
-        ll.addWidget(lt)
-        row1 = QHBoxLayout()
-        row1.setSpacing(8)
+        top_auth_row.addWidget(lt, 1)
+
+        self.tab_qr_btn = QPushButton("По QR-коду (основной)")
+        self.tab_qr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tab_qr_btn.clicked.connect(lambda: self._switch_auth_mode("qr"))
+        self.tab_phone_btn = QPushButton("По номеру телефона")
+        self.tab_phone_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tab_phone_btn.clicked.connect(lambda: self._switch_auth_mode("phone"))
+        top_auth_row.addWidget(self.tab_qr_btn)
+        top_auth_row.addWidget(self.tab_phone_btn)
+        ll.addLayout(top_auth_row)
+
+        creds_row = QHBoxLayout()
+        creds_row.setSpacing(8)
         self.api_id_edit = QLineEdit()
         self.api_id_edit.setPlaceholderText("API ID (my.telegram.org)")
         self.api_id_edit.setStyleSheet(inp_css)
         self.api_hash_edit = QLineEdit()
-        self.api_hash_edit.setPlaceholderText("API Hash")
+        self.api_hash_edit.setPlaceholderText("API Hash (сохраняется на диске)")
         self.api_hash_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.api_hash_edit.setStyleSheet(inp_css)
+        creds_row.addWidget(self.api_id_edit, 1)
+        creds_row.addWidget(self.api_hash_edit, 2)
+        ll.addLayout(creds_row)
+
+        self.auth_stack = QStackedWidget()
+        self.auth_stack.setStyleSheet("background: transparent; border: none;")
+
+        # Page 0: Вход по QR-коду
+        qr_page = QWidget()
+        qr_lay = QHBoxLayout(qr_page)
+        qr_lay.setContentsMargins(0, 2, 0, 0)
+        qr_lay.setSpacing(16)
+
+        qr_box = QFrame()
+        qr_box.setFixedSize(196, 196)
+        qr_box.setStyleSheet("QFrame { background: #FFFFFF; border-radius: 12px; border: 2px solid #E2E8F0; }")
+        qr_box_l = QVBoxLayout(qr_box)
+        qr_box_l.setContentsMargins(4, 4, 4, 4)
+        self.qr_img_lbl = QLabel("Нажмите\n«Показать QR-код»")
+        self.qr_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_img_lbl.setStyleSheet("color: #475569; font-size: 12px; font-weight: 600; background: #FFFFFF; border: none;")
+        qr_box_l.addWidget(self.qr_img_lbl)
+        qr_lay.addWidget(qr_box, 0)
+
+        qr_info = QVBoxLayout()
+        qr_info.setSpacing(6)
+        qr_steps = QLabel(
+            "1. Заполните API ID и API Hash (один раз).\n"
+            "2. Нажмите «Показать QR-код» и отсканируйте камерой в Telegram:\n"
+            "    Настройки → Устройства → Подключить устройство.\n"
+            "3. Токен автоматически обновляется каждые ~30 сек."
+        )
+        qr_steps.setWordWrap(True)
+        qr_steps.setStyleSheet("color: #CBD5E1; font-size: 12px; line-height: 1.45; border: none;")
+        qr_info.addWidget(qr_steps)
+
+        self.qr_countdown_lbl = QLabel("QR-код ещё не запрошен.")
+        self.qr_countdown_lbl.setStyleSheet("color: #60A5FA; font-size: 11.5px; font-weight: 600; border: none;")
+        qr_info.addWidget(self.qr_countdown_lbl)
+
+        qr_btn_row = QHBoxLayout()
+        qr_btn_row.setSpacing(8)
+        self.qr_show_btn = QPushButton("Показать QR-код")
+        self.qr_show_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.qr_show_btn.setStyleSheet(btn_pri_css)
+        self.qr_show_btn.clicked.connect(self._on_show_qr_clicked)
+        qr_btn_row.addWidget(self.qr_show_btn, 0)
+        qr_btn_row.addStretch(1)
+        qr_info.addLayout(qr_btn_row)
+
+        # Облачный пароль 2FA (показывается только если включён на аккаунте после скана QR)
+        self.qr_2fa_box = QWidget()
+        self.qr_2fa_box.setVisible(False)
+        q2l = QHBoxLayout(self.qr_2fa_box)
+        q2l.setContentsMargins(0, 4, 0, 0)
+        q2l.setSpacing(8)
+        self.qr_pass2fa_edit = QLineEdit()
+        self.qr_pass2fa_edit.setPlaceholderText("Облачный пароль 2FA Telegram")
+        self.qr_pass2fa_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.qr_pass2fa_edit.setStyleSheet(inp_css)
+        self.qr_pass2fa_edit.returnPressed.connect(self._on_qr_2fa_submit)
+        self.qr_2fa_btn = QPushButton("Подтвердить 2FA")
+        self.qr_2fa_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.qr_2fa_btn.setStyleSheet(btn_pri_css)
+        self.qr_2fa_btn.clicked.connect(self._on_qr_2fa_submit)
+        q2l.addWidget(self.qr_pass2fa_edit, 1)
+        q2l.addWidget(self.qr_2fa_btn, 0)
+        qr_info.addWidget(self.qr_2fa_box)
+
+        qr_info.addStretch(1)
+        qr_lay.addLayout(qr_info, 1)
+        self.auth_stack.addWidget(qr_page)
+
+        # Page 1: Запасной вход по номеру телефона
+        phone_page = QWidget()
+        pl = QVBoxLayout(phone_page)
+        pl.setContentsMargins(0, 4, 0, 0)
+        pl.setSpacing(8)
+        prow1 = QHBoxLayout()
+        prow1.setSpacing(8)
         self.phone_edit = QLineEdit()
         self.phone_edit.setPlaceholderText("Номер телефона (+79...)")
         self.phone_edit.setStyleSheet(inp_css)
@@ -4845,14 +5749,12 @@ class DeezerTgPanel(QWidget):
         self.send_code_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.send_code_btn.setStyleSheet(btn_sec_css)
         self.send_code_btn.clicked.connect(self._on_send_code)
-        row1.addWidget(self.api_id_edit, 1)
-        row1.addWidget(self.api_hash_edit, 2)
-        row1.addWidget(self.phone_edit, 1)
-        row1.addWidget(self.send_code_btn, 0)
-        ll.addLayout(row1)
+        prow1.addWidget(self.phone_edit, 1)
+        prow1.addWidget(self.send_code_btn, 0)
+        pl.addLayout(prow1)
 
-        row2 = QHBoxLayout()
-        row2.setSpacing(8)
+        prow2 = QHBoxLayout()
+        prow2.setSpacing(8)
         self.code_edit = QLineEdit()
         self.code_edit.setPlaceholderText("Код из Telegram")
         self.code_edit.setStyleSheet(inp_css)
@@ -4864,44 +5766,127 @@ class DeezerTgPanel(QWidget):
         self.signin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.signin_btn.setStyleSheet(btn_pri_css)
         self.signin_btn.clicked.connect(self._on_sign_in)
-        row2.addWidget(self.code_edit, 1)
-        row2.addWidget(self.pass2fa_edit, 1)
-        row2.addWidget(self.signin_btn, 0)
-        ll.addLayout(row2)
-        root.addWidget(self.login_card)
+        prow2.addWidget(self.code_edit, 1)
+        prow2.addWidget(self.pass2fa_edit, 1)
+        prow2.addWidget(self.signin_btn, 0)
+        pl.addLayout(prow2)
+        pl.addStretch(1)
+        self.auth_stack.addWidget(phone_page)
 
-        # Строка поиска через @DeezerMusicBot
+        ll.addWidget(self.auth_stack)
+        root.addWidget(self.login_card)
+        self._switch_auth_mode("qr")
+
+        # ---- Строка поиска через @DeezerMusicBot ----
         s_row = QHBoxLayout()
         s_row.setSpacing(8)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Введите исполнителя или трек (например: Сплин Выхода нет)...")
+        self.search_edit.setPlaceholderText("Поиск трека или альбома через @DeezerMusicBot (например: Сплин Выхода нет)...")
         self.search_edit.setStyleSheet(inp_css)
         self.search_edit.returnPressed.connect(self._on_search_clicked)
         self.search_btn = QPushButton("Найти")
         self.search_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.search_btn.setStyleSheet(btn_pri_css)
         self.search_btn.clicked.connect(self._on_search_clicked)
+        self.dl_selected_btn = QPushButton("Скачать выбранные (0)")
+        self.dl_selected_btn.setVisible(False)
+        self.dl_selected_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dl_selected_btn.setStyleSheet(
+            "QPushButton { background: #059669; color: #FFFFFF; border: none; border-radius: 8px; "
+            "padding: 7px 14px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover { background: #10B981; }"
+        )
+        self.dl_selected_btn.clicked.connect(self._on_download_selected)
         s_row.addWidget(self.search_edit, 1)
         s_row.addWidget(self.search_btn, 0)
+        s_row.addWidget(self.dl_selected_btn, 0)
         root.addLayout(s_row)
 
-        self.status_lbl = QLabel("Готово. Введите API ID, API Hash и номер телефона для однократного входа.")
+        self.status_lbl = QLabel("Готово. Введите API ID и API Hash, затем нажмите «Показать QR-код» для быстрого входа.")
         self.status_lbl.setWordWrap(True)
-        self.status_lbl.setStyleSheet("background: #131C2E; border: 1px solid rgba(59,130,246,0.28); border-radius: 9px; padding: 8px 12px; font-size: 12px; color: #CBD5E1;")
+        self.status_lbl.setStyleSheet("background: #131C2E; border: 1px solid rgba(59,130,246,0.28); border-radius: 9px; padding: 7px 12px; font-size: 12px; color: #CBD5E1;")
         root.addWidget(self.status_lbl)
 
-        # Список найденных треков / альбомов
+        # ---- Двухколоночная рабочая область: Результаты слева + Очередь загрузки справа ----
+        split_row = QHBoxLayout()
+        split_row.setSpacing(12)
+
+        # Левая колонка: результаты поиска
+        res_col = QFrame()
+        res_col.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.07); border-radius: 12px; }")
+        res_cl = QVBoxLayout(res_col)
+        res_cl.setContentsMargins(10, 10, 10, 10)
+        res_cl.setSpacing(8)
+        res_hdr = QHBoxLayout()
+        self.res_hdr_lbl = QLabel("Результаты поиска")
+        self.res_hdr_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC; border: none;")
+        res_hdr.addWidget(self.res_hdr_lbl, 1)
+        res_cl.addLayout(res_hdr)
+
         self.results_scroll = QScrollArea()
         self.results_scroll.setWidgetResizable(True)
-        self.results_scroll.setStyleSheet("QScrollArea { background: #131C2E; border: 1px solid rgba(255,255,255,0.07); border-radius: 12px; }")
+        self.results_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self.results_container = QWidget()
         self.results_container.setStyleSheet("background: transparent;")
         self.results_layout = QVBoxLayout(self.results_container)
-        self.results_layout.setContentsMargins(10, 10, 10, 10)
+        self.results_layout.setContentsMargins(0, 0, 4, 0)
         self.results_layout.setSpacing(6)
+        empty_r = QLabel("Введите исполнителя или песню выше и нажмите «Найти».")
+        empty_r.setWordWrap(True)
+        empty_r.setStyleSheet("color: #64748B; font-size: 12px; padding: 12px; border: none;")
+        self.results_layout.addWidget(empty_r)
         self.results_layout.addStretch(1)
         self.results_scroll.setWidget(self.results_container)
-        root.addWidget(self.results_scroll, 1)
+        res_cl.addWidget(self.results_scroll, 1)
+        split_row.addWidget(res_col, 3)
+
+        # Правая колонка: Выбранные и загружаемые треки
+        q_col = QFrame()
+        q_col.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.07); border-radius: 12px; }")
+        q_cl = QVBoxLayout(q_col)
+        q_cl.setContentsMargins(10, 10, 10, 10)
+        q_cl.setSpacing(8)
+        q_hdr = QHBoxLayout()
+        self.queue_hdr_lbl = QLabel("Выбранные и загружаемые треки (0)")
+        self.queue_hdr_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC; border: none;")
+        self.clear_done_btn = QPushButton("Очистить готовые")
+        self.clear_done_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_done_btn.setStyleSheet("QPushButton { background: #1E293B; color: #94A3B8; border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 600; } QPushButton:hover { color: #F8FAFC; background: #2A3A52; }")
+        self.clear_done_btn.clicked.connect(self._clear_finished_queue)
+        q_hdr.addWidget(self.queue_hdr_lbl, 1)
+        q_hdr.addWidget(self.clear_done_btn, 0)
+        q_cl.addLayout(q_hdr)
+
+        self.queue_scroll = QScrollArea()
+        self.queue_scroll.setWidgetResizable(True)
+        self.queue_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.queue_container = QWidget()
+        self.queue_container.setStyleSheet("background: transparent;")
+        self.queue_layout = QVBoxLayout(self.queue_container)
+        self.queue_layout.setContentsMargins(0, 0, 4, 0)
+        self.queue_layout.setSpacing(6)
+        self.queue_empty_lbl = QLabel("Выбранные треки появятся здесь с обложкой, живым прогрессом в % и статусом добавления в «Треки».")
+        self.queue_empty_lbl.setWordWrap(True)
+        self.queue_empty_lbl.setStyleSheet("color: #64748B; font-size: 12px; padding: 12px; border: none;")
+        self.queue_layout.addWidget(self.queue_empty_lbl)
+        self.queue_layout.addStretch(1)
+        self.queue_scroll.setWidget(self.queue_container)
+        q_cl.addWidget(self.queue_scroll, 1)
+        split_row.addWidget(q_col, 2)
+
+        root.addLayout(split_row, 1)
+
+    def _switch_auth_mode(self, mode: str) -> None:
+        self._auth_mode = mode
+        is_qr = (mode == "qr")
+        self.auth_stack.setCurrentIndex(0 if is_qr else 1)
+        active_css = "QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 7px; padding: 4px 11px; font-size: 11.5px; font-weight: 700; }"
+        idle_css = "QPushButton { background: #0B111E; color: #94A3B8; border: 1px solid rgba(255,255,255,0.09); border-radius: 7px; padding: 4px 11px; font-size: 11.5px; font-weight: 600; } QPushButton:hover { color: #E2E8F0; }"
+        self.tab_qr_btn.setStyleSheet(active_css if is_qr else idle_css)
+        self.tab_phone_btn.setStyleSheet(idle_css if is_qr else active_css)
+        if not is_qr:
+            self._qr_timer.stop()
+            self._backend.cancel_qr_login()
 
     def on_activated(self) -> None:
         self.api_id_edit.setText(str(getattr(self.host, "deezer_tg_api_id", "") or ""))
@@ -4917,10 +5902,16 @@ class DeezerTgPanel(QWidget):
             if raw_id.isdigit() and api_hash:
                 self._backend.check_session(int(raw_id), api_hash)
 
+    def on_deactivated(self) -> None:
+        """Правило нулевой нагрузки: при уходе с вкладки останавливаем ожидание QR-токена."""
+        self._qr_timer.stop()
+        if not self._authorized:
+            self._backend.cancel_qr_login()
+
     def _start_silent_install(self) -> None:
         if self._install_thread and self._install_thread.isRunning():
             return
-        self._on_status("Тихая фоновая установка Telethon (без консольного окна)...", False)
+        self._on_status("Тихая фоновая установка Telethon и QR-модуля (без консольного окна)...", False)
         th = TelethonInstallThread(self)
         self._install_thread = th
 
@@ -4940,6 +5931,64 @@ class DeezerTgPanel(QWidget):
         self.host.deezer_tg_api_hash = self.api_hash_edit.text().strip()
         self.host.deezer_tg_phone = self.phone_edit.text().strip()
         self.host._save_state()
+
+    def _on_show_qr_clicked(self) -> None:
+        if not _is_telethon_available():
+            self._start_silent_install()
+            return
+        raw_id = self.api_id_edit.text().strip()
+        api_hash = self.api_hash_edit.text().strip()
+        if not raw_id.isdigit() or not api_hash:
+            self._on_status("Заполните API ID (число) и API Hash с my.telegram.org.", True)
+            return
+        self._save_creds()
+        self.qr_2fa_box.setVisible(False)
+        self.qr_show_btn.setText("Обновить QR-код")
+        self.qr_countdown_lbl.setText("Генерация QR-кода...")
+        self._backend.start_qr_login(int(raw_id), api_hash)
+
+    def _on_qr_updated(self, url: str, expires_sec: int) -> None:
+        pm = _render_qr_pixmap(url, target_px=188)
+        if pm is not None and not pm.isNull():
+            self.qr_img_lbl.setPixmap(pm)
+            self.qr_img_lbl.setText("")
+        else:
+            self.qr_img_lbl.setPixmap(QPixmap())
+            self.qr_img_lbl.setText("Ошибка\nрендера QR")
+        self._qr_countdown_left = max(1, int(expires_sec or 30))
+        self.qr_countdown_lbl.setText(f"Ожидаем сканирования · обновление через {self._qr_countdown_left}с")
+        if not self._qr_timer.isActive():
+            self._qr_timer.start()
+
+    def _on_qr_tick(self) -> None:
+        if self._authorized or not self.isVisible():
+            self._qr_timer.stop()
+            return
+        if self._qr_countdown_left > 0:
+            self._qr_countdown_left -= 1
+        if self._qr_countdown_left > 0:
+            self.qr_countdown_lbl.setText(f"Ожидаем сканирования · обновление через {self._qr_countdown_left}с")
+        else:
+            self.qr_countdown_lbl.setText("Обновление QR-токена...")
+
+    def _on_qr_needs_password(self, hint: str) -> None:
+        self._qr_timer.stop()
+        self.qr_countdown_lbl.setText("QR-код принят — требуется пароль 2FA")
+        self.qr_2fa_box.setVisible(True)
+        self.qr_pass2fa_edit.setFocus()
+        self._on_status(hint, False)
+
+    def _on_qr_expired(self, msg: str) -> None:
+        self._qr_timer.stop()
+        self.qr_countdown_lbl.setText("Нажмите «Показать QR-код» для новой попытки.")
+        self._on_status(msg, True)
+
+    def _on_qr_2fa_submit(self) -> None:
+        pw = self.qr_pass2fa_edit.text().strip()
+        if not pw:
+            self._on_status("Введите облачный пароль 2FA.", True)
+            return
+        self._backend.submit_qr_password(pw)
 
     def _on_send_code(self) -> None:
         if not _is_telethon_available():
@@ -4962,6 +6011,7 @@ class DeezerTgPanel(QWidget):
         self._backend.sign_in(code, self.pass2fa_edit.text())
 
     def _on_logout_clicked(self) -> None:
+        self._qr_timer.stop()
         self._backend.logout()
 
     def _on_search_clicked(self) -> None:
@@ -4976,7 +6026,7 @@ class DeezerTgPanel(QWidget):
     def _on_status(self, text: str, is_error: bool) -> None:
         border = "rgba(239,68,68,0.42)" if is_error else "rgba(59,130,246,0.28)"
         color = "#FCA5A5" if is_error else "#CBD5E1"
-        self.status_lbl.setStyleSheet(f"background: #131C2E; border: 1px solid {border}; border-radius: 9px; padding: 8px 12px; font-size: 12px; color: {color};")
+        self.status_lbl.setStyleSheet(f"background: #131C2E; border: 1px solid {border}; border-radius: 9px; padding: 7px 12px; font-size: 12px; color: {color};")
         self.status_lbl.setText(text)
 
     def _on_code_sent(self, info: str) -> None:
@@ -4985,63 +6035,307 @@ class DeezerTgPanel(QWidget):
 
     def _on_auth_state(self, authorized: bool, label: str) -> None:
         self._authorized = bool(authorized)
+        if authorized:
+            self._qr_timer.stop()
+            self.qr_2fa_box.setVisible(False)
         self.login_card.setVisible(not authorized)
         self.logout_btn.setVisible(authorized)
         if authorized:
             self.auth_badge.setText(f"Подключён: {label}")
-            self.auth_badge.setStyleSheet("background: rgba(16,185,129,0.16); color: #6EE7B7; border: 1px solid rgba(16,185,129,0.40); border-radius: 10px; padding: 5px 12px; font-size: 12px; font-weight: 600;")
+            self.auth_badge.setStyleSheet("background: rgba(16,185,129,0.16); color: #6EE7B7; border: 1px solid rgba(16,185,129,0.40); border-radius: 10px; padding: 5px 12px; font-size: 12px; font-weight: 700;")
         else:
             self.auth_badge.setText("Не подключён")
             self.auth_badge.setStyleSheet("background: rgba(148,163,184,0.14); color: #CBD5E1; border: 1px solid rgba(148,163,184,0.28); border-radius: 10px; padding: 5px 12px; font-size: 12px; font-weight: 600;")
 
+    @staticmethod
+    def _cover_key_for_item(it: dict) -> str:
+        return f"{str(it.get('artist') or '').strip().lower()}|{str(it.get('title') or '').strip().lower()}|{str(it.get('album') or '').strip().lower()}"
+
+    def _request_cover(self, it: dict, lbl: QLabel, size: int) -> None:
+        ck = self._cover_key_for_item(it)
+        cached = self._cover_pixmaps.get(ck)
+        if cached is not None and not cached.isNull():
+            lbl.setPixmap(make_square_rounded_pixmap(cached, size, 8.0))
+            lbl.setText("")
+            return
+        lst = self._cover_labels.setdefault(ck, [])
+        lst.append((lbl, size))
+        if len(lst) == 1:
+            artist = str(it.get("artist") or "")
+            if artist.startswith("@"):
+                artist = ""
+            title = str(it.get("title") or "")
+            album = str(it.get("album") or "")
+
+            def _worker() -> None:
+                data = _fetch_tg_cover_bytes(artist, title, album)
+                if data:
+                    self._signals.coverReady.emit(ck, data)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_cover_ready(self, ck: str, data: bytes) -> None:
+        if not data:
+            return
+        pm = QPixmap()
+        if not pm.loadFromData(data):
+            return
+        self._cover_pixmaps[ck] = pm
+        targets = self._cover_labels.get(ck) or []
+        alive = []
+        for lbl, sz in targets:
+            try:
+                lbl.setPixmap(make_square_rounded_pixmap(pm, sz, 8.0))
+                lbl.setText("")
+                alive.append((lbl, sz))
+            except RuntimeError:
+                pass
+        self._cover_labels[ck] = alive
+
+    def _refresh_batch_button(self) -> None:
+        cnt = sum(1 for (_it, _b, cb) in self._selected_items.values() if cb.isChecked())
+        self.dl_selected_btn.setVisible(cnt > 0)
+        self.dl_selected_btn.setText(f"Скачать выбранные ({cnt})")
+
+    def _on_download_selected(self) -> None:
+        for key, (it, btn, cb) in list(self._selected_items.items()):
+            if cb.isChecked():
+                cb.setChecked(False)
+                if btn.isEnabled():
+                    self._start_download(it, btn)
+        self._refresh_batch_button()
+
     def _on_results_ready(self, items: list) -> None:
+        self._result_items = list(items or [])
+        self._selected_items.clear()
+        self._refresh_batch_button()
+        # Очищаем ссылки только на старые виджеты результатов (сохраняя обложки очереди!)
+        alive_map: Dict[str, List[Tuple[QLabel, int]]] = {}
+        queue_lbl_ids = {id(entry["cover"]) for entry in self._queue_widgets.values()}
+        for ck, lst in self._cover_labels.items():
+            kept = [(l, s) for (l, s) in lst if id(l) in queue_lbl_ids]
+            if kept:
+                alive_map[ck] = kept
+        self._cover_labels = alive_map
+
         while self.results_layout.count():
             ch = self.results_layout.takeAt(0)
             if ch.widget():
                 ch.widget().deleteLater()
-        if not items:
+
+        self.res_hdr_lbl.setText(f"Результаты поиска ({len(self._result_items)})")
+        if not self._result_items:
             empty = QLabel("Результатов не найдено.")
             empty.setStyleSheet("color: #64748B; font-size: 12.5px; padding: 12px; border: none;")
             self.results_layout.addWidget(empty)
             self.results_layout.addStretch(1)
             return
-        for it in items:
+
+        for idx, it in enumerate(self._result_items):
             row = QFrame()
-            row.setStyleSheet("QFrame { background: #0B111E; border: 1px solid rgba(255,255,255,0.06); border-radius: 9px; } QFrame:hover { border-color: rgba(59,130,246,0.35); }")
+            row.setStyleSheet(
+                "QFrame { background: #0B111E; border: 1px solid rgba(255,255,255,0.06); border-radius: 10px; }"
+                "QFrame:hover { border-color: rgba(59,130,246,0.38); }"
+            )
             rl = QHBoxLayout(row)
-            rl.setContentsMargins(12, 8, 12, 8)
+            rl.setContentsMargins(10, 8, 10, 8)
             rl.setSpacing(10)
+
+            cb = QCheckBox()
+            cb.setCursor(Qt.CursorShape.PointingHandCursor)
+            cb.setToolTip("Выбрать для пакетной загрузки")
+            cb.stateChanged.connect(lambda _s: self._refresh_batch_button())
+            rl.addWidget(cb, 0)
+
+            cov = QLabel("♪")
+            cov.setFixedSize(46, 46)
+            cov.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cov.setStyleSheet("background: #1E293B; color: #60A5FA; border-radius: 8px; font-size: 18px; font-weight: 700; border: none;")
+            rl.addWidget(cov, 0)
+            self._request_cover(it, cov, 46)
+
             info_box = QVBoxLayout()
             info_box.setSpacing(2)
             t_lbl = QLabel(str(it.get("title") or "Трек"))
-            t_lbl.setStyleSheet("color: #F1F5F9; font-size: 13px; font-weight: 600; border: none;")
-            d_lbl = QLabel(str(it.get("desc") or ""))
-            d_lbl.setStyleSheet("color: #60A5FA; font-size: 11px; border: none;")
+            t_lbl.setStyleSheet("color: #F8FAFC; font-size: 13px; font-weight: 700; border: none;")
+            artist_txt = str(it.get("artist") or "@DeezerMusicBot")
+            album_txt = str(it.get("album") or "").strip()
+            sub_txt = f"{artist_txt} · {album_txt}" if album_txt else artist_txt
+            s_lbl = QLabel(sub_txt)
+            s_lbl.setStyleSheet("color: #94A3B8; font-size: 11.5px; border: none;")
             info_box.addWidget(t_lbl)
-            info_box.addWidget(d_lbl)
+            info_box.addWidget(s_lbl)
             rl.addLayout(info_box, 1)
+
+            dur_lbl = QLabel(str(it.get("duration_str") or "—"))
+            dur_lbl.setStyleSheet("color: #94A3B8; font-family: Consolas, monospace; font-size: 11.5px; border: none;")
+            rl.addWidget(dur_lbl, 0)
+
+            qual = str(it.get("quality") or "320 kbps")
+            is_flac = "flac" in qual.lower()
+            q_badge = QLabel(qual)
+            if is_flac:
+                q_badge.setStyleSheet("background: rgba(16,185,129,0.16); color: #6EE7B7; border: 1px solid rgba(16,185,129,0.38); border-radius: 6px; padding: 2px 7px; font-size: 10.5px; font-weight: 700;")
+            else:
+                q_badge.setStyleSheet("background: rgba(59,130,246,0.16); color: #93C5FD; border: 1px solid rgba(59,130,246,0.38); border-radius: 6px; padding: 2px 7px; font-size: 10.5px; font-weight: 700;")
+            rl.addWidget(q_badge, 0)
+
             dl_btn = QPushButton("Скачать")
             dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            dl_btn.setStyleSheet("QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 7px; padding: 6px 14px; font-size: 12px; font-weight: 700; } QPushButton:hover { background: #3B82F6; }")
+            dl_btn.setStyleSheet(
+                "QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 7px; padding: 6px 12px; font-size: 11.5px; font-weight: 700; }"
+                "QPushButton:hover { background: #3B82F6; }"
+                "QPushButton:disabled { background: #1E293B; color: #6EE7B7; border: 1px solid rgba(16,185,129,0.30); }"
+            )
             dl_btn.clicked.connect(lambda _=False, _item=it, _b=dl_btn: self._start_download(_item, _b))
             rl.addWidget(dl_btn, 0)
+
+            self._selected_items[f"r_{idx}"] = (it, dl_btn, cb)
             self.results_layout.addWidget(row)
         self.results_layout.addStretch(1)
+
+    def _update_queue_header(self) -> None:
+        self.queue_hdr_lbl.setText(f"Выбранные и загружаемые треки ({len(self._queue_widgets)})")
+        self.queue_empty_lbl.setVisible(len(self._queue_widgets) == 0)
+
+    def _add_queue_card(self, queue_id: str, item: dict, btn: Optional[QPushButton]) -> None:
+        card = QFrame()
+        card.setStyleSheet("QFrame { background: #0B111E; border: 1px solid rgba(255,255,255,0.07); border-radius: 10px; }")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(9, 8, 9, 8)
+        cl.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        cov = QLabel("♪")
+        cov.setFixedSize(38, 38)
+        cov.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cov.setStyleSheet("background: #1E293B; color: #60A5FA; border-radius: 7px; font-size: 15px; font-weight: 700; border: none;")
+        top.addWidget(cov, 0)
+        self._request_cover(item, cov, 38)
+
+        meta_box = QVBoxLayout()
+        meta_box.setSpacing(1)
+        t_lbl = QLabel(str(item.get("title") or "Трек"))
+        t_lbl.setStyleSheet("color: #F1F5F9; font-size: 12px; font-weight: 700; border: none;")
+        a_lbl = QLabel(str(item.get("artist") or "@DeezerMusicBot"))
+        a_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
+        meta_box.addWidget(t_lbl)
+        meta_box.addWidget(a_lbl)
+        top.addLayout(meta_box, 1)
+
+        qual = str(item.get("quality") or "320 kbps")
+        qb = QLabel(qual)
+        is_flac = "flac" in qual.lower()
+        qb.setStyleSheet(
+            f"background: {'rgba(16,185,129,0.16)' if is_flac else 'rgba(59,130,246,0.16)'}; "
+            f"color: {'#6EE7B7' if is_flac else '#93C5FD'}; "
+            "border-radius: 5px; padding: 2px 6px; font-size: 10px; font-weight: 700; border: none;"
+        )
+        top.addWidget(qb, 0)
+        cl.addLayout(top)
+
+        bar = QProgressBar()
+        bar.setRange(0, 100)
+        bar.setValue(0)
+        bar.setTextVisible(False)
+        bar.setFixedHeight(6)
+        bar.setStyleSheet(
+            "QProgressBar { background: #1E293B; border: none; border-radius: 3px; }"
+            "QProgressBar::chunk { background: #3B82F6; border-radius: 3px; }"
+        )
+        cl.addWidget(bar)
+
+        st_lbl = QLabel("В очереди")
+        st_lbl.setStyleSheet("color: #93C5FD; font-size: 11px; font-weight: 600; border: none;")
+        cl.addWidget(st_lbl)
+
+        self.queue_layout.insertWidget(0, card)
+        self._queue_widgets[queue_id] = {
+            "card": card,
+            "bar": bar,
+            "status": st_lbl,
+            "cover": cov,
+            "btn": btn,
+            "done": False,
+        }
+        self._update_queue_header()
+
+    def _clear_finished_queue(self) -> None:
+        to_remove = [qid for qid, info in self._queue_widgets.items() if info.get("done")]
+        for qid in to_remove:
+            info = self._queue_widgets.pop(qid)
+            card = info.get("card")
+            if card is not None:
+                card.setParent(None)
+                card.deleteLater()
+        self._update_queue_header()
 
     def _start_download(self, item: dict, btn: QPushButton) -> None:
         dest = _normalize_folder_path(getattr(self.host, "local_music_folder", "") or "")
         if not dest:
             dest = str(get_app_dir() / "Downloads")
+        self._queue_seq += 1
+        qid = f"dl_{self._queue_seq}"
         btn.setEnabled(False)
-        btn.setText("Загрузка...")
-        self._backend.download_item(item, dest)
+        btn.setText("В очереди")
+        self._add_queue_card(qid, item, btn)
+        self._backend.enqueue_download(qid, item, dest)
 
-    def _on_download_finished(self, saved_path: str, title: str) -> None:
+    def _on_download_progress(self, queue_id: str, percent: int, status_text: str) -> None:
+        info = self._queue_widgets.get(queue_id)
+        if not info:
+            return
+        info["bar"].setValue(max(0, min(100, int(percent))))
+        info["status"].setText(status_text)
+        btn = info.get("btn")
+        if btn is not None:
+            try:
+                btn.setText(f"{percent}%" if percent < 100 else "Готово ✓")
+            except RuntimeError:
+                pass
+
+    def _on_download_finished(self, queue_id: str, saved_path: str, title: str) -> None:
+        info = self._queue_widgets.get(queue_id)
+        if info:
+            info["done"] = True
+            info["bar"].setValue(100)
+            info["bar"].setStyleSheet(
+                "QProgressBar { background: #1E293B; border: none; border-radius: 3px; }"
+                "QProgressBar::chunk { background: #10B981; border-radius: 3px; }"
+            )
+            info["status"].setText("Готово · добавлено в «Треки»")
+            info["status"].setStyleSheet("color: #6EE7B7; font-size: 11px; font-weight: 700; border: none;")
+            btn = info.get("btn")
+            if btn is not None:
+                try:
+                    btn.setText("Готово ✓")
+                except RuntimeError:
+                    pass
         self._on_status(f"Скачано и добавлено в «Треки»: {Path(saved_path).name}", False)
         self.host._ingest_downloaded_local_track(saved_path)
 
+    def _on_download_failed(self, queue_id: str, error_text: str) -> None:
+        info = self._queue_widgets.get(queue_id)
+        if info:
+            info["done"] = True
+            info["bar"].setStyleSheet(
+                "QProgressBar { background: #1E293B; border: none; border-radius: 3px; }"
+                "QProgressBar::chunk { background: #EF4444; border-radius: 3px; }"
+            )
+            info["status"].setText(error_text)
+            info["status"].setStyleSheet("color: #FCA5A5; font-size: 11px; font-weight: 600; border: none;")
+            btn = info.get("btn")
+            if btn is not None:
+                try:
+                    btn.setEnabled(True)
+                    btn.setText("Повторить")
+                except RuntimeError:
+                    pass
+
     def shutdown(self) -> None:
         try:
+            self._qr_timer.stop()
             self._backend.stop()
         except Exception:
             pass
@@ -14546,6 +15840,8 @@ class DopamineSpekWindow(QMainWindow):
         elif key == "settings":
             self.stack.setCurrentIndex(3)
             self._sync_settings_ui()
+        if key != "deezertg" and hasattr(self, "deezer_tg_panel"):
+            self.deezer_tg_panel.on_deactivated()
         if key != "lyrics" and hasattr(self, "main_lyrics_btn"):
             self.main_lyrics_btn.blockSignals(True)
             self.main_lyrics_btn.setChecked(False)
@@ -15000,8 +16296,11 @@ class DopamineSpekWindow(QMainWindow):
         self._library_dirty = False
         self._view_dirty["tracks"] = False
         self._view_sigs["tracks"] = self._current_filter_sig()
-        self._view_counts["tracks"] = f"{len(items)} Треков"
-        self.count_label.setText(self._view_counts["tracks"])
+        if getattr(self, "online_mode_enabled", False) and getattr(self, "_online_search_in_progress", False) and not items:
+            self.count_label.setText("Поиск...")
+        else:
+            self._view_counts["tracks"] = f"{len(items)} Треков"
+            self.count_label.setText(self._view_counts["tracks"])
         self._schedule_visible_table_covers()
         if self.youtube_clips_enabled:
             self._schedule_youtube_scan(items[:30])
@@ -15356,6 +16655,7 @@ class DopamineSpekWindow(QMainWindow):
                 is_error=False,
             )
             self._refresh_table()
+            self._prefetch_online_stream_urls(cached_items[:8])
             return
         if not force and q == getattr(self, "_online_search_query_last", "") and self._online_search_results:
             return
@@ -15368,7 +16668,7 @@ class DopamineSpekWindow(QMainWindow):
                 pass
         self._online_search_query_last = q
         self._online_search_in_progress = True
-        self._set_online_status(f"Студийный поиск: «{q}»...", show_install=False, visible=True, is_error=False)
+        self._set_online_status(f"Поиск в каталогах (iTunes RU/US + Deezer): «{q}»...", show_install=False, visible=True, is_error=False)
         thread = YtDlpSearchThread(q, self)
         self._online_search_thread = thread
 
@@ -15408,6 +16708,8 @@ class DopamineSpekWindow(QMainWindow):
             self._refresh_table()
             for it in items[:15]:
                 self._schedule_online_cover_download(it)
+            # Агрессивная фоновая предзагрузка прямых аудиоссылок для первых 8 треков выдачи (моментальный старт <1 сек)
+            self._prefetch_online_stream_urls(items[:8])
 
         def _on_error(err_msg: str, is_missing: bool) -> None:
             if not getattr(self, "online_mode_enabled", False):
@@ -15443,6 +16745,47 @@ class DopamineSpekWindow(QMainWindow):
 
         th.done.connect(_on_done)
         th.start()
+
+    def _prefetch_online_stream_urls(self, items: List[TrackMeta]) -> None:
+        """Заранее в фоне (пул из 5 потоков) получает и кэширует прямые аудиоссылки для первых 8 треков списка."""
+        candidates = [
+            m for m in (items or [])[:8]
+            if getattr(m, "is_online", False)
+            and m.online_id
+            and m.path not in self._online_stream_cache
+            and m.path not in self._online_preload_inflight
+        ]
+        if not candidates:
+            return
+        for m in candidates:
+            self._online_preload_inflight.add(m.path)
+
+        def _worker_batch(batch: List[TrackMeta]) -> None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _resolve_one(meta: TrackMeta) -> None:
+                try:
+                    if meta.path in self._online_stream_cache:
+                        return
+                    src = getattr(meta, "online_source", "youtube") or "youtube"
+                    if src in ("deezer", "itunes"):
+                        s_url = _resolve_catalog_track_stream_url(meta.artist, meta.title, float(meta.duration_sec or 0.0), timeout_sec=3)
+                    else:
+                        s_url = _extract_stream_url_fast(meta.online_id, src, timeout_sec=3)
+                    if s_url and s_url.startswith("http"):
+                        self._online_stream_cache[meta.path] = s_url
+                finally:
+                    self._online_preload_inflight.discard(meta.path)
+
+            try:
+                with ThreadPoolExecutor(max_workers=min(5, max(1, len(batch)))) as pool:
+                    for m in batch:
+                        pool.submit(_resolve_one, m)
+            except Exception:
+                for m in batch:
+                    self._online_preload_inflight.discard(m.path)
+
+        threading.Thread(target=_worker_batch, args=(candidates,), daemon=True).start()
 
     def _schedule_online_cover_download(self, meta: TrackMeta) -> None:
         url = (getattr(meta, "cover_url", "") or "").strip()
@@ -16145,9 +17488,9 @@ class DopamineSpekWindow(QMainWindow):
                     def _bg_preload() -> None:
                         try:
                             if _src in ("deezer", "itunes"):
-                                s_url = _resolve_catalog_track_stream_url(_art, _ttl, _dur, timeout_sec=8)
+                                s_url = _resolve_catalog_track_stream_url(_art, _ttl, _dur, timeout_sec=3)
                             else:
-                                s_url = _extract_stream_url_fast(_sid, _src, timeout_sec=8)
+                                s_url = _extract_stream_url_fast(_sid, _src, timeout_sec=3)
                             if s_url:
                                 self._online_stream_cache[_tp] = s_url
                                 if self._preloaded_next_path == _tp:
@@ -16504,7 +17847,7 @@ class DopamineSpekWindow(QMainWindow):
             else:
                 next_url = None
                 self._online_db.upsert_track(meta)
-                self._set_now_labels(meta.title, f"{meta.artist} · буферизация...")
+                self._set_now_labels(meta.title, f"{meta.artist} · Буферизация потока...")
                 self._online_stream_thread = YtDlpStreamUrlThread(
                     meta.path,
                     meta.online_id,
@@ -16597,8 +17940,15 @@ class DopamineSpekWindow(QMainWindow):
             self.mini_player.sync_from_host()
         if self.pip_window and self.pip_window.isVisible():
             self.pip_window.sync_from_host()
-        if self.active_tab == "lyrics" and hasattr(self, "lyrics_panel"):
-            self.lyrics_panel.sync_from_host()
+        if hasattr(self, "lyrics_panel"):
+            self.lyrics_panel.reset_for_new_track(meta.path)
+            if self.active_tab == "lyrics":
+                self.lyrics_panel.sync_from_host()
+        pip_cur = getattr(self, "pip_window", None)
+        if pip_cur is not None and hasattr(pip_cur, "lyrics_overlay_mini"):
+            pip_cur.lyrics_overlay_mini.reset_for_new_track(meta.path)
+            if pip_cur.isVisible() and getattr(pip_cur, "_mode", "") == "lyrics":
+                pip_cur.lyrics_overlay_mini.sync_from_host()
         # Автопоиск синхронизированного текста (СТРОГО только если тумблер включён в Настройках!)
         if getattr(self, "auto_lyrics_enabled", False):
             self._ensure_lyrics_loaded_for_current(force_online=False)
@@ -17629,6 +18979,13 @@ class DopamineSpekWindow(QMainWindow):
         title = meta.title if meta else Path(p).stem
         album = meta.album if meta else ""
         dur_s = float(meta.duration_sec if meta else 0.0)
+        if dur_s <= 5.0:
+            try:
+                p_dur = float(self.player.duration() or 0) / 1000.0
+                if p_dur > 5.0:
+                    dur_s = p_dur
+            except Exception:
+                pass
 
         def _worker() -> None:
             found_raw, found_sync = _fetch_lyrics_online(artist, title, album, dur_s)
@@ -19805,6 +21162,11 @@ class DopamineSpekWindow(QMainWindow):
         self._last_wall_tick = time.monotonic()
         self.audio_output.setVolume(0.0)
         self.player.setPosition(target_ms)
+        if hasattr(self, "lyrics_panel") and self.active_tab == "lyrics":
+            self.lyrics_panel.update_progress(target_ms, dur, force_recalc=True, instant_jump=True)
+        pip_s = getattr(self, "pip_window", None)
+        if pip_s is not None and pip_s.isVisible() and hasattr(pip_s, "lyrics_overlay_mini") and pip_s.lyrics_overlay_mini.isVisible():
+            pip_s.lyrics_overlay_mini.update_progress(target_ms, dur, force_recalc=True, instant_jump=True)
         QTimer.singleShot(26, lambda tok=_tok: self._restore_volume_after_switch(tok))
 
     def _on_pos_changed(self, pos: int) -> None:
