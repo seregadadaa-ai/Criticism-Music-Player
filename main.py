@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 import wave
 import zipfile
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -133,7 +133,7 @@ except ImportError:
 SUPPORTED_EXTS = {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".opus", ".wma"}
 MIME_TRACKS = "application/x-dopamine-track-paths"
 MIME_TAB = "application/x-dopamine-tab-key"
-USER_AGENT = "DopamineSpekPlayer/2.2 (https://github.com/seregadadaa-ai/Criticism-Music-Player)"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DopamineSpekPlayer/1.0"
 
 
 def clean_search_part(raw: str) -> str:
@@ -504,6 +504,16 @@ class _ArtistPosterCard(QFrame):
         self._cached_sq = make_square_rounded_pixmap(pm, self._cov_sz, 8.0)
         self.update()
 
+    def rescale(self, card_w: int, card_h: int, cov_sz: int) -> None:
+        if self._card_w == card_w and self._card_h == card_h and self._cov_sz == cov_sz:
+            return
+        self._card_w = card_w
+        self._card_h = card_h
+        self._cov_sz = cov_sz
+        self.setFixedSize(card_w, card_h)
+        self._cached_sq = make_square_rounded_pixmap(self._pm, cov_sz, 8.0)
+        self.update()
+
     def enterEvent(self, event) -> None:
         self._hovered = True
         self.update()
@@ -576,11 +586,20 @@ def make_youtube_icon_pixmap(w: int = 22, h: int = 16) -> QPixmap:
     return pm
 
 
-def _http_json(url: str, timeout: int = 8):
+def _artist_photo_key(artist_name: str) -> str:
+    """Нормализованный ключ первого главного артиста для файла в папке artist_photos (напр. 'bon jovi')."""
+    primary = _split_primary_artist(artist_name or "") or (artist_name or "").strip()
+    low = primary.lower().strip()
+    low = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", low)
+    low = re.sub(r"\s+", " ", low).strip(" .")
+    return low[:80] or "artist"
+
+
+def _http_json(url: str, timeout: int = 4):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "DopamineSpekPlayer/1.0 (https://localhost)",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DopamineSpekPlayer/1.0",
             "Accept": "application/json",
         },
     )
@@ -589,10 +608,10 @@ def _http_json(url: str, timeout: int = 8):
     return json.loads(raw)
 
 
-def _http_bytes(url: str, timeout: int = 10) -> bytes:
+def _http_bytes(url: str, timeout: int = 4) -> bytes:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "DopamineSpekPlayer/1.0 (https://localhost)"},
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DopamineSpekPlayer/1.0"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
@@ -617,14 +636,14 @@ def _is_deezer_placeholder(url: str) -> bool:
 
 
 def _fetch_artist_photo_url_3api(artist_name: str) -> str:
-    """Каскад из 3 API со строгой проверкой совпадения имени: Deezer → TheAudioDB → Wikipedia REST."""
+    """Каскад из 3 API со строгой проверкой совпадения имени: Deezer → TheAudioDB → Wikipedia REST (timeout=4s)."""
     low = artist_name.strip().lower()
     if not low:
         return ""
-    # 1) Deezer Artist API (строгое совпадение имени + отсев серых заглушек)
+    # 1) Deezer Artist API (строгое совпадение имени + отсев серых заглушек artist//)
     try:
         q = urllib.parse.quote(artist_name)
-        data = _http_json(f"https://api.deezer.com/search/artist?q={q}&limit=8", timeout=7)
+        data = _http_json(f"https://api.deezer.com/search/artist?q={q}&limit=8", timeout=4)
         items = data.get("data", []) if isinstance(data, dict) else []
         for x in items:
             if str(x.get("name", "")).strip().lower() == low:
@@ -636,12 +655,12 @@ def _fetch_artist_photo_url_3api(artist_name: str) -> str:
     # 2) TheAudioDB API (строгое совпадение strArtist)
     try:
         q = urllib.parse.quote(artist_name)
-        data = _http_json(f"https://www.theaudiodb.com/api/v1/json/2/search.php?s={q}", timeout=7)
+        data = _http_json(f"https://www.theaudiodb.com/api/v1/json/2/search.php?s={q}", timeout=4)
         items = data.get("artists") if isinstance(data, dict) else None
         if isinstance(items, list):
             for x in items:
                 if str(x.get("strArtist", "")).strip().lower() == low:
-                    pic = str(x.get("strArtistThumb") or x.get("strArtistFanart") or "")
+                    pic = str(x.get("strArtistThumb") or "")
                     if pic.startswith("http"):
                         return pic
     except Exception:
@@ -656,7 +675,7 @@ def _fetch_artist_photo_url_3api(artist_name: str) -> str:
     for wiki_title in (artist_name, artist_name.replace(" ", "_")):
         try:
             slug = urllib.parse.quote(wiki_title.replace(" ", "_"))
-            data = _http_json(f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}", timeout=7)
+            data = _http_json(f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}", timeout=4)
             if not isinstance(data, dict) or data.get("type") == "disambiguation":
                 continue
             desc = f"{data.get('description', '')} {data.get('extract', '')}".lower()
@@ -678,20 +697,24 @@ def _download_artist_photo_to_cache(artist_name: str, cache_dir: Path) -> str:
         return ""
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        safe = re.sub(r"[^a-zA-Z0-9а-яА-Я_-]+", "_", name.lower()).strip("_")[:80] or "artist"
-        out_path = cache_dir / f"{safe}.jpg"
+        key = _artist_photo_key(name)
+        out_path = cache_dir / f"{key}.jpg"
         if out_path.exists() and out_path.stat().st_size > 1024:
             return str(out_path)
-        candidates = [name]
+        legacy = re.sub(r"[^a-zA-Z0-9а-яА-Я_-]+", "_", name.lower()).strip("_")[:80] or "artist"
+        legacy_path = cache_dir / f"{legacy}.jpg"
+        if legacy_path.exists() and legacy_path.stat().st_size > 1024:
+            return str(legacy_path)
         primary = _split_primary_artist(name)
-        if primary and primary.lower() != name.lower():
-            candidates.append(primary)
+        candidates = [primary] if primary else []
+        if name and name.lower() != (primary or "").lower():
+            candidates.append(name)
         for cand in candidates:
             pic_url = _fetch_artist_photo_url_3api(cand)
             if not pic_url:
                 continue
             try:
-                raw = _http_bytes(pic_url, timeout=10)
+                raw = _http_bytes(pic_url, timeout=4)
                 if raw and len(raw) > 1024:
                     out_path.write_bytes(raw)
                     return str(out_path)
@@ -1448,9 +1471,50 @@ def _first_str(val, default: str = "") -> str:
     return default
 
 
+_LRU_LIMIT = 300
+_META_CACHE: "OrderedDict[Tuple[str, int, int], TrackMeta]" = OrderedDict()
+_COVER_BYTES_LRU: "OrderedDict[Tuple[str, int, int], Optional[bytes]]" = OrderedDict()
+_COVER_PM_LRU: "OrderedDict[Tuple[str, int, int, int], QPixmap]" = OrderedDict()
+_ARTIST_PHOTO_LRU: "OrderedDict[str, QPixmap]" = OrderedDict()
+
+
+def _lru_get(cache: OrderedDict, key):
+    if key in cache:
+        cache.move_to_end(key)
+        return True, cache[key]
+    return False, None
+
+
+def _lru_put(cache: OrderedDict, key, val, limit: int = _LRU_LIMIT) -> None:
+    cache[key] = val
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _file_sig(file_path: str) -> Tuple[str, int, int]:
+    norm = os.path.normcase(os.path.abspath(file_path))
+    try:
+        st = os.stat(file_path)
+        return (norm, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
+    except OSError:
+        return (norm, 0, 0)
+
+
+def _invalidate_file_cache(file_path: str) -> None:
+    norm = os.path.normcase(os.path.abspath(file_path))
+    for cache in (_META_CACHE, _COVER_BYTES_LRU, _COVER_PM_LRU):
+        for k in [kk for kk in list(cache.keys()) if kk[0] == norm]:
+            cache.pop(k, None)
+
+
 def read_track_meta(file_path: str) -> TrackMeta:
+    sig = _file_sig(file_path)
+    hit, cached = _lru_get(_META_CACHE, sig)
+    if hit and cached is not None:
+        return cached
     p = Path(file_path)
-    size_bytes = p.stat().st_size if p.exists() else 0
+    size_bytes = sig[2]
     title = p.stem
     artist = "Неизвестный исполнитель"
     album = "Неизвестный альбом"
@@ -1519,7 +1583,7 @@ def read_track_meta(file_path: str) -> TrackMeta:
     if bitrate_kbps == 0 and duration_sec > 0 and size_bytes > 0:
         bitrate_kbps = int(round((size_bytes * 8) / duration_sec / 1000))
 
-    return TrackMeta(
+    meta = TrackMeta(
         path=file_path,
         title=title,
         artist=artist,
@@ -1535,29 +1599,38 @@ def read_track_meta(file_path: str) -> TrackMeta:
         size_bytes=size_bytes,
         duration_sec=duration_sec,
     )
+    _lru_put(_META_CACHE, sig, meta, limit=1200)
+    return meta
 
 
 def extract_cover_bytes(file_path: str) -> Optional[bytes]:
     if mutagen is None:
         return None
+    sig = _file_sig(file_path)
+    hit, cached = _lru_get(_COVER_BYTES_LRU, sig)
+    if hit:
+        return cached
+    data: Optional[bytes] = None
     try:
         ext = Path(file_path).suffix.lower()
         if ext == ".mp3":
             tags = ID3(file_path)
             for tag in tags.values():
                 if tag.FrameID == "APIC":
-                    return bytes(tag.data)
+                    data = bytes(tag.data)
+                    break
         elif ext == ".flac":
             audio = FLAC(file_path)
             if audio.pictures:
-                return bytes(audio.pictures[0].data)
+                data = bytes(audio.pictures[0].data)
         elif ext in {".m4a", ".mp4", ".aac"}:
             audio = MP4(file_path)
             if audio.tags and "covr" in audio.tags and audio.tags["covr"]:
-                return bytes(audio.tags["covr"][0])
+                data = bytes(audio.tags["covr"][0])
     except Exception:
         pass
-    return None
+    _lru_put(_COVER_BYTES_LRU, sig, data, limit=_LRU_LIMIT)
+    return data
 
 
 def make_cover_pixmap(raw: Optional[bytes], size: int = 44) -> QPixmap:
@@ -1583,7 +1656,14 @@ def make_cover_pixmap(raw: Optional[bytes], size: int = 44) -> QPixmap:
 
 
 def extract_cover_pixmap(file_path: str, size: int = 44) -> QPixmap:
-    return make_cover_pixmap(extract_cover_bytes(file_path), size)
+    sig = _file_sig(file_path)
+    key = (sig[0], sig[1], sig[2], int(size))
+    hit, cached = _lru_get(_COVER_PM_LRU, key)
+    if hit and cached is not None and not cached.isNull():
+        return cached
+    pm = make_cover_pixmap(extract_cover_bytes(file_path), size)
+    _lru_put(_COVER_PM_LRU, key, pm, limit=_LRU_LIMIT)
+    return pm
 
 
 def detect_image_mime(data: bytes) -> str:
@@ -4437,11 +4517,12 @@ class TransportIconButton(QPushButton):
             return
 
         if self._active:
-            fg = QColor("#1e9cff")
+            fg = QColor("#3B82F6")
         elif self._hovered:
             fg = QColor("#ffffff")
         elif self._dimmed:
-            fg = QColor("#4a5464")
+            fg = QColor("#475569")
+            p.setOpacity(0.28)
         else:
             fg = QColor("#8f9aab")
 
@@ -5638,63 +5719,51 @@ class PiPCoverWindow(QDialog):
         prog_row.addWidget(self.remain_lbl)
         cl.addLayout(prog_row)
 
-        # Строгий порядок: Громкость | Shuffle | Назад | Play/Pause (по центру) | Вперёд | Повтор | Выкл. повтор | Очередь
+        # Геометрически строго по центру окна: один контейнер с равными addStretch(1) слева и справа
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(0)
-        self.vol_btn = _AppleMiniIconBtn("volume", 28)
+        btn_row.setSpacing(6)
+        self.vol_btn = _AppleMiniIconBtn("volume", 26)
         self.vol_btn.clicked.connect(self._open_volume_popup)
-        self.more_btn = _AppleMiniIconBtn("more", 26)
+        self.more_btn = _AppleMiniIconBtn("more", 24)
         self.more_btn.clicked.connect(self._open_more_menu)
         self.more_btn.hide()
-        self.order_btn = _AppleMiniIconBtn("shuffle" if host.shuffle_enabled else "sequential", 28)
+        self.order_btn = _AppleMiniIconBtn("shuffle" if host.shuffle_enabled else "sequential", 26)
         self.order_btn.setToolTip("Случайный порядок / По порядку вниз (вне Playlist)")
         self.order_btn.clicked.connect(lambda: (host.play_source != "queue") and host._toggle_shuffle())
         self.shuf_btn = self.order_btn
         self.seq_btn = self.order_btn
-        self.prev_btn = _AppleMiniIconBtn("prev", 28)
+        self.prev_btn = _AppleMiniIconBtn("prev", 26)
         self.prev_btn.clicked.connect(host._prev_track)
-        self.play_btn = TransportIconButton("play", 38)
+        self.play_btn = TransportIconButton("play", 36)
         self.play_btn.clicked.connect(host._toggle_play)
-        self.next_btn = _AppleMiniIconBtn("next", 28)
+        self.next_btn = _AppleMiniIconBtn("next", 26)
         self.next_btn.clicked.connect(lambda: host._next_track(False))
-        self.rep_btn = TransportIconButton("repeat", 28)
+        self.rep_btn = TransportIconButton("repeat", 26)
         self.rep_btn.setToolTip("Повтор трека (вне Playlist — на 10-е нажатие ввод числа)")
         self.rep_btn.clicked.connect(lambda: (host.play_source != "queue") and host._bump_repeat())
-        self.rep_off_btn = TransportIconButton("repeat_off", 28)
+        self.rep_off_btn = TransportIconButton("repeat_off", 26)
         self.rep_off_btn.setToolTip("Выключить повтор (вне Playlist)")
         self.rep_off_btn.clicked.connect(lambda: (host.play_source != "queue") and host._disable_repeat())
         self.lyr_btn = _AppleMiniIconBtn("lyrics", 24)
         self.lyr_btn.clicked.connect(lambda: self.set_mode("cover" if self._mode == "lyrics" else "lyrics"))
         self.lyr_btn.hide()
-        self.que_btn = _AppleMiniIconBtn("queue", 28)
+        self.que_btn = _AppleMiniIconBtn("queue", 26)
         self.que_btn.clicked.connect(lambda: self.set_mode("cover" if self._mode == "queue" else "queue"))
 
-        left_slot = QWidget()
-        left_slot.setStyleSheet("background: transparent; border: none;")
-        lsl = QHBoxLayout(left_slot)
-        lsl.setContentsMargins(0, 0, 0, 0)
-        lsl.addWidget(self.vol_btn)
-        lsl.addStretch(1)
-
-        center_group = QWidget()
-        center_group.setStyleSheet("background: transparent; border: none;")
-        cgl = QHBoxLayout(center_group)
-        cgl.setContentsMargins(0, 0, 0, 0)
-        cgl.setSpacing(6)
-        for w_btn in (self.order_btn, self.prev_btn, self.play_btn, self.next_btn, self.rep_btn, self.rep_off_btn):
-            cgl.addWidget(w_btn)
-
-        right_slot = QWidget()
-        right_slot.setStyleSheet("background: transparent; border: none;")
-        rsl = QHBoxLayout(right_slot)
-        rsl.setContentsMargins(0, 0, 0, 0)
-        rsl.addStretch(1)
-        rsl.addWidget(self.que_btn)
-
-        btn_row.addWidget(left_slot, 1)
-        btn_row.addWidget(center_group, 0)
-        btn_row.addWidget(right_slot, 1)
+        btn_row.addStretch(1)
+        for w_btn in (
+            self.vol_btn,
+            self.order_btn,
+            self.prev_btn,
+            self.play_btn,
+            self.next_btn,
+            self.rep_btn,
+            self.rep_off_btn,
+            self.que_btn,
+        ):
+            btn_row.addWidget(w_btn)
+        btn_row.addStretch(1)
         cl.addLayout(btn_row)
 
         self.card_lay.addWidget(self.ctrl_bar, 0)
@@ -6743,9 +6812,7 @@ class StatsPanel(QWidget):
         b1l.addWidget(self.dot_matrix)
         self.lay.addWidget(b1)
 
-        # Block 1b: «Недавно добавленные» и «Недавно прослушанные» — заголовки СТРОГО НАД карточками
-        recent_row = QHBoxLayout()
-        recent_row.setSpacing(12)
+        # Block 1b: «Недавно добавленные» (дубль «Недавно прослушанные» убран по требованиям)
         ra_card = QFrame()
         ra_card.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; }")
         ra_lay = QVBoxLayout(ra_card)
@@ -6757,23 +6824,7 @@ class StatsPanel(QWidget):
         self.recent_added_list_lay = QVBoxLayout()
         self.recent_added_list_lay.setSpacing(6)
         ra_lay.addLayout(self.recent_added_list_lay)
-        ra_lay.addStretch(1)
-        recent_row.addWidget(ra_card, 1)
-
-        rp_card = QFrame()
-        rp_card.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; }")
-        rp_lay = QVBoxLayout(rp_card)
-        rp_lay.setContentsMargins(16, 12, 16, 12)
-        rp_lay.setSpacing(8)
-        rp_hdr = QLabel("Недавно прослушанные")
-        rp_hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC; border: none; background: transparent;")
-        rp_lay.addWidget(rp_hdr)
-        self.recent_played_list_lay = QVBoxLayout()
-        self.recent_played_list_lay.setSpacing(6)
-        rp_lay.addLayout(self.recent_played_list_lay)
-        rp_lay.addStretch(1)
-        recent_row.addWidget(rp_card, 1)
-        self.lay.addLayout(recent_row)
+        self.lay.addWidget(ra_card)
 
         # Block 2: Day activity with covers, chained rating-change badges & filter pills
         self.day_detail_box = QFrame()
@@ -7349,19 +7400,18 @@ class StatsPanel(QWidget):
         self._render_day_detail(self._selected_iso_day)
 
     def _refresh_recent_cards(self) -> None:
-        if not hasattr(self, "recent_added_list_lay") or not hasattr(self, "recent_played_list_lay"):
+        if not hasattr(self, "recent_added_list_lay"):
             return
         self.host._clear_layout(self.recent_added_list_lay)
-        self.host._clear_layout(self.recent_played_list_lay)
 
-        def _make_mini_row(meta: TrackMeta, right_txt: str, hist_list: Optional[List[Tuple[int, int, int, int]]] = None, score: int = 0) -> QFrame:
+        def _make_mini_row(meta: TrackMeta, right_txt: str, score: int = 0) -> QFrame:
             rf = _TrackRowFrame(meta.path)
             rf.setFrameShape(QFrame.Shape.NoFrame)
-            rf.setFixedHeight(48)
+            rf.setFixedHeight(46)
             rf.setCursor(Qt.CursorShape.PointingHandCursor)
             rf.setStyleSheet(
                 "QFrame { background: rgba(255,255,255,0.03); border: none; border-radius: 8px; }"
-                "QFrame:hover { background: rgba(255,255,255,0.07); }"
+                "QFrame:hover { background: rgba(255,255,255,0.06); }"
             )
             rf.clicked.connect(lambda pp=meta.path: QTimer.singleShot(0, lambda p0=pp: self.host._play_path_if_exists(p0)))
             rl = QHBoxLayout(rf)
@@ -7372,12 +7422,6 @@ class StatsPanel(QWidget):
             tl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             tl.setStyleSheet("color: #F8FAFC; font-size: 12px; font-weight: 600; border: none; background: transparent;")
             rl.addWidget(tl, 1)
-            if hist_list:
-                for rid, old_s, new_s, ch_ts in hist_list:
-                    if old_s > 0 and new_s > 0 and old_s != new_s:
-                        badge = _RatingChangeBadge(old_s, new_s, ch_ts)
-                        badge.deleteRequested.connect(lambda r_id=rid: self._delete_rating_hist_entry(r_id))
-                        rl.addWidget(badge, 0)
             if score > 0:
                 fg, bg, _bd = rating_palette(score)
                 rb = QLabel(f"★ {score}")
@@ -7401,7 +7445,6 @@ class StatsPanel(QWidget):
                 return f"{diff // 3600} ч. назад"
             return f"{diff // 86400} дн. назад"
 
-        # 1) Недавно добавленные
         recent_added = sorted(
             [t for t in self.host.tracks if os.path.exists(t.path)],
             key=lambda x: os.path.getctime(x.path),
@@ -7415,37 +7458,7 @@ class StatsPanel(QWidget):
             for m in recent_added:
                 sc = int(self.host.track_ratings.get(m.path, 0) or 0)
                 ago = _human_ago(int(os.path.getctime(m.path)))
-                self.recent_added_list_lay.addWidget(_make_mini_row(m, ago, None, sc))
-
-        # 2) Недавно прослушанные (со всей цепочкой изменений оценки!)
-        by_path = {t.path: t for t in self.host.tracks}
-        recent_played_rows = []
-        hist_by_track: Dict[str, List[Tuple[int, int, int, int]]] = {}
-        try:
-            conn = sqlite3.connect(str(self.host._stats_db_path))
-            recent_played_rows = conn.execute(
-                "SELECT track_path, MAX(played_at) FROM play_events GROUP BY track_path ORDER BY MAX(played_at) DESC LIMIT 3"
-            ).fetchall()
-            all_h = conn.execute(
-                "SELECT id, target, old_score, new_score, changed_at FROM rating_history WHERE kind != 'album' ORDER BY changed_at ASC, id ASC"
-            ).fetchall()
-            conn.close()
-            for rid, tgt, os_, ns_, cts in all_h:
-                hist_by_track.setdefault(str(tgt), []).append((int(rid or 0), int(os_ or 0), int(ns_ or 0), int(cts or 0)))
-        except Exception:
-            pass
-        if not recent_played_rows:
-            em2 = QLabel("Пока нет прослушиваний")
-            em2.setStyleSheet("color: #64748B; font-size: 11.5px; border: none; background: transparent;")
-            self.recent_played_list_lay.addWidget(em2)
-        else:
-            for tp, last_ts in recent_played_rows:
-                m = by_path.get(tp)
-                if not m:
-                    continue
-                h_list = hist_by_track.get(tp, [])
-                cur_sc = int(self.host.track_ratings.get(tp, 0) or 0)
-                self.recent_played_list_lay.addWidget(_make_mini_row(m, _human_ago(int(last_ts or 0)) if not h_list else "", h_list, cur_sc))
+                self.recent_added_list_lay.addWidget(_make_mini_row(m, ago, sc))
 
     def _delete_rating_hist_entry(self, rec_id: int) -> None:
         if rec_id <= 0:
@@ -7788,12 +7801,23 @@ class DopamineSpekWindow(QMainWindow):
         self.youtube_checked: Dict[str, str] = {}
         self.youtube_clips_enabled: bool = False  # По умолчанию выключено
         self._yt_thread: Optional[YouTubeSearchThread] = None
-        self._artist_photo_cache_dir: Path = get_app_dir() / "artist_photos_cache"
+        self._artist_photo_cache_dir: Path = get_app_dir() / "artist_photos"
+        self._artist_photo_cache_dir.mkdir(parents=True, exist_ok=True)
+        QThreadPool.globalInstance().setMaxThreadCount(8)
         self._artist_photo_threads: List[ArtistPhotoThread] = []
         self._artist_photo_inflight: set = set()
         self._artist_photo_signals = _ArtistPhotoSignals(self)
         self._artist_photo_signals.photoReady.connect(self._on_artist_photo_ready)
-        self._artist_photo_signals.finished.connect(lambda n: self._artist_photo_inflight.discard((n or "").strip().lower()))
+        self._artist_photo_signals.finished.connect(lambda n: self._artist_photo_inflight.discard(_artist_photo_key(n)))
+        self._stats_dirty: bool = True
+        self._stats_loaded_once: bool = False
+        self._spek_loaded_once: bool = False
+        self._dc_loaded_once: bool = False
+        self._last_ui_pos_update: float = 0.0
+        self._table_row_by_path: Dict[str, int] = {}
+        self._album_card_refs: List[dict] = []
+        self._cat_grid_kind: str = ""
+        self._cat_grid_scale: str = ""
         self.spek_enabled: bool = True
         self.directcut_enabled: bool = True
         self.remember_prev_track_enabled: bool = False
@@ -7885,7 +7909,7 @@ class DopamineSpekWindow(QMainWindow):
         self._folder_watch_timer.setInterval(3500)
         self._folder_watch_timer.timeout.connect(self._poll_tracked_folders)
         self._folder_watch_timer.start()
-        QTimer.singleShot(450, self._preload_artist_photos)
+        QTimer.singleShot(60, self._preload_artist_photos)
 
     def _apply_styles(self) -> None:
         self.setStyleSheet("""
@@ -7964,18 +7988,20 @@ class DopamineSpekWindow(QMainWindow):
             }
             QPushButton#NavTab {
                 background: transparent;
-                color: #8f9aab;
+                color: #94a3b8;
                 border: none;
                 border-bottom: 2px solid transparent;
-                padding: 8px 10px;
+                border-radius: 6px;
+                padding: 7px 11px;
                 font-size: 11px;
                 font-weight: 600;
                 letter-spacing: 0.4px;
             }
-            QPushButton#NavTab:hover { color: #ffffff; }
+            QPushButton#NavTab:hover { color: #ffffff; background: rgba(255,255,255,0.06); }
             QPushButton#NavTab[active="true"] {
                 color: #ffffff;
-                border-bottom: 2px solid #2979FF;
+                background: rgba(59, 130, 246, 0.22);
+                border-bottom: 2px solid #3b82f6;
             }
             QPushButton#SidebarItem {
                 background: transparent;
@@ -8057,31 +8083,37 @@ class DopamineSpekWindow(QMainWindow):
                 background-color: #131C2E;
                 border: none;
                 gridline-color: transparent;
-                selection-background-color: #3B82F6;
-                selection-color: #ffffff;
+                selection-background-color: rgba(59, 130, 246, 0.14);
+                selection-color: #F8FAFC;
                 outline: none;
             }
             QTableWidget::item {
-                padding: 6px 10px;
+                padding: 6px 8px;
                 border: none;
-                border-radius: 8px;
+                outline: none;
+                background: transparent;
+            }
+            QTableWidget::item:focus {
+                border: none;
+                outline: none;
             }
             QTableWidget::item:hover {
-                background-color: rgba(255, 255, 255, 0.06);
+                background-color: rgba(255, 255, 255, 0.05);
+                border: none;
             }
             QTableWidget::item:selected {
-                background-color: rgba(59, 130, 246, 0.18);
-                border: 1px solid rgba(59, 130, 246, 0.40);
-                border-radius: 10px;
+                background-color: rgba(59, 130, 246, 0.14);
+                border: none;
                 color: #FFFFFF;
             }
             QHeaderView::section {
                 background-color: transparent;
                 color: #9CA3AF;
                 border: none;
-                padding: 8px 10px;
+                padding: 8px 8px;
                 font-size: 12px;
                 font-weight: 600;
+                text-align: left;
             }
             QListWidget {
                 background-color: #101318;
@@ -8186,18 +8218,6 @@ class DopamineSpekWindow(QMainWindow):
         logo.clicked.connect(lambda: self._switch_view("tracks"))
         tb.addWidget(logo)
 
-        # Small discreet toggle button to hide/show the left sidebar completely
-        self.sidebar_toggle_btn = QPushButton("‹")
-        self.sidebar_toggle_btn.setFixedSize(22, 26)
-        self.sidebar_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sidebar_toggle_btn.setToolTip("Скрыть / показать панель слева")
-        self.sidebar_toggle_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #64748b; border: 1px solid transparent; border-radius: 5px; font-size: 14px; font-weight: 600; padding: 0; }"
-            "QPushButton:hover { color: #e2e8f0; background: rgba(255,255,255,0.06); }"
-        )
-        self.sidebar_toggle_btn.clicked.connect(self._toggle_sidebar)
-        tb.addWidget(self.sidebar_toggle_btn)
-
         self.nav_bar = DraggableNavBar()
         self.nav_bar.tabClicked.connect(self._switch_view)
         self.nav_bar.tabOrderChanged.connect(self._on_tab_order_changed)
@@ -8232,23 +8252,9 @@ class DopamineSpekWindow(QMainWindow):
         body_row.setContentsMargins(0, 0, 0, 0)
         body_row.setSpacing(0)
 
-        # Minimal left sidebar: ONLY Recently Added & Recently Played (can be completely hidden)
-        self.sidebar = QFrame()
-        self.sidebar.setFixedWidth(188)
-        self.sidebar.setStyleSheet("QFrame { background-color: #131C2E; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
-        sbl = QVBoxLayout(self.sidebar)
-        sbl.setContentsMargins(8, 12, 8, 12)
-        sbl.setSpacing(4)
+        # Пустая левая вертикальная колонка полностью убрана — таблица начинается от левого края окна
         self.sidebar_btns: Dict[str, QPushButton] = {}
-        for f_key, f_lbl in [("recent_added", "Недавно добавленные"), ("recent_played", "Недавно прослушанные")]:
-            sb = QPushButton(f_lbl)
-            sb.setObjectName("SidebarItem")
-            sb.setCursor(Qt.CursorShape.PointingHandCursor)
-            sb.clicked.connect(lambda _=False, fk=f_key: self._set_sidebar_filter(fk))
-            self.sidebar_btns[f_key] = sb
-            sbl.addWidget(sb)
-        sbl.addStretch(1)
-        body_row.addWidget(self.sidebar)
+        self.sidebar_filter = "all"
 
         self.tracks_panel = self._create_tracks_panel()
         self.spek_panel = self._create_spek_panel()
@@ -8557,24 +8563,31 @@ class DopamineSpekWindow(QMainWindow):
         ll.addWidget(self.recent_banner)
 
         self.table = TrackTableWidget(self._paths_for_rows)
-        self.table.setColumnCount(6)
-        self.table.setHorizontalHeaderLabels(["Название", "Исполнитель", "Качество", "Размер", "Клип", "Время"])
+        self.table.setColumnCount(7)
+        self.table.setHorizontalHeaderLabels(["Название", "Исполнитель", "Альбом", "Качество", "Размер", "Клип", "Время"])
         self.table.verticalHeader().setVisible(False)
         self.table.setShowGrid(False)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.table.setStyleSheet(
             "QTableWidget { background: transparent; border: none; outline: none; gridline-color: transparent; }"
-            "QTableWidget::item { border: none; outline: none; padding: 0 6px; }"
-            "QTableWidget::item:selected { background: rgba(59,130,246,0.18); border: none; }"
+            "QTableWidget::item { border: none; outline: none; padding: 0 8px; background: transparent; }"
+            "QTableWidget::item:focus { border: none; outline: none; background: transparent; }"
+            "QTableWidget::item:selected { background: rgba(59,130,246,0.14); border: none; color: #FFFFFF; }"
             "QTableWidget::item:hover { background: rgba(255,255,255,0.05); border: none; }"
         )
         hdr = self.table.horizontalHeader()
+        hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        hdr.setStretchLastSection(False)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(4, 56)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(5, 54)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setMinimumSectionSize(90)
         self.table.cellDoubleClicked.connect(self._on_row_double_click)
         self.table.cellClicked.connect(self._on_row_click)
         self.table.rowReordered.connect(self._on_track_row_reordered)
@@ -8596,13 +8609,13 @@ class DopamineSpekWindow(QMainWindow):
         ll.addWidget(self.cat_scroll, 1)
 
         footer = QHBoxLayout()
-        self.summary_size = QLabel("0 MB")
-        self.summary_size.setStyleSheet("color: #8b95a5; font-family: Consolas, monospace;")
-        self.summary_time = QLabel("0 min")
-        self.summary_time.setStyleSheet("color: #8b95a5; font-family: Consolas, monospace;")
+        footer.setContentsMargins(4, 2, 4, 0)
+        self.summary_size = QLabel("0 MB • 0 min")
+        self.summary_size.setStyleSheet("color: #94A3B8; font-family: Consolas, monospace; font-size: 11.5px;")
+        self.summary_time = QLabel("")
+        self.summary_time.hide()
         footer.addWidget(self.summary_size)
         footer.addStretch()
-        footer.addWidget(self.summary_time)
         ll.addLayout(footer)
 
         outer.addWidget(left, 1)
@@ -8998,6 +9011,16 @@ class DopamineSpekWindow(QMainWindow):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(12)
+        self.ll_back_btn = QPushButton("← Назад")
+        self.ll_back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ll_back_btn.setFixedHeight(32)
+        self.ll_back_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); color: #E5E7EB; border: none; "
+            "border-radius: 8px; padding: 0 14px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.16); color: #FFFFFF; }"
+        )
+        self.ll_back_btn.clicked.connect(lambda: self._switch_view("tracks"))
+        lay.addWidget(self.ll_back_btn, 0, Qt.AlignmentFlag.AlignLeft)
         title = QLabel("Слушать позже")
         title.setStyleSheet("font-size: 20px; font-weight: 600;")
         lay.addWidget(title)
@@ -9168,9 +9191,7 @@ class DopamineSpekWindow(QMainWindow):
             self._switch_view(self.active_tab)
 
     def _toggle_sidebar(self) -> None:
-        self.sidebar_collapsed = not self.sidebar_collapsed
-        self.sidebar.setVisible(not self.sidebar_collapsed)
-        self.sidebar_toggle_btn.setText("›" if self.sidebar_collapsed else "‹")
+        self.sidebar_collapsed = True
         self._save_state()
 
     def _toggle_right_panel(self) -> None:
@@ -9276,7 +9297,10 @@ class DopamineSpekWindow(QMainWindow):
             self.stack.setCurrentIndex(0)
             self._refresh_table()
         elif key == "stats":
-            self.stats_panel.refresh()
+            if getattr(self, "_stats_dirty", True) or not getattr(self, "_stats_loaded_once", False):
+                self.stats_panel.refresh()
+                self._stats_dirty = False
+                self._stats_loaded_once = True
             self.stack.setCurrentIndex(8)
         elif key == "trash":
             self._refresh_trash_panel()
@@ -9286,6 +9310,7 @@ class DopamineSpekWindow(QMainWindow):
                 self._switch_view("tracks")
                 return
             self.stack.setCurrentIndex(1)
+            self._spek_loaded_once = True
             cur_meta = next((t for t in self.tracks if t.path == self.current_playing_path), None)
             if cur_meta:
                 self._start_spek_analysis(cur_meta)
@@ -9296,6 +9321,7 @@ class DopamineSpekWindow(QMainWindow):
                 self._switch_view("tracks")
                 return
             self.stack.setCurrentIndex(4)
+            self._dc_loaded_once = True
             if not self.directcut_panel.current_meta:
                 cur_meta = next((t for t in self.tracks if t.path == self.current_playing_path), None)
                 if cur_meta:
@@ -9329,15 +9355,74 @@ class DopamineSpekWindow(QMainWindow):
             b.style().unpolish(b)
             b.style().polish(b)
 
+    def _card_dims_for_scale(self) -> Tuple[int, int, int]:
+        if self.scale_mode == "small":
+            return 135, 175, 115
+        if self.scale_mode == "large":
+            return 205, 255, 185
+        return 165, 210, 145
+
     def _set_scale(self, mode: str) -> None:
         self.scale_mode = mode
         for k, b in self.scale_btns.items():
             b.setProperty("active", k == mode)
             b.style().unpolish(b)
             b.style().polish(b)
-        self._refresh_table()
         if self.grid_category in ("artists", "albums") and hasattr(self, "cat_grid"):
-            self._rebuild_category_cards(self.filtered_tracks)
+            # Мгновенный пересчёт размеров существующих карточек без пересоздания виджетов и чтения диска
+            card_w, card_h, cov_sz = self._card_dims_for_scale()
+            avail_w = max(600, self.cat_scroll.viewport().width() - 28)
+            spacing = 12
+            cols = max(2, (avail_w + spacing) // (card_w + spacing))
+            self.cat_container.setUpdatesEnabled(False)
+            try:
+                if self.grid_category == "artists" and self._cat_grid_kind == "artists" and self._artist_card_refs:
+                    widgets = [self.cat_grid.takeAt(0).widget() for _ in range(self.cat_grid.count())]
+                    widgets = [w for w in widgets if w is not None]
+                    for idx, w in enumerate(widgets):
+                        if hasattr(w, "rescale"):
+                            w.rescale(card_w, card_h, cov_sz)
+                        self.cat_grid.addWidget(w, idx // cols, idx % cols)
+                    self._cat_grid_scale = mode
+                elif self.grid_category == "albums" and self._cat_grid_kind == "albums" and self._album_card_refs:
+                    t_font = QFont("Segoe UI", 9)
+                    t_font.setBold(True)
+                    s_font = QFont("Segoe UI", 8)
+                    fm_t = QFontMetrics(t_font)
+                    fm_s = QFontMetrics(s_font)
+                    pad_c = max(6, (card_w - cov_sz) // 2)
+                    while self.cat_grid.count():
+                        self.cat_grid.takeAt(0)
+                    for idx, ref in enumerate(self._album_card_refs):
+                        card = ref["card"]
+                        card.setFixedSize(card_w, card_h)
+                        card.layout().setContentsMargins(pad_c, pad_c, pad_c, 8)
+                        cov = ref["cov"]
+                        cov.setFixedSize(cov_sz, cov_sz)
+                        cov.setPixmap(make_square_rounded_pixmap(ref["pm"], cov_sz, 8.0))
+                        nl = ref["nl"]
+                        nl.setFixedWidth(cov_sz)
+                        nl.setText(fm_t.elidedText(ref["raw_title"], Qt.TextElideMode.ElideRight, cov_sz))
+                        sub = ref["sub"]
+                        sub.setFixedWidth(cov_sz)
+                        sub.setText(fm_s.elidedText(ref["raw_sub"], Qt.TextElideMode.ElideRight, cov_sz))
+                        self.cat_grid.addWidget(card, idx // cols, idx % cols)
+                    self._cat_grid_scale = mode
+                else:
+                    self._rebuild_category_cards(self.filtered_tracks)
+            finally:
+                self.cat_container.setUpdatesEnabled(True)
+            return
+        # Таблица треков: обновляем только высоту строк и размер иконок без полного сброса
+        row_h = {"small": 40, "medium": 62, "large": 86}[self.scale_mode]
+        icon_sz = {"small": 28, "medium": 48, "large": 72}[self.scale_mode]
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setIconSize(QSize(icon_sz, icon_sz))
+            for r in range(self.table.rowCount()):
+                self.table.setRowHeight(r, row_h)
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def _scan_folder_into_library(self, folder: str) -> int:
         existing = {os.path.normcase(os.path.abspath(t.path)) for t in self.tracks}
@@ -9525,8 +9610,7 @@ class DopamineSpekWindow(QMainWindow):
         self.filtered_tracks = items
         total_bytes = sum(t.size_bytes for t in items)
         total_sec = sum(t.duration_sec for t in items)
-        self.summary_size.setText(format_size_bytes(total_bytes))
-        self.summary_time.setText(f"{max(0, round(total_sec / 60))} min")
+        self.summary_size.setText(f"{format_size_bytes(total_bytes)} • {max(0, round(total_sec / 60))} min")
 
         is_recent_added = (self.sidebar_filter == "recent_added" and self.grid_category == "tracks" and self.active_tab == "tracks")
         if hasattr(self, "recent_banner"):
@@ -9548,164 +9632,194 @@ class DopamineSpekWindow(QMainWindow):
         self.table.show()
         row_h = 68 if is_recent_added else {"small": 40, "medium": 62, "large": 86}[self.scale_mode]
         icon_sz = {"small": 28, "medium": 48, "large": 72}[self.scale_mode]
-        self.table.setRowCount(len(items))
-        self.table.setIconSize(QSize(icon_sz, icon_sz))
+        self._table_row_by_path = {}
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(items))
+            self.table.setIconSize(QSize(icon_sz, icon_sz))
 
-        for r, t in enumerate(items):
-            self.table.setRowHeight(r, row_h)
-            if t.path not in self.cover_cache:
-                self.cover_cache[t.path] = extract_cover_pixmap(t.path, 76)
-            u_tags = self.custom_tags.get(t.path, [])
-            tag_mark = ("  " + " ".join(f"#{tg}" for tg in u_tags[:2])) if u_tags else ""
-            title_item = QTableWidgetItem(f"  {t.title}{tag_mark}")
-            title_item.setIcon(QIcon(self.cover_cache[t.path]))
-            artist_item = QTableWidgetItem(t.artist)
-            qual_str = f"{t.fmt} {t.bitrate_kbps}k" if t.bitrate_kbps else t.fmt
-            qual_item = QTableWidgetItem(qual_str)
-            size_item = QTableWidgetItem(format_size_bytes(t.size_bytes))
-            dur_item = QTableWidgetItem(format_time_sec(t.duration_sec))
-            dur_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.table.setItem(r, 0, title_item)
-            self.table.setItem(r, 1, artist_item)
-            self.table.setItem(r, 2, qual_item)
-            self.table.setItem(r, 3, size_item)
-            yt_url = self.youtube_links.get(t.path, "") if self.youtube_clips_enabled else ""
-            if yt_url:
-                cell_w = QWidget()
-                cell_w.setStyleSheet("background: transparent; border: none;")
-                cwl = QHBoxLayout(cell_w)
-                cwl.setContentsMargins(0, 0, 0, 0)
-                cwl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                yt_b = QPushButton()
-                yt_b.setFixedSize(26, 20)
-                yt_b.setCursor(Qt.CursorShape.PointingHandCursor)
-                yt_b.setToolTip("Открыть клип на YouTube")
-                yt_b.setIcon(QIcon(make_youtube_icon_pixmap(20, 14)))
-                yt_b.setIconSize(QSize(20, 14))
-                yt_b.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 4px; padding: 0; } QPushButton:hover { background: rgba(239,68,68,0.20); }")
-                yt_b.clicked.connect(lambda _=False, u=yt_url: QDesktopServices.openUrl(QUrl(u)))
-                cwl.addWidget(yt_b)
-                self.table.setItem(r, 4, QTableWidgetItem(""))
-                self.table.setCellWidget(r, 4, cell_w)
-            else:
-                self.table.removeCellWidget(r, 4)
-                self.table.setItem(r, 4, QTableWidgetItem(""))
-            self.table.setItem(r, 5, dur_item)
+            for r, t in enumerate(items):
+                self._table_row_by_path[t.path] = r
+                self.table.setRowHeight(r, row_h)
+                if t.path not in self.cover_cache:
+                    self.cover_cache[t.path] = extract_cover_pixmap(t.path, 76)
+                title_item = QTableWidgetItem(self._format_track_title_cell(t))
+                title_item.setData(Qt.ItemDataRole.UserRole, t.path)
+                title_item.setIcon(QIcon(self.cover_cache[t.path]))
+                title_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                artist_item = QTableWidgetItem(t.artist)
+                artist_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                album_item = QTableWidgetItem(t.album or "—")
+                album_item.setToolTip(t.album or "")
+                album_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                qual_str = f"{t.fmt} {t.bitrate_kbps}k" if t.bitrate_kbps else t.fmt
+                qual_item = QTableWidgetItem(qual_str)
+                qual_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                size_item = QTableWidgetItem(format_size_bytes(t.size_bytes))
+                size_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                dur_item = QTableWidgetItem(format_time_sec(t.duration_sec))
+                dur_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(r, 0, title_item)
+                self.table.setItem(r, 1, artist_item)
+                self.table.setItem(r, 2, album_item)
+                self.table.setItem(r, 3, qual_item)
+                self.table.setItem(r, 4, size_item)
+                yt_url = self.youtube_links.get(t.path, "") if self.youtube_clips_enabled else ""
+                if yt_url:
+                    cell_w = QWidget()
+                    cell_w.setStyleSheet("background: transparent; border: none;")
+                    cwl = QHBoxLayout(cell_w)
+                    cwl.setContentsMargins(0, 0, 0, 0)
+                    cwl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    yt_b = QPushButton()
+                    yt_b.setFixedSize(26, 20)
+                    yt_b.setCursor(Qt.CursorShape.PointingHandCursor)
+                    yt_b.setToolTip("Открыть клип на YouTube")
+                    yt_b.setIcon(QIcon(make_youtube_icon_pixmap(20, 14)))
+                    yt_b.setIconSize(QSize(20, 14))
+                    yt_b.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 4px; padding: 0; } QPushButton:hover { background: rgba(239,68,68,0.20); }")
+                    yt_b.clicked.connect(lambda _=False, u=yt_url: QDesktopServices.openUrl(QUrl(u)))
+                    cwl.addWidget(yt_b)
+                    self.table.setItem(r, 5, QTableWidgetItem(""))
+                    self.table.setCellWidget(r, 5, cell_w)
+                else:
+                    self.table.removeCellWidget(r, 5)
+                    self.table.setItem(r, 5, QTableWidgetItem(""))
+                self.table.setItem(r, 6, dur_item)
 
-        self.table.setColumnHidden(4, not self.youtube_clips_enabled)
+            self.table.setColumnHidden(5, not self.youtube_clips_enabled)
+        finally:
+            self.table.setUpdatesEnabled(True)
         self.count_label.setText(f"{len(items)} Треков")
         if self.youtube_clips_enabled:
             self._schedule_youtube_scan(items[:30])
 
-    def _rebuild_category_cards(self, items: List[TrackMeta]) -> None:
-        while self.cat_grid.count():
-            it = self.cat_grid.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
-        avail_w = max(600, self.cat_scroll.viewport().width() - 28)
-        spacing = 12
-        self.cat_grid.setSpacing(spacing)
-        self.cat_grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        # Явные размеры карточек для «Исполнители» и «Альбомы»
-        if self.scale_mode == "small":
-            card_w, card_h, cov_sz = 135, 175, 115
-        elif self.scale_mode == "large":
-            card_w, card_h, cov_sz = 205, 255, 185
-        else:
-            card_w, card_h, cov_sz = 165, 210, 145
-        cols = max(2, (avail_w + spacing) // (card_w + spacing))
+    def _format_track_title_cell(self, t: TrackMeta) -> str:
+        u_tags = self.custom_tags.get(t.path, [])
+        tag_mark = ("  " + " ".join(f"#{tg}" for tg in u_tags[:2])) if u_tags else ""
+        sc = int(self.track_ratings.get(t.path, 0) or 0)
+        rat_mark = f"  ★{sc}" if sc > 0 else ""
+        return f"  {t.title}{rat_mark}{tag_mark}"
 
-        if self.grid_category == "artists":
-            self._artist_card_refs = {}
-            groups: Dict[str, List[TrackMeta]] = {}
-            for t in items:
-                k = t.artist or "Неизвестный исполнитель"
-                groups.setdefault(k, []).append(t)
-            s_idx = self.sort_combo.currentIndex() if hasattr(self, "sort_combo") else 1
-            if s_idx == 3:
-                names = sorted(groups.keys(), key=lambda n: max((t.bitrate_kbps for t in groups[n]), default=0), reverse=True)
-            elif s_idx == 4:
-                names = sorted(groups.keys(), key=lambda n: sum(t.size_bytes for t in groups[n]), reverse=True)
-            else:
-                names = sorted(groups.keys(), key=str.lower)
-            self.count_label.setText(f"{len(names)} Исполнителей")
-            for idx, name in enumerate(names):
-                g_tr = groups[name]
-                alb_cnt = len({make_album_key(t.album_artist or t.artist, t.album) for t in g_tr})
-                online_pm = self._artist_cached_photo(name)
-                if online_pm is not None and not online_pm.isNull():
-                    pm = online_pm
+    def _update_table_row_rating(self, path: str, _score: int) -> None:
+        r = getattr(self, "_table_row_by_path", {}).get(path)
+        if r is None or r < 0 or r >= self.table.rowCount():
+            return
+        t = next((x for x in self.filtered_tracks if x.path == path), None)
+        if t is None:
+            return
+        it = self.table.item(r, 0)
+        if it is not None:
+            it.setText(self._format_track_title_cell(t))
+
+    def _rebuild_category_cards(self, items: List[TrackMeta]) -> None:
+        self.cat_container.setUpdatesEnabled(False)
+        try:
+            while self.cat_grid.count():
+                it = self.cat_grid.takeAt(0)
+                if it.widget():
+                    it.widget().deleteLater()
+            self._album_card_refs = []
+            self._cat_grid_kind = self.grid_category
+            self._cat_grid_scale = self.scale_mode
+            avail_w = max(600, self.cat_scroll.viewport().width() - 28)
+            spacing = 12
+            self.cat_grid.setSpacing(spacing)
+            self.cat_grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            card_w, card_h, cov_sz = self._card_dims_for_scale()
+            cols = max(2, (avail_w + spacing) // (card_w + spacing))
+
+            if self.grid_category == "artists":
+                self._artist_card_refs = {}
+                groups: Dict[str, List[TrackMeta]] = {}
+                for t in items:
+                    k = t.artist or "Неизвестный исполнитель"
+                    groups.setdefault(k, []).append(t)
+                s_idx = self.sort_combo.currentIndex() if hasattr(self, "sort_combo") else 1
+                if s_idx == 3:
+                    names = sorted(groups.keys(), key=lambda n: max((t.bitrate_kbps for t in groups[n]), default=0), reverse=True)
+                elif s_idx == 4:
+                    names = sorted(groups.keys(), key=lambda n: sum(t.size_bytes for t in groups[n]), reverse=True)
                 else:
-                    raw_cov = extract_cover_bytes(g_tr[0].path) if g_tr else None
-                    pm = None
-                    if raw_cov:
-                        tmp = QPixmap()
-                        if tmp.loadFromData(raw_cov) and not tmp.isNull():
-                            pm = tmp
-                    self._request_artist_photo(name)
-                card = _ArtistPosterCard(name, max(1, alb_cnt), pm, card_w=card_w, card_h=card_h, cov_sz=cov_sz)
-                card.clicked.connect(lambda n=name: QTimer.singleShot(0, lambda nn=n: self._open_artist_page(nn)))
-                card.contextRequested.connect(lambda gpos, n=name, gt=g_tr: self._show_artist_context_menu(n, gt, gpos))
-                self._artist_card_refs[name.strip().lower()] = card
-                self.cat_grid.addWidget(card, idx // cols, idx % cols)
-        else:
-            alb_groups: Dict[str, List[TrackMeta]] = {}
-            for t in items:
-                k = make_album_key(t.album_artist or t.artist, t.album)
-                alb_groups.setdefault(k, []).append(t)
-            s_idx = self.sort_combo.currentIndex() if hasattr(self, "sort_combo") else 1
-            if s_idx == 2:
-                keys = sorted(alb_groups.keys(), key=lambda k: (alb_groups[k][0].album_artist or alb_groups[k][0].artist or "").lower())
-            elif s_idx == 3:
-                keys = sorted(alb_groups.keys(), key=lambda k: max((t.bitrate_kbps for t in alb_groups[k]), default=0), reverse=True)
-            elif s_idx == 4:
-                keys = sorted(alb_groups.keys(), key=lambda k: sum(t.size_bytes for t in alb_groups[k]), reverse=True)
+                    names = sorted(groups.keys(), key=str.lower)
+                self.count_label.setText(f"{len(names)} Исполнителей")
+                for idx, name in enumerate(names):
+                    g_tr = groups[name]
+                    alb_cnt = len({make_album_key(t.album_artist or t.artist, t.album) for t in g_tr})
+                    # Сначала мгновенная синхронная проверка папки artist_photos (0 мс)
+                    online_pm = self._artist_cached_photo(name)
+                    if online_pm is not None and not online_pm.isNull():
+                        pm = online_pm
+                    else:
+                        pm = extract_cover_pixmap(g_tr[0].path, 220) if g_tr else None
+                        self._request_artist_photo(name)
+                    card = _ArtistPosterCard(name, max(1, alb_cnt), pm, card_w=card_w, card_h=card_h, cov_sz=cov_sz)
+                    card.clicked.connect(lambda n=name: QTimer.singleShot(0, lambda nn=n: self._open_artist_page(nn)))
+                    card.contextRequested.connect(lambda gpos, n=name, gt=g_tr: self._show_artist_context_menu(n, gt, gpos))
+                    self._artist_card_refs[_artist_photo_key(name)] = card
+                    self.cat_grid.addWidget(card, idx // cols, idx % cols)
             else:
-                keys = sorted(alb_groups.keys(), key=lambda k: (alb_groups[k][0].album or "").lower())
-            self.count_label.setText(f"{len(keys)} Альбомов")
-            t_font = QFont("Segoe UI", 9)
-            t_font.setBold(True)
-            s_font = QFont("Segoe UI", 8)
-            fm_t = QFontMetrics(t_font)
-            fm_s = QFontMetrics(s_font)
-            for idx, k in enumerate(keys):
-                g_tr = alb_groups[k]
-                t0 = g_tr[0]
-                card = _AlbumDragCard([t.path for t in g_tr])
-                card.setFixedSize(card_w, card_h)
-                card.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; } QFrame:hover { border-color: #2563EB; background: #162033; }")
-                cl = QVBoxLayout(card)
+                alb_groups: Dict[str, List[TrackMeta]] = {}
+                for t in items:
+                    k = make_album_key(t.album_artist or t.artist, t.album)
+                    alb_groups.setdefault(k, []).append(t)
+                s_idx = self.sort_combo.currentIndex() if hasattr(self, "sort_combo") else 1
+                if s_idx == 2:
+                    keys = sorted(alb_groups.keys(), key=lambda k: (alb_groups[k][0].album_artist or alb_groups[k][0].artist or "").lower())
+                elif s_idx == 3:
+                    keys = sorted(alb_groups.keys(), key=lambda k: max((t.bitrate_kbps for t in alb_groups[k]), default=0), reverse=True)
+                elif s_idx == 4:
+                    keys = sorted(alb_groups.keys(), key=lambda k: sum(t.size_bytes for t in alb_groups[k]), reverse=True)
+                else:
+                    keys = sorted(alb_groups.keys(), key=lambda k: (alb_groups[k][0].album or "").lower())
+                self.count_label.setText(f"{len(keys)} Альбомов")
+                t_font = QFont("Segoe UI", 9)
+                t_font.setBold(True)
+                s_font = QFont("Segoe UI", 8)
+                fm_t = QFontMetrics(t_font)
+                fm_s = QFontMetrics(s_font)
                 pad_c = max(6, (card_w - cov_sz) // 2)
-                cl.setContentsMargins(pad_c, pad_c, pad_c, 8)
-                cl.setSpacing(5)
-                cov = QLabel()
-                cov.setFixedSize(cov_sz, cov_sz)
-                cov.setStyleSheet("background: transparent; border: none;")
-                pm = extract_cover_pixmap(t0.path, cov_sz * 2)
-                cov.setPixmap(make_square_rounded_pixmap(pm, cov_sz, 8.0))
-                cl.addWidget(cov, 0, Qt.AlignmentFlag.AlignCenter)
-                raw_title = t0.album or "Без альбома"
-                rat = self.album_ratings.get(k, 0)
-                if rat > 0:
-                    raw_title = f"{raw_title} ★{rat}"
-                nl = QLabel(fm_t.elidedText(raw_title, Qt.TextElideMode.ElideRight, cov_sz))
-                nl.setFixedWidth(cov_sz)
-                nl.setFont(t_font)
-                nl.setToolTip(raw_title)
-                nl.setStyleSheet("color: #F8FAFC; border: none; background: transparent;")
-                raw_sub = f"{t0.album_artist or t0.artist} · {plural_tracks(len(g_tr))}"
-                sub = QLabel(fm_s.elidedText(raw_sub, Qt.TextElideMode.ElideRight, cov_sz))
-                sub.setFixedWidth(cov_sz)
-                sub.setFont(s_font)
-                sub.setToolTip(raw_sub)
-                sub.setStyleSheet("color: #94A3B8; border: none; background: transparent;")
-                cl.addWidget(nl)
-                cl.addWidget(sub)
-                cl.addStretch(1)
-                card.clicked.connect(lambda key=k: QTimer.singleShot(0, lambda kk=key: self._play_album_key(kk, 0)))
-                card.doubleClicked.connect(lambda key=k: QTimer.singleShot(0, lambda kk=key: (self._remember_nav_origin(), setattr(self, "selected_album_key", kk), self._switch_view("album"))))
-                card.contextRequested.connect(lambda gpos, key=k, gt=g_tr: self._show_album_context_menu(key, gt, gpos))
-                self.cat_grid.addWidget(card, idx // cols, idx % cols)
+                for idx, k in enumerate(keys):
+                    g_tr = alb_groups[k]
+                    t0 = g_tr[0]
+                    card = _AlbumDragCard([t.path for t in g_tr])
+                    card.setFixedSize(card_w, card_h)
+                    card.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; } QFrame:hover { border-color: #2563EB; background: #162033; }")
+                    cl = QVBoxLayout(card)
+                    cl.setContentsMargins(pad_c, pad_c, pad_c, 8)
+                    cl.setSpacing(5)
+                    cov = QLabel()
+                    cov.setFixedSize(cov_sz, cov_sz)
+                    cov.setStyleSheet("background: transparent; border: none;")
+                    pm = extract_cover_pixmap(t0.path, 380)
+                    cov.setPixmap(make_square_rounded_pixmap(pm, cov_sz, 8.0))
+                    cl.addWidget(cov, 0, Qt.AlignmentFlag.AlignCenter)
+                    raw_title = t0.album or "Без альбома"
+                    rat = self.album_ratings.get(k, 0)
+                    if rat > 0:
+                        raw_title = f"{raw_title} ★{rat}"
+                    nl = QLabel(fm_t.elidedText(raw_title, Qt.TextElideMode.ElideRight, cov_sz))
+                    nl.setFixedWidth(cov_sz)
+                    nl.setFont(t_font)
+                    nl.setToolTip(raw_title)
+                    nl.setStyleSheet("color: #F8FAFC; border: none; background: transparent;")
+                    raw_sub = f"{t0.album_artist or t0.artist} · {plural_tracks(len(g_tr))}"
+                    sub = QLabel(fm_s.elidedText(raw_sub, Qt.TextElideMode.ElideRight, cov_sz))
+                    sub.setFixedWidth(cov_sz)
+                    sub.setFont(s_font)
+                    sub.setToolTip(raw_sub)
+                    sub.setStyleSheet("color: #94A3B8; border: none; background: transparent;")
+                    cl.addWidget(nl)
+                    cl.addWidget(sub)
+                    cl.addStretch(1)
+                    # Одиночный клик открывает страницу треклиста альбома (без автозапуска первого трека)
+                    card.clicked.connect(lambda key=k: QTimer.singleShot(0, lambda kk=key: (self._remember_nav_origin(), setattr(self, "selected_album_key", kk), self._switch_view("album"))))
+                    card.doubleClicked.connect(lambda key=k: QTimer.singleShot(0, lambda kk=key: (self._remember_nav_origin(), setattr(self, "selected_album_key", kk), self._switch_view("album"))))
+                    card.contextRequested.connect(lambda gpos, key=k, gt=g_tr: self._show_album_context_menu(key, gt, gpos))
+                    self._album_card_refs.append({"card": card, "cov": cov, "pm": pm, "nl": nl, "sub": sub, "raw_title": raw_title, "raw_sub": raw_sub})
+                    self.cat_grid.addWidget(card, idx // cols, idx % cols)
+        finally:
+            self.cat_container.setUpdatesEnabled(True)
 
     def _show_artist_context_menu(self, artist_name: str, tracks: List[TrackMeta], global_pos: QPoint) -> None:
         menu = make_dark_menu(self)
@@ -9901,6 +10015,7 @@ class DopamineSpekWindow(QMainWindow):
             return
 
         self.cover_cache.pop(meta.path, None)
+        _invalidate_file_cache(meta.path)
         updated = read_track_meta(meta.path)
         for i, t in enumerate(self.tracks):
             if t.path == meta.path:
@@ -9924,7 +10039,8 @@ class DopamineSpekWindow(QMainWindow):
                 self.player.play()
 
     def _on_row_click(self, row: int, _col: int) -> None:
-        if 0 <= row < len(self.filtered_tracks):
+        # Ленивая инициализация: не запускаем тяжёлый анализ спектра SPEK, пока вкладка SPEK закрыта
+        if self.active_tab == "spek" and 0 <= row < len(self.filtered_tracks):
             self._start_spek_analysis(self.filtered_tracks[row])
 
     def _on_row_double_click(self, row: int, _col: int) -> None:
@@ -10256,11 +10372,22 @@ class DopamineSpekWindow(QMainWindow):
         name = (artist_name or "").strip()
         if not name:
             return None
-        safe = re.sub(r"[^a-zA-Z0-9а-яА-Я_-]+", "_", name.lower()).strip("_")[:80] or "artist"
-        p = self._artist_photo_cache_dir / f"{safe}.jpg"
+        key = _artist_photo_key(name)
+        hit, cached = _lru_get(_ARTIST_PHOTO_LRU, key)
+        if hit and cached is not None and not cached.isNull():
+            return cached
+        p = self._artist_photo_cache_dir / f"{key}.jpg"
         if p.exists() and p.stat().st_size > 1024:
             pm = QPixmap(str(p))
             if not pm.isNull():
+                _lru_put(_ARTIST_PHOTO_LRU, key, pm, limit=_LRU_LIMIT)
+                return pm
+        legacy = re.sub(r"[^a-zA-Z0-9а-яА-Я_-]+", "_", name.lower()).strip("_")[:80] or "artist"
+        lp = self._artist_photo_cache_dir / f"{legacy}.jpg"
+        if lp.exists() and lp.stat().st_size > 1024:
+            pm = QPixmap(str(lp))
+            if not pm.isNull():
+                _lru_put(_ARTIST_PHOTO_LRU, key, pm, limit=_LRU_LIMIT)
                 return pm
         return None
 
@@ -10268,10 +10395,12 @@ class DopamineSpekWindow(QMainWindow):
         seen = set()
         for t in list(self.tracks):
             name = (t.artist or "").strip()
-            low = name.lower()
-            if not name or low in seen or low.startswith("неизвестный"):
+            if not name or name.lower().startswith("неизвестный"):
                 continue
-            seen.add(low)
+            key = _artist_photo_key(name)
+            if key in seen:
+                continue
+            seen.add(key)
             if self._artist_cached_photo(name) is None:
                 self._request_artist_photo(name)
 
@@ -10281,24 +10410,28 @@ class DopamineSpekWindow(QMainWindow):
             return
         if self._artist_cached_photo(name) is not None:
             return
-        low = name.lower()
-        if low in self._artist_photo_inflight:
+        key = _artist_photo_key(name)
+        if key in self._artist_photo_inflight:
             return
-        self._artist_photo_inflight.add(low)
+        self._artist_photo_inflight.add(key)
         runnable = ArtistPhotoRunnable(name, self._artist_photo_cache_dir, self._artist_photo_signals)
         QThreadPool.globalInstance().start(runnable)
 
     def _on_artist_photo_ready(self, artist_name: str, path: str) -> None:
-        key = artist_name.strip().lower()
+        key = _artist_photo_key(artist_name)
+        if not path or not os.path.exists(path):
+            return
+        pm = QPixmap(path)
+        if pm.isNull():
+            return
+        _lru_put(_ARTIST_PHOTO_LRU, key, pm, limit=_LRU_LIMIT)
         card = getattr(self, "_artist_card_refs", {}).get(key)
-        if card is not None and path and os.path.exists(path):
+        if card is not None:
             try:
-                pm = QPixmap(path)
-                if not pm.isNull():
-                    card.set_photo(pm)
+                card.set_photo(pm)
             except RuntimeError:
                 pass
-        if self.active_tab == "artist" and (getattr(self, "selected_artist_name", "") or "").strip().lower() == key:
+        if self.active_tab == "artist" and _artist_photo_key(getattr(self, "selected_artist_name", "") or "") == key:
             self._refresh_artist_panel(animate_coverflow=False)
 
     def _start_spek_analysis(self, meta: TrackMeta) -> None:
@@ -10425,6 +10558,7 @@ class DopamineSpekWindow(QMainWindow):
             return
 
         self.cover_cache.pop(orig_path, None)
+        _invalidate_file_cache(orig_path)
         updated = read_track_meta(orig_path)
         for i, t in enumerate(self.tracks):
             if t.path == orig_path:
@@ -10790,6 +10924,11 @@ class DopamineSpekWindow(QMainWindow):
     def changeEvent(self, event) -> None:
         if event.type() == QEvent.Type.WindowStateChange:
             if self.isMinimized():
+                # Ставим на паузу фоновые UI-таймеры (сканер папок, автосейв), оставляя только аудиодвижок
+                if hasattr(self, "_folder_watch_timer") and self._folder_watch_timer.isActive():
+                    self._folder_watch_timer.stop()
+                if hasattr(self, "_session_save_timer") and self._session_save_timer.isActive():
+                    self._session_save_timer.stop()
                 if self.pip_window is None:
                     self.pip_window = PiPCoverWindow(self)
                 self.pip_window.sync_from_host()
@@ -10808,8 +10947,16 @@ class DopamineSpekWindow(QMainWindow):
                 QTimer.singleShot(15, _show_pip_safe)
             else:
                 self._hide_mini_players()
+                if hasattr(self, "_folder_watch_timer") and not self._folder_watch_timer.isActive():
+                    self._folder_watch_timer.start()
+                if hasattr(self, "_session_save_timer") and not self._session_save_timer.isActive():
+                    self._session_save_timer.start()
         elif event.type() == QEvent.Type.ActivationChange and self.isActiveWindow() and not self.isMinimized():
             self._hide_mini_players()
+            if hasattr(self, "_folder_watch_timer") and not self._folder_watch_timer.isActive():
+                self._folder_watch_timer.start()
+            if hasattr(self, "_session_save_timer") and not self._session_save_timer.isActive():
+                self._session_save_timer.start()
         super().changeEvent(event)
 
     def _toggle_mini_player(self) -> None:
@@ -10837,16 +10984,20 @@ class DopamineSpekWindow(QMainWindow):
         else:
             self.track_ratings[path] = score
             self._log_rating_change("track", path, old, score)
+        # Точечное обновление ТОЛЬКО бейджа оценки в текущей строке и нижней панели (без перестройки таблицы!)
+        self._update_table_row_rating(path, score)
         if path == self.current_playing_path:
             self.rating_btn.set_score(score)
         if self.pip_window and self.pip_window.isVisible() and path == self.current_playing_path:
             self.pip_window.rating_btn.set_score(score)
         if self.mini_player and self.mini_player.isVisible() and path == self.current_playing_path:
             self.mini_player.rating_btn.set_score(score)
+        self._stats_dirty = True
         if self.active_tab == "ratings":
             self._refresh_ratings_panel()
         if self.active_tab == "stats":
             self.stats_panel.refresh()
+            self._stats_dirty = False
         self._save_state()
 
     def _set_album_rating(self, alb_key: str, score: int) -> None:
@@ -11290,7 +11441,20 @@ class DopamineSpekWindow(QMainWindow):
         cover_fallback = extract_cover_pixmap(active_tracks[0].path, 360) or extract_cover_pixmap(atr[0].path, 360)
         av_src = online_photo if (online_photo and not online_photo.isNull()) else cover_fallback
 
-        # Full-width blurred hero banner fading smoothly into #0B111E (single clean border, no nested wrapper artifact)
+        # Единое фиксированное расположение кнопки «← Назад...» — строго в левом верхнем углу
+        back_btn = QPushButton(self._get_back_button_text())
+        back_btn.setFixedHeight(32)
+        back_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        back_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); color: #F1F5F9; border: none; outline: none; "
+            "border-radius: 8px; padding: 0 14px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.16); color: #FFFFFF; }"
+        )
+        back_btn.clicked.connect(self._go_back_from_detail)
+        self.artist_body_lay.addWidget(back_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+        # Full-width subtly blurred hero banner fading smoothly into #0B111E
         hero = QFrame()
         hero.setObjectName("ArtistHeroFrame")
         hero.setFrameShape(QFrame.Shape.NoFrame)
@@ -11299,10 +11463,11 @@ class DopamineSpekWindow(QMainWindow):
         hero_bg = QLabel(hero)
         hero_bg.setScaledContents(True)
         hero_bg.setStyleSheet("background: transparent; border: none;")
-        if cover_fallback and not cover_fallback.isNull():
-            hero_bg.setPixmap(cover_fallback)
+        hero_src = online_photo if (online_photo and not online_photo.isNull()) else cover_fallback
+        if hero_src and not hero_src.isNull():
+            hero_bg.setPixmap(hero_src)
         blur_eff = QGraphicsBlurEffect(hero_bg)
-        blur_eff.setBlurRadius(46)
+        blur_eff.setBlurRadius(18)
         hero_bg.setGraphicsEffect(blur_eff)
         hero_bg.setGeometry(0, 0, max(1600, hero.width()), 210)
         hero_bg.lower()
@@ -11310,14 +11475,14 @@ class DopamineSpekWindow(QMainWindow):
         hero_scrim = QLabel(hero)
         hero_scrim.setStyleSheet(
             "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-            "stop:0 rgba(11,17,30,90), stop:0.58 rgba(11,17,30,185), stop:1 rgba(11,17,30,250)); "
+            "stop:0 rgba(11,17,30,68), stop:0.55 rgba(11,17,30,165), stop:1 rgba(11,17,30,248)); "
             "border-radius: 14px; border: none;"
         )
         hero_scrim.setGeometry(0, 0, max(1600, hero.width()), 210)
         hero_scrim.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         def _hero_resize(ev, _bg=hero_bg, _sc=hero_scrim, _h=hero):
-            _bg.setGeometry(-24, -10, _h.width() + 48, _h.height() + 20)
+            _bg.setGeometry(-14, -8, _h.width() + 28, _h.height() + 16)
             _sc.setGeometry(0, 0, _h.width(), _h.height())
             QFrame.resizeEvent(_h, ev)
         hero.resizeEvent = _hero_resize
@@ -11325,10 +11490,9 @@ class DopamineSpekWindow(QMainWindow):
         hl = QHBoxLayout(hero)
         hl.setContentsMargins(24, 16, 24, 16)
         hl.setSpacing(22)
-        av_sz = 132  # +20% крупнее
+        av_sz = 132
         av = QLabel()
         av.setFixedSize(av_sz, av_sz)
-        # Без внутренней обводки/рамки вокруг круглого аватара
         av.setStyleSheet(f"background: transparent; border-radius: {av_sz // 2}px; border: none;")
         if av_src and not av_src.isNull():
             scaled_av = av_src.scaled(av_sz, av_sz, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
@@ -11378,17 +11542,6 @@ class DopamineSpekWindow(QMainWindow):
         hbtns.addStretch(1)
         hcol.addLayout(hbtns)
         hl.addLayout(hcol, 1)
-
-        back_btn = QPushButton(self._get_back_button_text())
-        back_btn.setFixedHeight(34)
-        back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        back_btn.setStyleSheet(
-            "QPushButton { background: rgba(255,255,255,0.09); color: #F1F5F9; border: none; "
-            "border-radius: 9px; padding: 0 14px; font-size: 12px; font-weight: 500; }"
-            "QPushButton:hover { background: rgba(255,255,255,0.18); color: #FFFFFF; }"
-        )
-        back_btn.clicked.connect(self._go_back_from_detail)
-        hl.addWidget(back_btn, 0, Qt.AlignmentFlag.AlignTop)
         self.artist_body_lay.addWidget(hero)
 
         # 3-Column Grid с корректными пропорциями (правая колонка НИКОГДА не обрезается)
@@ -11822,6 +11975,11 @@ class DopamineSpekWindow(QMainWindow):
                     self._play_logged_for_path = meta.path
         else:
             self._last_pos_tick_ms = pos
+        # Точечное обновление UI прогресс-бара не чаще 1 раза в 200 мс
+        now_perf = time.perf_counter()
+        if now_perf - getattr(self, "_last_ui_pos_update", 0.0) < 0.20:
+            return
+        self._last_ui_pos_update = now_perf
         if dur > 0 and not self.seek_slider._dragging:
             v = int((pos / dur) * 1000)
             self.seek_slider.blockSignals(True)
