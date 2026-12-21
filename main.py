@@ -7190,15 +7190,15 @@ class _DecadeTooltipPopup(QFrame):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(
-            "QFrame { background-color: #162235; border: 1px solid #26364d; border-radius: 12px; }"
+            "QFrame { background-color: #0f172a; border: 1px solid #26364d; border-radius: 12px; }"
         )
         self._lay = QVBoxLayout(self)
         self._lay.setContentsMargins(12, 10, 12, 10)
         self._lay.setSpacing(6)
-        self._title = QLabel("")
+        self._title = QLabel("", self)
         self._title.setStyleSheet("color: #6EE7B7; font-size: 12px; font-weight: 700; border: none; background: transparent;")
         self._lay.addWidget(self._title)
-        self._items_box = QWidget()
+        self._items_box = QWidget(self)
         self._items_box.setStyleSheet("background: transparent; border: none;")
         self._items_lay = QVBoxLayout(self._items_box)
         self._items_lay.setContentsMargins(0, 0, 0, 0)
@@ -7216,18 +7216,18 @@ class _DecadeTooltipPopup(QFrame):
                 if it.widget():
                     it.widget().deleteLater()
             if not entries:
-                emp = QLabel("Нет прослушиваний")
+                emp = QLabel("Нет прослушиваний", self._items_box)
                 emp.setStyleSheet("color: #94A3B8; font-size: 11px; border: none; background: transparent;")
                 self._items_lay.addWidget(emp)
             else:
                 for e in entries[:6]:
-                    row = QWidget()
+                    row = QWidget(self._items_box)
                     row.setFixedHeight(46)
                     row.setStyleSheet("background: transparent; border: none;")
                     rl = QHBoxLayout(row)
                     rl.setContentsMargins(0, 4, 0, 4)
                     rl.setSpacing(10)
-                    cov = QLabel()
+                    cov = QLabel(row)
                     cov.setFixedSize(34, 34)
                     cov.setStyleSheet("background: #182235; border: none; border-radius: 6px;")
                     pm = e.get("pixmap")
@@ -7239,22 +7239,22 @@ class _DecadeTooltipPopup(QFrame):
                     col.setContentsMargins(0, 0, 0, 0)
                     col.setSpacing(1)
                     col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-                    tl = QLabel(str(e.get("title", "")))
+                    tl = QLabel(str(e.get("title", "")), row)
                     tl.setStyleSheet("color: #F8FAFC; font-size: 11.5px; font-weight: 600; border: none; background: transparent;")
                     sub_txt = f"{e.get('artist', '')} ({e.get('year', '')})".strip()
-                    sl = QLabel(sub_txt)
+                    sl = QLabel(sub_txt, row)
                     sl.setStyleSheet("color: #94A3B8; font-size: 10.5px; border: none; background: transparent;")
                     col.addWidget(tl)
                     col.addWidget(sl)
                     rl.addLayout(col, 1)
                     dur_s = float(e.get("duration", 0.0) or 0.0)
                     if dur_s > 0:
-                        dl = QLabel(format_time_sec(dur_s))
+                        dl = QLabel(format_time_sec(dur_s), row)
                         dl.setStyleSheet("color: #94A3B8; font-family: Consolas, monospace; font-size: 10.5px; border: none; background: transparent;")
                         rl.addWidget(dl, 0, Qt.AlignmentFlag.AlignVCenter)
                     self._items_lay.addWidget(row)
                 if len(entries) > 6:
-                    more = QLabel(f"… и ещё {len(entries) - 6}")
+                    more = QLabel(f"… и ещё {len(entries) - 6}", self._items_box)
                     more.setStyleSheet("color: #64748B; font-size: 10.5px; border: none; background: transparent;")
                     self._items_lay.addWidget(more)
             self.setFixedWidth(316)
@@ -7273,13 +7273,13 @@ class _DecadeTooltipPopup(QFrame):
 class _BadgeTipPopup(QLabel):
     """Немигающий прозрачный для мыши тултип над бейджем изменения оценки."""
 
-    def __init__(self, text: str):
-        super().__init__(text, None, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
+    def __init__(self, text: str, parent=None):
+        super().__init__(text, parent, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(
-            "QLabel { background-color: #162235; color: #f8fafc; border: 1px solid #26364d; "
+            "QLabel { background-color: #0f172a; color: #f8fafc; border: 1px solid #26364d; "
             "border-radius: 7px; padding: 4px 9px; font-size: 11px; font-weight: 500; }"
         )
         self.adjustSize()
@@ -7300,7 +7300,7 @@ class _RatingChangeBadge(QFrame):
             self._tip_text = f"Изменено: {dt_str}"
         else:
             self._tip_text = "Оценка была изменена"
-        self._tip_popup = _BadgeTipPopup(self._tip_text)
+        self._tip_popup = _BadgeTipPopup(self._tip_text, self)
         self.setStyleSheet(
             "QFrame { background: rgba(16,185,129,0.16); border: none; border-radius: 12px; }"
             "QFrame:hover { background: rgba(16,185,129,0.28); }"
@@ -9176,7 +9176,7 @@ class DopamineSpekWindow(QMainWindow):
                 color: #FFFFFF;
             }
             QToolTip {
-                background-color: #162235;
+                background-color: #0f172a;
                 color: #f8fafc;
                 border: 1px solid #26364d;
                 border-radius: 8px;
@@ -11061,7 +11061,7 @@ class DopamineSpekWindow(QMainWindow):
                         if pm is not None:
                             self._album_card_pm_cache[g_tr[0].path] = pm
                     self._request_artist_photo(name)
-                card = _ArtistPosterCard(name, max(1, alb_cnt), pm, card_w=card_w, card_h=card_h, cov_sz=cov_sz)
+                card = _ArtistPosterCard(name, max(1, alb_cnt), pm, card_w=card_w, card_h=card_h, cov_sz=cov_sz, parent=self.artists_container)
                 card.clicked.connect(lambda n=name: QTimer.singleShot(0, lambda nn=n: self._open_artist_page(nn)))
                 card.contextRequested.connect(lambda gpos, n=name, gt=g_tr: self._show_artist_context_menu(n, gt, gpos))
                 self._artist_card_refs[_artist_photo_key(name)] = card
@@ -11120,13 +11120,13 @@ class DopamineSpekWindow(QMainWindow):
             for idx, k in enumerate(keys):
                 g_tr = alb_groups[k]
                 t0 = g_tr[0]
-                card = _AlbumDragCard([t.path for t in g_tr])
+                card = _AlbumDragCard([t.path for t in g_tr], parent=self.albums_container)
                 card.setFixedSize(card_w, card_h)
                 card.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; } QFrame:hover { border-color: #2563EB; background: #162033; }")
                 cl = QVBoxLayout(card)
                 cl.setContentsMargins(pad_c, pad_c, pad_c, 8)
                 cl.setSpacing(5)
-                cov = QLabel()
+                cov = QLabel(card)
                 cov.setFixedSize(cov_sz, cov_sz)
                 cov.setStyleSheet("background: transparent; border: none;")
                 pm = self._album_card_pm_cache.get(t0.path)
@@ -11140,13 +11140,13 @@ class DopamineSpekWindow(QMainWindow):
                 rat = self.album_ratings.get(k, 0)
                 if rat > 0:
                     raw_title = f"{raw_title} ★{rat}"
-                nl = QLabel(fm_t.elidedText(raw_title, Qt.TextElideMode.ElideRight, cov_sz))
+                nl = QLabel(fm_t.elidedText(raw_title, Qt.TextElideMode.ElideRight, cov_sz), card)
                 nl.setFixedWidth(cov_sz)
                 nl.setFont(t_font)
                 nl.setToolTip(raw_title)
                 nl.setStyleSheet("color: #F8FAFC; border: none; background: transparent;")
                 raw_sub = f"{t0.album_artist or t0.artist} · {plural_tracks(len(g_tr))}"
-                sub = QLabel(fm_s.elidedText(raw_sub, Qt.TextElideMode.ElideRight, cov_sz))
+                sub = QLabel(fm_s.elidedText(raw_sub, Qt.TextElideMode.ElideRight, cov_sz), card)
                 sub.setFixedWidth(cov_sz)
                 sub.setFont(s_font)
                 sub.setToolTip(raw_sub)
@@ -11661,7 +11661,7 @@ class DopamineSpekWindow(QMainWindow):
             it = QListWidgetItem()
             it.setData(Qt.ItemDataRole.UserRole, t.path)
             it.setSizeHint(QSize(vw, 68))
-            card = QueueItemWidget(idx, t, cnt, is_playing, self.playing_repeat_step)
+            card = QueueItemWidget(idx, t, cnt, is_playing, self.playing_repeat_step, parent=self.queue_list.viewport())
             card.incRepeat.connect(self._inc_queue_repeat)
             card.decRepeat.connect(self._dec_queue_repeat)
             card.removeClicked.connect(self._remove_from_queue)
@@ -12903,7 +12903,6 @@ class DopamineSpekWindow(QMainWindow):
             w = it.widget()
             if w is not None:
                 w.hide()
-                w.setParent(None)
                 w.deleteLater()
 
     def _set_ratings_filter(self, key: str) -> None:
@@ -13242,7 +13241,7 @@ class DopamineSpekWindow(QMainWindow):
         return w
 
     def _update_artist_row_highlights(self) -> None:
-        """Обновляет подсветку и эквалайзер существующих строк без пересоздания виджетов (0 миганий!)."""
+        """Обновляет подсветку, Skip и эквалайзер существующих строк без пересоздания виджетов (0 миганий!)."""
         is_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         row_refs = getattr(self, "_artist_row_refs", [])
         cur_path = self.current_playing_path or ""
@@ -13257,7 +13256,8 @@ class DopamineSpekWindow(QMainWindow):
                 p = ref["path"]
                 is_playing_this = (p == cur_path)
                 is_cur = is_playing_this or ((not alb_has_playing) and bool(remembered) and p == remembered)
-                is_skip = bool(ref["is_skip"])
+                is_skip = self._is_track_skipped(p)
+                ref["is_skip"] = is_skip
                 row_w = ref["row"]
                 row_w.setProperty("playing", is_cur)
                 row_w.setStyleSheet(
@@ -13280,6 +13280,20 @@ class DopamineSpekWindow(QMainWindow):
                 ref["dur_lbl"].setStyleSheet(
                     f"color: {'#60A5FA' if is_cur else '#94A3B8'}; font-family: Consolas, monospace; font-size: 11.5px; border: none; background: transparent;"
                 )
+                sb = ref.get("skip_btn")
+                if sb is not None:
+                    if is_skip:
+                        sb.setStyleSheet(
+                            "QPushButton { background: #DC2626; color: #FFFFFF; border: none; outline: none; "
+                            "border-radius: 6px; padding: 0 8px; font-size: 10.5px; font-weight: 700; }"
+                            "QPushButton:hover { background: #EF4444; }"
+                        )
+                    else:
+                        sb.setStyleSheet(
+                            "QPushButton { background: rgba(255,255,255,0.06); color: #94A3B8; border: none; outline: none; "
+                            "border-radius: 6px; padding: 0 8px; font-size: 10.5px; font-weight: 600; }"
+                            "QPushButton:hover { background: rgba(220,38,38,0.28); color: #FCA5A5; }"
+                        )
             except RuntimeError:
                 pass
 
@@ -13302,16 +13316,20 @@ class DopamineSpekWindow(QMainWindow):
         if container is None or trl is None:
             return
         is_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        pool = getattr(self, "_artist_row_pool", None)
+        if not isinstance(pool, list):
+            pool = []
+            self._artist_row_pool = pool
         self._artist_num_widgets = []
         self._artist_row_refs = []
         _cur_alb_key = make_album_key(active_tracks[0].album_artist or active_tracks[0].artist, active_tracks[0].album) if active_tracks else ""
         self._artist_displayed_album_key = _cur_alb_key
+        _alb_queue = list(active_tracks)
         mid_c = getattr(self, "_artist_mid_card", None)
         if mid_c is not None:
             mid_c.setUpdatesEnabled(False)
         container.setUpdatesEnabled(False)
         try:
-            self._clear_layout(trl)
             _sel_map = getattr(self, "_selected_track_by_album", None)
             if not isinstance(_sel_map, dict):
                 _sel_map = {}
@@ -13320,57 +13338,116 @@ class DopamineSpekWindow(QMainWindow):
             if _cur_alb_key and _album_has_playing:
                 _sel_map[_cur_alb_key] = self.current_playing_path
             _remembered_path = _sel_map.get(_cur_alb_key, "")
+
             for i, m in enumerate(active_tracks):
                 is_playing_this = (m.path == self.current_playing_path)
                 is_cur = is_playing_this or ((not _album_has_playing) and bool(_remembered_path) and m.path == _remembered_path)
                 is_skip = self._is_track_skipped(m.path)
-                r = _TrackRowFrame(m.path)
-                r.setFrameShape(QFrame.Shape.NoFrame)
-                r.setStyleSheet(
-                    f"QFrame {{ background: {'rgba(59,130,246,0.16)' if is_cur else ('rgba(220,38,38,0.08)' if is_skip else 'transparent')}; border: none; border-radius: 8px; }}"
-                    "QFrame:hover { background: rgba(255,255,255,0.06); }"
-                )
-                rl = QHBoxLayout(r)
-                rl.setContentsMargins(10, 7, 10, 7)
-                rl.setSpacing(0)
-
-                slot = QWidget(r)
-                slot.setFixedSize(22, 18)
-                slot.setStyleSheet("background: transparent; border: none;")
-                sl_l = QHBoxLayout(slot)
-                sl_l.setContentsMargins(0, 0, 0, 0)
-                sl_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                num_lbl = QLabel(f"{i + 1}")
-                num_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                num_lbl.setStyleSheet(f"color: {'#60A5FA' if is_cur else '#64748B'}; font-size: 11.5px; border: none; background: transparent;")
-                eq_w = LiveEqualizerWidget("#60A5FA", slot)
-                show_eq = is_playing_this and is_playing
-                eq_w.setVisible(show_eq)
-                eq_w.set_active(show_eq)
-                num_lbl.setVisible(not show_eq)
-                sl_l.addWidget(num_lbl)
-                sl_l.addWidget(eq_w)
-                self._artist_num_widgets.append((m.path, num_lbl, eq_w))
-
                 _p_art, _f_art = _extract_artist_feat_parts(m.artist or "")
                 _row_title = (m.title or "").strip() or Path(m.path).stem
                 if _f_art and "feat." not in _row_title.lower() and "ft." not in _row_title.lower():
                     _row_title = f"{_row_title} (feat. {_f_art})"
-                tl = QLabel(_row_title)
-                tl.setWordWrap(False)
-                tl.setMinimumWidth(140)
-                tl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-                tl.setToolTip(_row_title)
+                dur_txt = format_time_sec(m.duration_sec)
+                show_eq = is_playing_this and is_playing
+
+                if i < len(pool):
+                    ref = pool[i]
+                    r = ref["row"]
+                    num_lbl = ref["num_lbl"]
+                    eq_w = ref["eq_w"]
+                    tl = ref["title_lbl"]
+                    skip_btn = ref["skip_btn"]
+                    dl = ref["dur_lbl"]
+                    r._track_path = m.path
+                    num_lbl.setText(f"{i + 1}")
+                    tl.setText(_row_title)
+                    tl.setToolTip(_row_title)
+                    dl.setText(dur_txt)
+                    ref["path"] = m.path
+                    ref["meta"] = m
+                    ref["album_queue"] = _alb_queue
+                    ref["album_key"] = _cur_alb_key
+                    ref["is_skip"] = is_skip
+                    r.setVisible(True)
+                else:
+                    # Все дочерние виджеты создаются СТРОГО с родителем и БЕЗ ручного .show()/setVisible(True) до addWidget!
+                    r = _TrackRowFrame(m.path, container)
+                    r.setFrameShape(QFrame.Shape.NoFrame)
+                    rl = QHBoxLayout(r)
+                    rl.setContentsMargins(10, 7, 10, 7)
+                    rl.setSpacing(0)
+
+                    slot = QWidget(r)
+                    slot.setFixedSize(22, 18)
+                    slot.setStyleSheet("background: transparent; border: none;")
+                    sl_l = QHBoxLayout(slot)
+                    sl_l.setContentsMargins(0, 0, 0, 0)
+                    sl_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    num_lbl = QLabel(f"{i + 1}", slot)
+                    num_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    eq_w = LiveEqualizerWidget("#60A5FA", slot)
+                    sl_l.addWidget(num_lbl)
+                    sl_l.addWidget(eq_w)
+
+                    tl = QLabel(_row_title, r)
+                    tl.setWordWrap(False)
+                    tl.setMinimumWidth(140)
+                    tl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+                    tl.setToolTip(_row_title)
+
+                    skip_btn = QPushButton("Skip", r)
+                    skip_btn.setFixedHeight(22)
+                    skip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    skip_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                    skip_btn.setToolTip("Пропускать этот трек при автоматическом переходе (прямой клик воспроизводит его)")
+
+                    dl = QLabel(dur_txt, r)
+                    dl.setFixedWidth(40)
+                    dl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+                    rl.addWidget(slot, 0)
+                    rl.addSpacing(10)
+                    rl.addWidget(tl, 1)
+                    rl.addSpacing(16)
+                    rl.addWidget(skip_btn, 0)
+                    rl.addSpacing(10)
+                    rl.addWidget(dl, 0)
+
+                    ref = {
+                        "path": m.path,
+                        "meta": m,
+                        "album_queue": _alb_queue,
+                        "album_key": _cur_alb_key,
+                        "row": r,
+                        "num_lbl": num_lbl,
+                        "eq_w": eq_w,
+                        "title_lbl": tl,
+                        "skip_btn": skip_btn,
+                        "dur_lbl": dl,
+                        "is_skip": is_skip,
+                    }
+                    skip_btn.clicked.connect(lambda _=False, _ref=ref: self._toggle_track_skip(_ref["path"]))
+                    r.clicked.connect(lambda _ref=ref: (
+                        getattr(self, "_selected_track_by_album", {}).update({_ref["album_key"]: _ref["path"]}) if _ref["album_key"] else None,
+                        setattr(self, "_active_album_queue", list(_ref["album_queue"])),
+                        self._play_track(_ref["meta"], "album"),
+                    ))
+                    r.contextRequested.connect(lambda gpos, _ref=ref: self._show_track_context_menu(_ref["meta"], gpos))
+                    trl.addWidget(r)
+                    pool.append(ref)
+
+                r.setStyleSheet(
+                    f"QFrame {{ background: {'rgba(59,130,246,0.16)' if is_cur else ('rgba(220,38,38,0.08)' if is_skip else 'transparent')}; border: none; border-radius: 8px; }}"
+                    "QFrame:hover { background: rgba(255,255,255,0.06); }"
+                )
+                eq_w.setVisible(show_eq)
+                eq_w.set_active(show_eq)
+                num_lbl.setVisible(not show_eq)
+                num_lbl.setStyleSheet(f"color: {'#60A5FA' if is_cur else '#64748B'}; font-size: 11.5px; border: none; background: transparent;")
                 tl.setStyleSheet(
                     f"font-size: 13px; font-weight: 600; "
                     f"color: {'#60A5FA' if is_cur else ('#94A3B8' if is_skip else '#f8fafc')}; border: none; background: transparent; padding-left: 1px;"
                 )
-
-                skip_btn = QPushButton("Skip")
-                skip_btn.setFixedHeight(22)
-                skip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                skip_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                skip_btn.setToolTip("Пропускать этот трек при автоматическом переходе (прямой клик воспроизводит его)")
                 if is_skip:
                     skip_btn.setStyleSheet(
                         "QPushButton { background: #DC2626; color: #FFFFFF; border: none; outline: none; "
@@ -13383,35 +13460,14 @@ class DopamineSpekWindow(QMainWindow):
                         "border-radius: 6px; padding: 0 8px; font-size: 10.5px; font-weight: 600; }"
                         "QPushButton:hover { background: rgba(220,38,38,0.28); color: #FCA5A5; }"
                     )
-                skip_btn.clicked.connect(lambda _=False, p=m.path: self._toggle_track_skip(p))
-
-                dl = QLabel(format_time_sec(m.duration_sec))
-                dl.setFixedWidth(40)
-                dl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 dl.setStyleSheet(f"color: {'#60A5FA' if is_cur else '#94A3B8'}; font-family: Consolas, monospace; font-size: 11.5px; border: none; background: transparent;")
-                rl.addWidget(slot, 0)
-                rl.addSpacing(10)
-                rl.addWidget(tl, 1)
-                rl.addSpacing(16)
-                rl.addWidget(skip_btn, 0)
-                rl.addSpacing(10)
-                rl.addWidget(dl, 0)
-                self._artist_row_refs.append({
-                    "path": m.path,
-                    "row": r,
-                    "num_lbl": num_lbl,
-                    "eq_w": eq_w,
-                    "title_lbl": tl,
-                    "dur_lbl": dl,
-                    "is_skip": is_skip,
-                })
-                r.clicked.connect(lambda mm=m, _aq=list(active_tracks), _ak=_cur_alb_key: (
-                    getattr(self, "_selected_track_by_album", {}).update({_ak: mm.path}) if _ak else None,
-                    setattr(self, "_active_album_queue", _aq),
-                    self._play_track(mm, "album"),
-                ))
-                r.contextRequested.connect(lambda gpos, mm=m: self._show_track_context_menu(mm, gpos))
-                trl.addWidget(r)
+                self._artist_num_widgets.append((m.path, num_lbl, eq_w))
+                self._artist_row_refs.append(ref)
+
+            # Лишние строки из пула просто скрываем — НИКАКОГО deleteLater/setParent(None) при смене альбома!
+            for j in range(len(active_tracks), len(pool)):
+                pool[j]["row"].hide()
+                pool[j]["eq_w"].set_active(False)
         finally:
             container.setUpdatesEnabled(True)
             if mid_c is not None:
@@ -13613,13 +13669,13 @@ class DopamineSpekWindow(QMainWindow):
         cols.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         # LEFT COLUMN: выровненные карточки альбомов (без съезжания длинных названий)
-        left_wrap = QWidget()
+        left_wrap = QWidget(self.artist_body)
         left_wrap.setMinimumWidth(0)
         left_wrap.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         left_col = QVBoxLayout(left_wrap)
         left_col.setContentsMargins(0, 0, 0, 0)
         left_col.setSpacing(8)
-        lh = QLabel(f"АЛЬБОМЫ — {len(alb_list)}")
+        lh = QLabel(f"АЛЬБОМЫ — {len(alb_list)}", left_wrap)
         lh.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8; letter-spacing: 0.5px; border: none;")
         left_col.addWidget(lh)
         self._artist_album_cards = []
@@ -13628,7 +13684,7 @@ class DopamineSpekWindow(QMainWindow):
         for i, (ak, al_tr) in enumerate(alb_list):
             is_act = (i == sel_idx)
             tpm = extract_cover_pixmap(al_tr[0].path, 128)
-            ac = _BlurredAlbumCard(tpm, is_act, [t.path for t in al_tr])
+            ac = _BlurredAlbumCard(tpm, is_act, [t.path for t in al_tr], parent=left_wrap)
             ac.setFrameShape(QFrame.Shape.NoFrame)
             ac.setFixedHeight(64)
             ac.contextRequested.connect(lambda gpos, k=ak, gt=al_tr: self._show_album_context_menu(k, gt, gpos))
@@ -13636,7 +13692,7 @@ class DopamineSpekWindow(QMainWindow):
             acl.setContentsMargins(10, 8, 12, 8)
             acl.setSpacing(10)
             acl.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-            tcov = QLabel()
+            tcov = QLabel(ac)
             tcov.setFixedSize(46, 46)
             tcov.setStyleSheet("background: #1C2230; border-radius: 8px; border: none;")
             if tpm and not tpm.isNull():
@@ -13647,7 +13703,7 @@ class DopamineSpekWindow(QMainWindow):
             tinfo.setSpacing(2)
             tinfo.setAlignment(Qt.AlignmentFlag.AlignVCenter)
             raw_alb_name = al_tr[0].album or "Без альбома"
-            an = QLabel(raw_alb_name)
+            an = QLabel(raw_alb_name, ac)
             an.setFont(alb_font)
             an.setToolTip(raw_alb_name)
             an.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -13655,7 +13711,7 @@ class DopamineSpekWindow(QMainWindow):
             an.setMinimumWidth(0)
             an.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             an.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #FFFFFF; border: none; background: transparent;")
-            at = QLabel(plural_tracks(len(al_tr)))
+            at = QLabel(plural_tracks(len(al_tr)), ac)
             at.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             at.setStyleSheet("font-size: 11px; color: #CBD5E1; border: none; background: transparent;")
             tinfo.addWidget(an)
@@ -13669,7 +13725,7 @@ class DopamineSpekWindow(QMainWindow):
 
         # CENTER COLUMN: широкая карточка (min 520px, Expanding) без сжатия названий + 1-строчный заголовок elidedText
         _is_single_album = (len(alb_list) == 1)
-        mid_card = QFrame()
+        mid_card = QFrame(self.artist_body)
         mid_card.setFrameShape(QFrame.Shape.NoFrame)
         mid_card.setMinimumWidth(520)
         self._artist_mid_card = mid_card
@@ -13692,7 +13748,7 @@ class DopamineSpekWindow(QMainWindow):
         self._artist_prev_album_idx = sel_idx
 
         self._artist_mid_title_raw = _strip_disc_suffix(active_tracks[0].album or "Без альбома") or "Без альбома"
-        alb_title_mid = QLabel()
+        alb_title_mid = QLabel(mid_card)
         alb_title_mid.setAlignment(Qt.AlignmentFlag.AlignCenter)
         alb_title_mid.setWordWrap(False)
         alb_title_mid.setMinimumWidth(0)
@@ -13707,6 +13763,7 @@ class DopamineSpekWindow(QMainWindow):
             QFrame.resizeEvent(_mc, ev)
         mid_card.resizeEvent = _mid_resize
 
+        self._artist_row_pool = []
         self._artist_tracks_container = QWidget(mid_card)
         self._artist_tracks_container.setStyleSheet("background: transparent; border: none;")
         self._artist_tracks_layout = QVBoxLayout(self._artist_tracks_container)
@@ -13717,20 +13774,20 @@ class DopamineSpekWindow(QMainWindow):
         cols.addWidget(mid_card, 44, Qt.AlignmentFlag.AlignTop)
 
         # RIGHT COLUMN: строго треки текущего исполнителя
-        right_wrap = QWidget()
+        right_wrap = QWidget(self.artist_body)
         right_wrap.setMinimumWidth(0)
         right_wrap.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         right_col = QVBoxLayout(right_wrap)
         right_col.setContentsMargins(0, 0, 0, 0)
         right_col.setSpacing(10)
-        rh = QLabel("ИНФОРМАЦИЯ")
+        rh = QLabel("ИНФОРМАЦИЯ", right_wrap)
         rh.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8; letter-spacing: 0.5px; border: none;")
         right_col.addWidget(rh)
 
         sg = QGridLayout()
         sg.setSpacing(8)
         for idx_s, (val_s, cap_s) in enumerate([(str(len(alb_list)), "АЛЬБОМОВ"), (str(len(atr)), "ТРЕКОВ"), (dur_txt, "ДЛИТ.")]):
-            tile = QFrame()
+            tile = QFrame(right_wrap)
             tile.setFrameShape(QFrame.Shape.NoFrame)
             tile.setFixedHeight(72)
             tile.setMinimumWidth(0)
@@ -13739,11 +13796,11 @@ class DopamineSpekWindow(QMainWindow):
             tl_v.setContentsMargins(6, 10, 6, 10)
             tl_v.setSpacing(3)
             tl_v.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            vl = QLabel(val_s)
+            vl = QLabel(val_s, tile)
             vl.setWordWrap(False)
             vl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             vl.setStyleSheet("font-size: 14.5px; font-weight: 700; color: #FFFFFF; border: none; background: transparent;")
-            cl_t = QLabel(cap_s)
+            cl_t = QLabel(cap_s, tile)
             cl_t.setWordWrap(False)
             cl_t.setAlignment(Qt.AlignmentFlag.AlignCenter)
             cl_t.setStyleSheet("font-size: 9px; font-weight: 600; color: #94A3B8; letter-spacing: 0.4px; border: none; background: transparent;")
@@ -13754,10 +13811,10 @@ class DopamineSpekWindow(QMainWindow):
         right_col.addLayout(sg)
         right_col.addSpacing(10)
 
-        th = QLabel("ТОП ТРЕКИ ИСПОЛНИТЕЛЯ")
+        th = QLabel("ТОП ТРЕКИ ИСПОЛНИТЕЛЯ", right_wrap)
         th.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8; letter-spacing: 0.5px; padding-top: 2px; border: none;")
         right_col.addWidget(th)
-        top_card = QFrame()
+        top_card = QFrame(right_wrap)
         top_card.setFrameShape(QFrame.Shape.NoFrame)
         top_card.setMinimumWidth(0)
         top_card.setStyleSheet("QFrame { background: #131C2E; border: none; border-radius: 14px; }")
@@ -13768,23 +13825,23 @@ class DopamineSpekWindow(QMainWindow):
         mt_font = QFont("Segoe UI", 9)
         mt_font.setBold(True)
         for i, m in enumerate(top_tr, 1):
-            rr = _TrackRowFrame(m.path)
+            rr = _TrackRowFrame(m.path, top_card)
             rr.setFrameShape(QFrame.Shape.NoFrame)
             rr.setStyleSheet("QFrame { background: transparent; border: none; border-radius: 8px; } QFrame:hover { background: rgba(255,255,255,0.06); }")
             rrl = QHBoxLayout(rr)
             rrl.setContentsMargins(8, 6, 8, 6)
             rrl.setSpacing(6)
-            ni = QLabel(str(i))
+            ni = QLabel(str(i), rr)
             ni.setFixedWidth(14)
             ni.setStyleSheet("color: #64748B; font-size: 11px; border: none; background: transparent;")
-            mt = QLabel(QFontMetrics(mt_font).elidedText(m.title, Qt.TextElideMode.ElideRight, 150))
+            mt = QLabel(QFontMetrics(mt_font).elidedText(m.title, Qt.TextElideMode.ElideRight, 150), rr)
             mt.setFont(mt_font)
             mt.setToolTip(m.title)
             mt.setMinimumWidth(0)
             mt.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             mt.setStyleSheet("color: #F3F4F6; border: none; background: transparent;")
             rat = self.track_ratings.get(m.path, 0)
-            dt = QLabel((f"★{rat}  " if rat > 0 else "") + format_time_sec(m.duration_sec))
+            dt = QLabel((f"★{rat}  " if rat > 0 else "") + format_time_sec(m.duration_sec), rr)
             dt.setStyleSheet("color: #94A3B8; font-size: 10.5px; border: none; background: transparent;")
             rrl.addWidget(ni, 0)
             rrl.addWidget(mt, 1)
@@ -14291,7 +14348,8 @@ class DopamineSpekWindow(QMainWindow):
         in_ll = any(e.get("key") == key for e in self.listen_later)
         self.alb_ll_btn.setText("В «Слушать позже»" if in_ll else "В «Слушать позже»")
 
-        list_card = QFrame()
+        alb_parent = self.alb_tracks_layout.parentWidget() or self
+        list_card = QFrame(alb_parent)
         list_card.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.07); border-radius: 14px; }")
         lcl = QVBoxLayout(list_card)
         lcl.setContentsMargins(8, 8, 8, 8)
@@ -14299,7 +14357,7 @@ class DopamineSpekWindow(QMainWindow):
         for i, m in enumerate(atr):
             is_cur = (m.path == self.current_playing_path)
             is_skip = self._is_track_skipped(m.path)
-            row = _TrackRowFrame(m.path)
+            row = _TrackRowFrame(m.path, list_card)
             row.setStyleSheet(
                 f"QFrame {{ background: {'rgba(59,130,246,0.16)' if is_cur else ('rgba(220,38,38,0.08)' if is_skip else 'transparent')}; border: none; border-radius: 10px; }}"
                 "QFrame:hover { background: rgba(255,255,255,0.06); }"
@@ -14307,16 +14365,16 @@ class DopamineSpekWindow(QMainWindow):
             rl = QHBoxLayout(row)
             rl.setContentsMargins(12, 8, 12, 8)
             rl.setSpacing(10)
-            num = QLabel("▮▮▮" if is_cur else str(i + 1))
+            num = QLabel("▮▮▮" if is_cur else str(i + 1), row)
             num.setFixedWidth(24)
             num.setStyleSheet(f"color: {'#3B82F6' if is_cur else '#64748B'}; font-family: Consolas, monospace; font-size: {'9px' if is_cur else '12px'}; border: none; background: transparent;")
             rl.addWidget(num)
-            tl = QLabel(f"<b>{m.title}</b>  <span style='color:#94A3B8;'>{m.artist}</span>")
+            tl = QLabel(f"<b>{m.title}</b>  <span style='color:#94A3B8;'>{m.artist}</span>", row)
             tl.setStyleSheet(
                 f"font-size: 13px; color: {'#60A5FA' if is_cur else ('#94A3B8' if is_skip else '#F1F5F9')}; border: none; background: transparent;"
             )
             rl.addWidget(tl, 1)
-            skip_btn = QPushButton("Skip")
+            skip_btn = QPushButton("Skip", row)
             skip_btn.setFixedHeight(24)
             skip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             skip_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -14335,12 +14393,12 @@ class DopamineSpekWindow(QMainWindow):
                 )
             skip_btn.clicked.connect(lambda _=False, p=m.path: self._toggle_track_skip(p))
             rl.addWidget(skip_btn)
-            dl = QLabel(format_time_sec(m.duration_sec))
+            dl = QLabel(format_time_sec(m.duration_sec), row)
             dl.setFixedWidth(42)
             dl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             dl.setStyleSheet("color: #94A3B8; font-family: Consolas, monospace; font-size: 12px; border: none; background: transparent;")
             rl.addWidget(dl)
-            rb = RatingButton(self.track_ratings.get(m.path, 0), "", 46, 26)
+            rb = RatingButton(self.track_ratings.get(m.path, 0), "", 46, 26, parent=row)
             rb.ratingChanged.connect(lambda val, p=m.path: self._set_track_rating(p, val))
             rl.addWidget(rb)
             row.clicked.connect(lambda idx=i, k=key: self._play_album_key(k, idx))
@@ -14948,7 +15006,7 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(
-        "QToolTip { background-color: #162235; color: #f8fafc; border: 1px solid #26364d; "
+        "QToolTip { background-color: #0f172a; color: #f8fafc; border: 1px solid #26364d; "
         "border-radius: 8px; padding: 5px 10px; font-size: 11px; }"
         "QMenu { background-color: #162235; color: #f8fafc; border: 1px solid #26364d; "
         "border-radius: 10px; padding: 5px; }"
