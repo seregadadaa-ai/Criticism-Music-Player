@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -273,8 +274,24 @@ class _AlbumDragCard(QFrame):
         super().mouseDoubleClickEvent(event)
 
 
-def make_square_rounded_pixmap(pm: Optional[QPixmap], size: int, radius: float = 8.0) -> QPixmap:
-    """Строго квадратное (1:1) масштабирование с KeepAspectRatioByExpanding и закруглением."""
+_PIXMAP_CACHE_LIMIT = 400
+_PIXMAP_CACHE: "OrderedDict[Tuple[int, int, int, float], QPixmap]" = OrderedDict()
+
+
+def make_square_rounded_pixmap(
+    pm: Optional[QPixmap],
+    size: int,
+    radius: float = 8.0,
+    cache_key: Optional[int] = None,
+) -> QPixmap:
+    """Строго квадратное (1:1) масштабирование с глобальным LRU-кэшем (400 готовых QPixmap)."""
+    ck = cache_key if cache_key is not None else (int(pm.cacheKey()) if (pm is not None and not pm.isNull()) else 0)
+    full_key = (ck, int(size), int(size), round(float(radius), 1))
+    hit = _PIXMAP_CACHE.get(full_key)
+    if hit is not None and not hit.isNull():
+        _PIXMAP_CACHE.move_to_end(full_key)
+        return hit
+
     out = QPixmap(size, size)
     out.fill(Qt.GlobalColor.transparent)
     p = QPainter(out)
@@ -308,6 +325,11 @@ def make_square_rounded_pixmap(pm: Optional[QPixmap], size: int, radius: float =
         p.drawEllipse(QPointF(cx - 16 * s, cy + 17 * s), 7.5 * s, 5.5 * s)
         p.drawEllipse(QPointF(cx + 10 * s, cy + 12 * s), 7.5 * s, 5.5 * s)
     p.end()
+
+    _PIXMAP_CACHE[full_key] = out
+    _PIXMAP_CACHE.move_to_end(full_key)
+    while len(_PIXMAP_CACHE) > _PIXMAP_CACHE_LIMIT:
+        _PIXMAP_CACHE.popitem(last=False)
     return out
 
 
@@ -372,6 +394,7 @@ class CoverCarouselWidget(QWidget):
         self._anim_start_ts: float = 0.0
         self._anim_duration_sec: float = 0.32
         self._hit_rects: List[Tuple[int, QRectF]] = []
+        self._border_pen = QPen(QColor(255, 255, 255, 55), 1.5)
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._on_anim_tick)
@@ -478,7 +501,7 @@ class CoverCarouselWidget(QWidget):
             p.drawPixmap(rc, pm, QRectF(0.0, 0.0, float(pm.width()), float(pm.height())))
             if ad < 0.35:
                 p.setOpacity(max(0.0, 1.0 - ad / 0.35))
-                p.setPen(QPen(QColor(255, 255, 255, 55), 1.5))
+                p.setPen(self._border_pen)
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRoundedRect(rc.adjusted(0.75, 0.75, -0.75, -0.75), 10.0, 10.0)
             self._hit_rects.append((i, rc))
@@ -7918,10 +7941,22 @@ class DopamineSpekWindow(QMainWindow):
         self._yt_thread: Optional[YouTubeSearchThread] = None
         self._artist_photo_cache_dir: Path = get_app_dir() / "artist_photos"
         self._artist_photo_cache_dir.mkdir(parents=True, exist_ok=True)
-        # Кэш декодированных обложек и фото артистов в оперативной памяти
+        # Кэш декодированных обложек и фото артистов в оперативной памяти + флаги ленивой перестройки
         self.memory_pixmap_cache: Dict[str, QPixmap] = {}
+        self._library_dirty: bool = True
         self._table_dirty: bool = True
         self._last_table_sig = None
+        self._artist_albums_map: Dict[str, List[TrackMeta]] = {}
+        self._yt_icon_cached: Optional[QIcon] = None
+        self._save_lock = threading.Lock()
+        self._save_debounce_timer = QTimer(self)
+        self._save_debounce_timer.setSingleShot(True)
+        self._save_debounce_timer.setInterval(2500)
+        self._save_debounce_timer.timeout.connect(self._flush_state_async)
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.setInterval(180)
+        self._search_debounce_timer.timeout.connect(self._on_search_debounced)
         self._active_album_queue: List[TrackMeta] = []
         self._active_album_key: str = ""
         self._last_wall_tick: float = 0.0
@@ -8616,7 +8651,7 @@ class DopamineSpekWindow(QMainWindow):
         self.search_input.setObjectName("SearchBox")
         self.search_input.setMinimumWidth(220)
         self.search_input.setPlaceholderText("Поиск по названию, исполнителю, альбому или своим тегам...")
-        self.search_input.textChanged.connect(self._refresh_table)
+        self.search_input.textChanged.connect(lambda _t: self._search_debounce_timer.start())
         search_row.addWidget(self.search_input, 1)
 
         self.search_scope_combo = DarkDropdown()
@@ -9449,9 +9484,10 @@ class DopamineSpekWindow(QMainWindow):
                 len(self.listen_later),
                 self.youtube_clips_enabled,
             )
-            if getattr(self, "_table_dirty", True) or getattr(self, "_last_table_sig", None) != cur_sig:
+            if getattr(self, "_library_dirty", False) or getattr(self, "_table_dirty", True) or getattr(self, "_last_table_sig", None) != cur_sig:
                 self._refresh_table()
                 self._table_dirty = False
+                self._library_dirty = False
                 self._last_table_sig = cur_sig
         elif key == "stats":
             if getattr(self, "_stats_dirty", True) or not getattr(self, "_stats_loaded_once", False):
@@ -9791,9 +9827,12 @@ class DopamineSpekWindow(QMainWindow):
         icon_sz = {"small": 28, "medium": 48, "large": 72}[self.scale_mode]
         self._table_row_by_path = {}
         self.table.setUpdatesEnabled(False)
+        self.table.blockSignals(True)
         try:
             self.table.setRowCount(len(items))
             self.table.setIconSize(QSize(icon_sz, icon_sz))
+            if self.youtube_clips_enabled and self._yt_icon_cached is None:
+                self._yt_icon_cached = QIcon(make_youtube_icon_pixmap(20, 14))
 
             for r, t in enumerate(items):
                 self._table_row_by_path[t.path] = r
@@ -9821,31 +9860,19 @@ class DopamineSpekWindow(QMainWindow):
                 self.table.setItem(r, 2, album_item)
                 self.table.setItem(r, 3, qual_item)
                 self.table.setItem(r, 4, size_item)
+                # Без тяжёлых setCellWidget: лёгкий QTableWidgetItem с готовой иконкой из кэша
                 yt_url = self.youtube_links.get(t.path, "") if self.youtube_clips_enabled else ""
-                if yt_url:
-                    cell_w = QWidget()
-                    cell_w.setStyleSheet("background: transparent; border: none;")
-                    cwl = QHBoxLayout(cell_w)
-                    cwl.setContentsMargins(0, 0, 0, 0)
-                    cwl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-                    yt_b = QPushButton()
-                    yt_b.setFixedSize(26, 20)
-                    yt_b.setCursor(Qt.CursorShape.PointingHandCursor)
-                    yt_b.setToolTip("Открыть клип на YouTube")
-                    yt_b.setIcon(QIcon(make_youtube_icon_pixmap(20, 14)))
-                    yt_b.setIconSize(QSize(20, 14))
-                    yt_b.setStyleSheet("QPushButton { background: transparent; border: none; border-radius: 4px; padding: 0; } QPushButton:hover { background: rgba(239,68,68,0.20); }")
-                    yt_b.clicked.connect(lambda _=False, u=yt_url: QDesktopServices.openUrl(QUrl(u)))
-                    cwl.addWidget(yt_b)
-                    self.table.setItem(r, 5, QTableWidgetItem(""))
-                    self.table.setCellWidget(r, 5, cell_w)
-                else:
-                    self.table.removeCellWidget(r, 5)
-                    self.table.setItem(r, 5, QTableWidgetItem(""))
+                yt_item = QTableWidgetItem("")
+                if yt_url and self._yt_icon_cached is not None:
+                    yt_item.setIcon(self._yt_icon_cached)
+                    yt_item.setData(Qt.ItemDataRole.UserRole, yt_url)
+                    yt_item.setToolTip("Открыть клип на YouTube")
+                self.table.setItem(r, 5, yt_item)
                 self.table.setItem(r, 6, dur_item)
 
             self.table.setColumnHidden(5, not self.youtube_clips_enabled)
         finally:
+            self.table.blockSignals(False)
             self.table.setUpdatesEnabled(True)
         self._last_table_sig = (
             self.active_tab,
@@ -9860,9 +9887,15 @@ class DopamineSpekWindow(QMainWindow):
             self.youtube_clips_enabled,
         )
         self._table_dirty = False
+        self._library_dirty = False
         self.count_label.setText(f"{len(items)} Треков")
         if self.youtube_clips_enabled:
             self._schedule_youtube_scan(items[:30])
+
+    def _on_search_debounced(self) -> None:
+        self._library_dirty = True
+        self._table_dirty = True
+        self._refresh_table()
 
     def _format_track_title_cell(self, t: TrackMeta) -> str:
         # Чистое название трека рядом с мини-обложкой (без бейджа оценки ★N!)
@@ -10207,7 +10240,13 @@ class DopamineSpekWindow(QMainWindow):
             if was_state_playing:
                 self.player.play()
 
-    def _on_row_click(self, row: int, _col: int) -> None:
+    def _on_row_click(self, row: int, col: int) -> None:
+        if col == 5 and self.youtube_clips_enabled:
+            it = self.table.item(row, 5)
+            yt_url = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+            if yt_url:
+                QDesktopServices.openUrl(QUrl(str(yt_url)))
+                return
         # Ленивая инициализация: не запускаем тяжёлый анализ спектра SPEK, пока вкладка SPEK закрыта
         if self.active_tab == "spek" and 0 <= row < len(self.filtered_tracks):
             self._start_spek_analysis(self.filtered_tracks[row])
@@ -11147,15 +11186,19 @@ class DopamineSpekWindow(QMainWindow):
     def changeEvent(self, event) -> None:
         if event.type() == QEvent.Type.WindowStateChange:
             if self.isMinimized():
-                # Ставим на паузу сканер папок; автосейв позиции оставляем активным, если идёт воспроизведение
+                # Автопауза всех фоновых UI-таймеров при сворачивании (аудиодвижок продолжает играть!)
                 if hasattr(self, "_folder_watch_timer") and self._folder_watch_timer.isActive():
                     self._folder_watch_timer.stop()
                 if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
                     if hasattr(self, "_session_save_timer") and self._session_save_timer.isActive():
                         self._session_save_timer.stop()
+                if hasattr(self, "directcut_panel"):
+                    self.directcut_panel.stop_preview()
                 if self.pip_window is None:
                     self.pip_window = PiPCoverWindow(self)
                 self.pip_window.sync_from_host()
+                if hasattr(self.pip_window, "_timer") and not self.pip_window._timer.isActive():
+                    self.pip_window._timer.start()
                 geo = self.screen().availableGeometry() if self.screen() else None
                 if geo and not self.pip_window.isVisible():
                     cx = geo.center().x() - self.pip_window.width() // 2
@@ -11171,12 +11214,16 @@ class DopamineSpekWindow(QMainWindow):
                 QTimer.singleShot(15, _show_pip_safe)
             else:
                 self._hide_mini_players()
+                if self.pip_window is not None and hasattr(self.pip_window, "_timer") and self.pip_window._timer.isActive():
+                    self.pip_window._timer.stop()
                 if hasattr(self, "_folder_watch_timer") and not self._folder_watch_timer.isActive():
                     self._folder_watch_timer.start()
                 if hasattr(self, "_session_save_timer") and not self._session_save_timer.isActive():
                     self._session_save_timer.start()
         elif event.type() == QEvent.Type.ActivationChange and self.isActiveWindow() and not self.isMinimized():
             self._hide_mini_players()
+            if self.pip_window is not None and hasattr(self.pip_window, "_timer") and self.pip_window._timer.isActive():
+                self.pip_window._timer.stop()
             if hasattr(self, "_folder_watch_timer") and not self._folder_watch_timer.isActive():
                 self._folder_watch_timer.start()
             if hasattr(self, "_session_save_timer") and not self._session_save_timer.isActive():
@@ -11721,6 +11768,11 @@ class DopamineSpekWindow(QMainWindow):
             alb_map.setdefault(k, []).append(t)
         alb_list = sorted(alb_map.items(), key=lambda kv: (kv[1][0].album or "").lower())
         self._artist_album_groups = alb_list
+        self._artist_albums_map = {
+            (al_tr[0].album or "Без альбома"): al_tr
+            for _ak, al_tr in alb_list
+            if al_tr
+        }
         sel_idx = max(0, min(len(alb_list) - 1, getattr(self, "artist_active_album_idx", 0)))
         self.artist_active_album_idx = sel_idx
         active_key, active_tracks = alb_list[sel_idx]
@@ -12312,9 +12364,9 @@ class DopamineSpekWindow(QMainWindow):
         else:
             self._last_wall_tick = now_mono
             self._last_pos_tick_ms = pos
-        # Точечное обновление UI прогресс-бара не чаще 1 раза в 200 мс
+        # Единый лёгкий таймер прогресса: обновление ТОЛЬКО ползунка и времени (250 мс = 4 раза/сек)
         now_perf = time.perf_counter()
-        if now_perf - getattr(self, "_last_ui_pos_update", 0.0) < 0.20:
+        if now_perf - getattr(self, "_last_ui_pos_update", 0.0) < 0.25:
             return
         self._last_ui_pos_update = now_perf
         if dur > 0 and not self.seek_slider._dragging:
@@ -12359,7 +12411,9 @@ class DopamineSpekWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         try:
-            self._save_state()
+            if hasattr(self, "_save_debounce_timer") and self._save_debounce_timer.isActive():
+                self._save_debounce_timer.stop()
+            self._save_state(sync=True)
         except Exception:
             pass
         super().closeEvent(event)
@@ -12461,8 +12515,8 @@ class DopamineSpekWindow(QMainWindow):
         self._save_state()
         self._refresh_table()
 
-    def _save_state(self) -> None:
-        data = {
+    def _build_state_payload(self) -> dict:
+        return {
             "tracks": [t.path for t in self.tracks],
             "playlists": self.playlists,
             "custom_sections": self.custom_sections,
@@ -12515,12 +12569,48 @@ class DopamineSpekWindow(QMainWindow):
                 "queue_repeats": self.queue_repeat_counts,
             },
         }
+
+    def _write_state_atomic(self, payload_json: str) -> None:
+        lock = getattr(self, "_save_lock", None)
+        if lock is not None:
+            with lock:
+                try:
+                    tmp_file = DATA_FILE.with_suffix(".json.tmp")
+                    tmp_file.write_text(payload_json, encoding="utf-8")
+                    os.replace(tmp_file, DATA_FILE)
+                except Exception:
+                    pass
+        else:
+            try:
+                tmp_file = DATA_FILE.with_suffix(".json.tmp")
+                tmp_file.write_text(payload_json, encoding="utf-8")
+                os.replace(tmp_file, DATA_FILE)
+            except Exception:
+                pass
+
+    def _flush_state_async(self) -> None:
         try:
-            tmp_file = DATA_FILE.with_suffix(".json.tmp")
-            tmp_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp_file, DATA_FILE)
+            payload_json = json.dumps(self._build_state_payload(), ensure_ascii=False, indent=2)
+            threading.Thread(target=self._write_state_atomic, args=(payload_json,), daemon=True).start()
         except Exception:
             pass
+
+    def _save_state(self, sync: bool = False) -> None:
+        if sync:
+            try:
+                if hasattr(self, "_save_debounce_timer") and self._save_debounce_timer.isActive():
+                    self._save_debounce_timer.stop()
+                payload_json = json.dumps(self._build_state_payload(), ensure_ascii=False, indent=2)
+                self._write_state_atomic(payload_json)
+            except Exception:
+                pass
+            return
+        # Debounce сохранения JSON на диск (не чаще 1 раза в 2.5 сек в фоновом потоке)
+        if hasattr(self, "_save_debounce_timer"):
+            if not self._save_debounce_timer.isActive():
+                self._save_debounce_timer.start()
+        else:
+            self._flush_state_async()
 
     def _load_state(self) -> None:
         if not DATA_FILE.exists():
