@@ -15665,152 +15665,280 @@ class _MraPulseButton(QWidget):
 
 
 class _MraListenThread(QThread):
-    """Фоновый захват звука устройства (WASAPI Loopback через soundcard) или микрофона
-    и распознавание 4–5 сек буфера в памяти через shazamio.
-    Все импорты (soundcard, shazamio) строго ЛЕНИВЫЕ внутри run().
+    """Изолированный фоновый захват системного звука (WASAPI Loopback soundcard) или микрофона
+    и распознавание 6-секундного буфера (44100 Hz) через shazamio.
+    - Явная инициализация COM для Windows (CoInitialize / pythoncom).
+    - Отдельный asyncio.new_event_loop().
+    - Никаких прямых обращений к UI: все обновления только через pyqtSignal.
+    - Автоматическая вторая контрольная попытка распознавания при неудаче первой.
     """
     status = pyqtSignal(str)
     recognized = pyqtSignal(dict)
     failed = pyqtSignal(str)
 
-    def __init__(self, source_mode: str = "loopback", duration_sec: float = 4.5, parent=None) -> None:
+    def __init__(self, source_mode: str = "loopback", duration_sec: float = 6.0, parent=None) -> None:
         super().__init__(parent)
         self.source_mode = source_mode
-        self.duration_sec = max(3.5, min(6.0, float(duration_sec)))
+        self.duration_sec = max(5.0, min(8.0, float(duration_sec)))
         self._cancelled = False
 
     def cancel(self) -> None:
         self._cancelled = True
 
-    def run(self) -> None:
-        import asyncio
+    @staticmethod
+    def _init_com() -> tuple:
+        """Явная инициализация COM в фоновом потоке Windows для безопасной работы WASAPI Loopback."""
+        used_pycom = False
+        used_ctypes = False
+        if sys.platform == "win32":
+            try:
+                import pythoncom  # type: ignore
+                pythoncom.CoInitialize()
+                used_pycom = True
+            except Exception:
+                try:
+                    import ctypes
+                    hr = ctypes.windll.ole32.CoInitialize(None)
+                    if hr in (0, 1):  # S_OK or S_FALSE (already initialized)
+                        used_ctypes = True
+                except Exception:
+                    pass
+        return used_pycom, used_ctypes
+
+    @staticmethod
+    def _uninit_com(used_pycom: bool, used_ctypes: bool) -> None:
+        if sys.platform != "win32":
+            return
+        if used_pycom:
+            try:
+                import pythoncom  # type: ignore
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+        elif used_ctypes:
+            try:
+                import ctypes
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _encode_wav_bytes(samples_f32, sr: int) -> bytes:
         import io
         import wave
+        import numpy as np  # type: ignore
+        arr = np.asarray(samples_f32, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[1] >= 2:
+            # Чистое суммирование стерео -> моно без искажений
+            arr = np.mean(arr, axis=1, dtype=np.float32)
+        else:
+            arr = arr.reshape(-1)
+        # Удаляем DC-offset для чистоты отпечатка
+        if arr.size > 0:
+            arr = arr - float(np.mean(arr))
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if peak < 0.001:
+            return b""
+        # Не искажаем нормальный уровень; мягко ограничиваем только если сигнал перегружен (>0.98)
+        if peak > 0.98:
+            arr = arr * (0.95 / peak)
+        pcm = np.clip(arr * 32767.0, -32768.0, 32767.0).astype("<i2")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        return buf.getvalue()
 
+    def _capture_pcm(self, sr: int, sec: float):
+        import soundcard as sc  # type: ignore
+        num_frames = int(sr * sec)
+        if self.source_mode == "mic":
+            self.status.emit(f"Запись с микрофона ({sec:.0f} сек, {sr} Hz)...")
+            mic = sc.default_microphone()
+            if mic is None:
+                raise RuntimeError("Не найден активный микрофон.")
+            with mic.recorder(samplerate=sr, channels=1, blocksize=2048) as rec:
+                return rec.record(numframes=num_frames)
+        # Активный выход Windows по умолчанию (WASAPI Loopback)
+        spk = sc.default_speaker()
+        if spk is None:
+            raise RuntimeError("Не найдено активное устройство вывода звука Windows.")
+        spk_name = str(spk.name)
+        self.status.emit(f"Захват звука: {spk_name[:42]} ({sec:.0f} сек)...")
+        loop_mic = sc.get_microphone(id=spk_name, include_loopback=True)
+        with loop_mic.recorder(samplerate=sr, channels=2, blocksize=2048) as rec:
+            return rec.record(numframes=num_frames)
+
+    def _recognize_wav(self, wav_bytes: bytes) -> Optional[dict]:
+        import asyncio
+        from shazamio import Shazam  # type: ignore
+
+        loop = asyncio.new_event_loop()
         try:
-            import soundcard as sc  # type: ignore
-        except Exception as exc:
-            self.failed.emit(f"Модуль soundcard не установлен ({exc}). Выполните: pip install soundcard shazamio")
-            return
-        try:
-            from shazamio import Shazam  # type: ignore
-        except Exception as exc:
-            self.failed.emit(f"Модуль shazamio не установлен ({exc}). Выполните: pip install shazamio soundcard")
-            return
-
-        sr = 44100
-        num_frames = int(sr * self.duration_sec)
-        try:
-            if self.source_mode == "mic":
-                self.status.emit("Запись с микрофона (4.5 сек)...")
-                mic = sc.default_microphone()
-                if mic is None:
-                    self.failed.emit("Не найден активный микрофон.")
-                    return
-                with mic.recorder(samplerate=sr, channels=1) as rec:
-                    data = rec.record(numframes=num_frames)
-            else:
-                self.status.emit("Захват звука устройства (WASAPI Loopback, 4.5 сек)...")
-                spk = sc.default_speaker()
-                if spk is None:
-                    self.failed.emit("Не найдено устройство вывода звука.")
-                    return
-                loop_mic = sc.get_microphone(id=str(spk.name), include_loopback=True)
-                with loop_mic.recorder(samplerate=sr, channels=1) as rec:
-                    data = rec.record(numframes=num_frames)
-        except Exception as exc:
-            self.failed.emit(f"Ошибка захвата аудиопотока: {exc}")
-            return
-
-        if self._cancelled:
-            return
-
-        # Преобразуем буфер в памяти в PCM 16-bit WAV (без лишней записи на диск)
-        try:
-            import numpy as np  # type: ignore
-            arr = np.asarray(data, dtype=np.float32).reshape(-1)
-            peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-            if peak < 0.002:
-                self.failed.emit("Тишина в аудиопотоке. Включите звук (YouTube / браузер / плеер) и попробуйте снова.")
-                return
-            pcm = np.clip(arr * 32767.0, -32768.0, 32767.0).astype("<i2")
-            wav_buf = io.BytesIO()
-            with wave.open(wav_buf, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(sr)
-                wf.writeframes(pcm.tobytes())
-            wav_bytes = wav_buf.getvalue()
-        except Exception as exc:
-            self.failed.emit(f"Ошибка подготовки буфера WAV: {exc}")
-            return
-
-        if self._cancelled:
-            return
-
-        self.status.emit("Распознавание через Shazam (shazamio)...")
-        try:
-            async def _recognize():
+            asyncio.set_event_loop(loop)
+            async def _run_shz():
                 shz = Shazam()
                 return await shz.recognize(wav_bytes)
-
-            loop = asyncio.new_event_loop()
+            res = loop.run_until_complete(_run_shz())
+        finally:
             try:
-                res = loop.run_until_complete(_recognize())
-            finally:
-                loop.close()
-        except Exception as exc:
-            self.failed.emit(f"Ошибка shazamio: {exc}")
-            return
-
-        if self._cancelled:
-            return
-
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            loop.close()
         track = (res or {}).get("track") if isinstance(res, dict) else None
-        if not isinstance(track, dict) or not track.get("title"):
-            self.failed.emit("Трек не распознан. Попробуйте захватить более громкий фрагмент (припев).")
-            return
+        if isinstance(track, dict) and track.get("title"):
+            return track
+        return None
 
-        title = str(track.get("title") or "").strip()
-        artist = str(track.get("subtitle") or "").strip()
-        images = track.get("images") or {}
-        cover_url = str(images.get("coverarthq") or images.get("coverart") or "").strip()
-        album = ""
-        year = ""
-        sections = track.get("sections") or []
-        for sec in sections:
-            if isinstance(sec, dict) and sec.get("type") == "SONG":
-                for md in (sec.get("metadata") or []):
-                    if isinstance(md, dict):
-                        mtitle = str(md.get("title") or "").lower()
-                        if mtitle == "album" and not album:
-                            album = str(md.get("text") or "").strip()
-                        elif mtitle == "released" and not year:
-                            year = str(md.get("text") or "").strip()
-        genre = str(((track.get("genres") or {}).get("primary")) or "").strip()
-        self.recognized.emit({
-            "artist": artist,
-            "title": title,
-            "album": album,
-            "year": year,
-            "genre": genre,
-            "cover_url": cover_url,
-            "ts": time.strftime("%H:%M"),
-        })
+    def run(self) -> None:
+        used_pycom, used_ctypes = self._init_com()
+        sr = 44100
+        try:
+            try:
+                import soundcard  # type: ignore  # noqa: F401
+            except Exception as exc:
+                self.failed.emit(f"Модуль soundcard не установлен ({exc}). Установите: pip install soundcard shazamio")
+                return
+            try:
+                import shazamio  # type: ignore  # noqa: F401
+            except Exception as exc:
+                self.failed.emit(f"Модуль shazamio не установлен ({exc}). Установите: pip install shazamio soundcard")
+                return
+            try:
+                import numpy as np  # type: ignore
+            except Exception as exc:
+                self.failed.emit(f"Не найден numpy ({exc}).")
+                return
+
+            # Попытка 1: чистый 6-секундный буфер 44100 Hz
+            raw_data = self._capture_pcm(sr, self.duration_sec)
+            if self._cancelled:
+                return
+            wav1 = self._encode_wav_bytes(raw_data, sr)
+            if not wav1:
+                self.failed.emit("Тишина в аудиопотоке. Включите звук (YouTube / браузер / плеер) и попробуйте снова.")
+                return
+
+            self.status.emit("Распознавание (попытка 1/2)...")
+            track = None
+            try:
+                track = self._recognize_wav(wav1)
+            except Exception:
+                track = None
+
+            if self._cancelled:
+                return
+
+            # Попытка 2 (контрольная): обрезанный самый громкий/чистый 5с фрагмент или свежая 6с запись
+            if track is None:
+                self.status.emit("Контрольная попытка распознавания (2/2)...")
+                try:
+                    arr = np.asarray(raw_data, dtype=np.float32)
+                    mono_len = arr.shape[0]
+                    sub_len = min(mono_len, int(sr * 5.0))
+                    # Пробуем вторую половину/конец, где часто звучит более яркая часть трека
+                    sub_slice = arr[max(0, mono_len - sub_len):] if mono_len > sub_len else arr
+                    wav_sub = self._encode_wav_bytes(sub_slice, sr)
+                    if wav_sub:
+                        track = self._recognize_wav(wav_sub)
+                except Exception:
+                    track = None
+
+                if track is None and not self._cancelled:
+                    try:
+                        raw_data2 = self._capture_pcm(sr, self.duration_sec)
+                        if not self._cancelled:
+                            wav2 = self._encode_wav_bytes(raw_data2, sr)
+                            if wav2:
+                                track = self._recognize_wav(wav2)
+                    except Exception:
+                        track = None
+
+            if self._cancelled:
+                return
+
+            if track is None:
+                self.failed.emit("Трек не распознан после 2 попыток. Попробуйте захватить более громкий фрагмент (припев).")
+                return
+
+            title = str(track.get("title") or "").strip()
+            artist = str(track.get("subtitle") or "").strip()
+            images = track.get("images") or {}
+            cover_url = str(images.get("coverarthq") or images.get("coverart") or "").strip()
+            album = ""
+            year = ""
+            for sec in (track.get("sections") or []):
+                if isinstance(sec, dict) and sec.get("type") == "SONG":
+                    for md in (sec.get("metadata") or []):
+                        if isinstance(md, dict):
+                            mt = str(md.get("title") or "").lower()
+                            if mt == "album" and not album:
+                                album = str(md.get("text") or "").strip()
+                            elif mt == "released" and not year:
+                                year = str(md.get("text") or "").strip()
+            genre = str(((track.get("genres") or {}).get("primary")) or "").strip()
+            self.recognized.emit({
+                "artist": artist,
+                "title": title,
+                "album": album,
+                "year": year,
+                "genre": genre,
+                "cover_url": cover_url,
+                "ts": time.strftime("%d.%m %H:%M"),
+            })
+        except Exception as exc:
+            self.failed.emit(f"Ошибка захвата/распознавания звука: {exc}")
+        finally:
+            self._uninit_com(used_pycom, used_ctypes)
 
 
 class MraIdentifierPanel(QWidget):
     """Раздел «MRA / ПОИСК ЗВУКА»: стиль MRA — Music Identifier.
-    Лениво создаётся только при включении тумблера в «Настройках» (по стандарту False).
+    - Сохраняет историю в mra_history.json рядом с программой и загружает её при открытии.
+    - Все обновления UI строго через Qt-сигналы (включая загрузку обложки).
+    - ПКМ -> «Скачать через @DeezerMusicBot (320 kbps / FLAC)».
     """
+    _coverBytesReady = pyqtSignal(bytes)
+
     def __init__(self, host: "DopamineSpekWindow", parent=None) -> None:
         super().__init__(parent)
         self.host = host
         self._thread: Optional[_MraListenThread] = None
+        self._history_file: Path = get_app_dir() / "mra_history.json"
         self._history: List[dict] = []
         self._last_result: Optional[dict] = None
         self._source_mode = "loopback"
+        self._coverBytesReady.connect(self._on_cover_bytes_ready)
         self._build_ui()
+        self._load_history()
+
+    def _load_history(self) -> None:
+        try:
+            if not self._history_file.is_file():
+                return
+            data = json.loads(self._history_file.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                self._history = [x for x in data if isinstance(x, dict) and (x.get("title") or x.get("artist"))][:200]
+                self.hist_list.clear()
+                for info in self._history:
+                    item = QListWidgetItem(f"{info.get('artist', '')} — {info.get('title', '')}  ({info.get('ts', '')})")
+                    item.setData(Qt.ItemDataRole.UserRole, dict(info))
+                    self.hist_list.addItem(item)
+                if self._history:
+                    self._render_result_card(self._history[0], fetch_cover=False)
+        except Exception:
+            pass
+
+    def _save_history(self) -> None:
+        try:
+            tmp = self._history_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._history[:200], ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(tmp), str(self._history_file))
+        except Exception:
+            pass
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -15822,7 +15950,7 @@ class MraIdentifierPanel(QWidget):
         title_box.setSpacing(2)
         ttl = QLabel("MRA / ПОИСК ЗВУКА")
         ttl.setStyleSheet("font-size: 19px; font-weight: 700; color: #F8FAFC; border: none;")
-        sub = QLabel("Распознаёт музыку с устройства (YouTube, браузер, игры — WASAPI Loopback) или с микрофона.")
+        sub = QLabel("Распознаёт музыку с активного выхода Windows (WASAPI Loopback, 6 сек) или с микрофона.")
         sub.setStyleSheet("font-size: 12px; color: #94A3B8; border: none;")
         title_box.addWidget(ttl)
         title_box.addWidget(sub)
@@ -15854,7 +15982,6 @@ class MraIdentifierPanel(QWidget):
         body = QHBoxLayout()
         body.setSpacing(16)
 
-        # Левая/центральная часть: пульсирующая кнопка + карточка результата
         left_card = QFrame()
         left_card.setStyleSheet("QFrame { background: #0F172A; border: 1px solid rgba(255,255,255,0.08); border-radius: 14px; }")
         ll = QVBoxLayout(left_card)
@@ -15866,13 +15993,12 @@ class MraIdentifierPanel(QWidget):
         self.pulse_btn.clicked.connect(self._on_listen_clicked)
         ll.addWidget(self.pulse_btn, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        self.status_lbl = QLabel("Нажмите кнопку для захвата 4–5 сек аудио")
+        self.status_lbl = QLabel("Нажмите кнопку для захвата 6 сек аудио (с контрольной 2-й попыткой)")
         self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_lbl.setWordWrap(True)
         self.status_lbl.setStyleSheet("font-size: 12.5px; color: #94A3B8; border: none;")
         ll.addWidget(self.status_lbl)
 
-        # Карточка результата (с поддержкой ПКМ -> @DeezerMusicBot)
         self.res_card = QFrame()
         self.res_card.setStyleSheet("QFrame { background: #162033; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
         self.res_card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -15913,15 +16039,17 @@ class MraIdentifierPanel(QWidget):
         ll.addStretch(1)
         body.addWidget(left_card, 3)
 
-        # Правая часть: история распознанных треков (ПКМ -> @DeezerMusicBot)
         hist_card = QFrame()
         hist_card.setStyleSheet("QFrame { background: #0F172A; border: 1px solid rgba(255,255,255,0.08); border-radius: 14px; }")
         hl = QVBoxLayout(hist_card)
         hl.setContentsMargins(14, 12, 14, 12)
         hl.setSpacing(8)
-        ht = QLabel("История распознавания")
+        hrow = QHBoxLayout()
+        ht = QLabel("История распознавания (mra_history.json)")
         ht.setStyleSheet("font-size: 13px; font-weight: 700; color: #E2E8F0; border: none;")
-        hl.addWidget(ht)
+        hrow.addWidget(ht, 1)
+        hl.addLayout(hrow)
+
         self.hist_list = QListWidget()
         self.hist_list.setStyleSheet(
             "QListWidget { background: transparent; border: none; color: #E2E8F0; font-size: 12.5px; }"
@@ -15945,83 +16073,103 @@ class MraIdentifierPanel(QWidget):
         self._source_mode = mode
         self._refresh_src_btns()
 
+    def _render_result_card(self, info: dict, fetch_cover: bool = True) -> None:
+        self._last_result = dict(info)
+        self.res_card.setVisible(True)
+        self.res_title.setText(str(info.get("title") or ""))
+        self.res_artist.setText(str(info.get("artist") or ""))
+        meta_parts = [str(x) for x in (info.get("album"), info.get("year"), info.get("genre")) if x]
+        self.res_meta.setText(" · ".join(meta_parts) if meta_parts else "Найдено через Shazam")
+        if fetch_cover:
+            cov_u = str(info.get("cover_url") or "")
+            if cov_u.startswith("http"):
+                def _load_cov_bytes(url: str = cov_u) -> None:
+                    try:
+                        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                        with urllib.request.urlopen(req, timeout=6) as resp:
+                            raw = resp.read()
+                        if raw:
+                            self._coverBytesReady.emit(raw)
+                    except Exception:
+                        pass
+                threading.Thread(target=_load_cov_bytes, daemon=True).start()
+
+    def _on_cover_bytes_ready(self, data: bytes) -> None:
+        try:
+            pm = QPixmap()
+            if pm.loadFromData(data):
+                self.res_cover.setPixmap(make_square_rounded_pixmap(pm, 76, 10.0))
+        except Exception:
+            pass
+
     def _on_listen_clicked(self) -> None:
-        if self._thread is not None and self._thread.isRunning():
-            self._thread.cancel()
+        try:
+            if self._thread is not None and self._thread.isRunning():
+                self._thread.cancel()
+                self.pulse_btn.set_listening(False)
+                self.status_lbl.setText("Остановлено.")
+                return
+            self.pulse_btn.set_listening(True)
+            self.status_lbl.setText("Подготовка захвата звука (6 сек)...")
+            th = _MraListenThread(source_mode=self._source_mode, duration_sec=6.0, parent=self)
+            self._thread = th
+            th.status.connect(lambda m: self.status_lbl.setText(m))
+            th.recognized.connect(self._on_recognized)
+            th.failed.connect(self._on_failed)
+            th.finished.connect(lambda: self.pulse_btn.set_listening(False))
+            th.start()
+        except Exception as exc:
             self.pulse_btn.set_listening(False)
-            self.status_lbl.setText("Остановлено.")
-            return
-        self.pulse_btn.set_listening(True)
-        self.status_lbl.setText("Подготовка захвата звука...")
-        th = _MraListenThread(source_mode=self._source_mode, duration_sec=4.5, parent=self)
-        self._thread = th
-        th.status.connect(lambda m: self.status_lbl.setText(m))
-        th.recognized.connect(self._on_recognized)
-        th.failed.connect(self._on_failed)
-        th.finished.connect(lambda: self.pulse_btn.set_listening(False))
-        th.start()
+            self.status_lbl.setText(f"Ошибка запуска распознавания: {exc}")
 
     def _on_failed(self, err: str) -> None:
         self.pulse_btn.set_listening(False)
         self.status_lbl.setText(err)
 
     def _on_recognized(self, info: dict) -> None:
-        self.pulse_btn.set_listening(False)
-        self._last_result = dict(info)
-        self._history.insert(0, dict(info))
-        self.res_card.setVisible(True)
-        self.res_title.setText(info.get("title") or "")
-        self.res_artist.setText(info.get("artist") or "")
-        meta_parts = [x for x in (info.get("album"), info.get("year"), info.get("genre")) if x]
-        self.res_meta.setText(" · ".join(meta_parts) if meta_parts else "Найдено через Shazam")
-        self.status_lbl.setText(f"Найдено: {info.get('artist')} — {info.get('title')}")
-        item = QListWidgetItem(f"{info.get('artist')} — {info.get('title')}  ({info.get('ts', '')})")
-        item.setData(Qt.ItemDataRole.UserRole, dict(info))
-        self.hist_list.insertItem(0, item)
-
-        cov_u = str(info.get("cover_url") or "")
-        if cov_u.startswith("http"):
-            def _load_cov():
-                try:
-                    req = urllib.request.Request(cov_u, headers={"User-Agent": USER_AGENT})
-                    with urllib.request.urlopen(req, timeout=6) as resp:
-                        data = resp.read()
-                    pm = QPixmap()
-                    if pm.loadFromData(data):
-                        QTimer.singleShot(0, lambda p=pm: self.res_cover.setPixmap(make_square_rounded_pixmap(p, 76, 10.0)))
-                except Exception:
-                    pass
-            threading.Thread(target=_load_cov, daemon=True).start()
-
-        # Автоматический переход к найденному треку (локально или онлайн)
-        self._open_recognized_track(info)
+        try:
+            self.pulse_btn.set_listening(False)
+            rec = dict(info)
+            # Сохраняем в историю без дублирования подряд и сразу пишем mra_history.json
+            self._history.insert(0, rec)
+            self._history = self._history[:200]
+            self._save_history()
+            item = QListWidgetItem(f"{rec.get('artist', '')} — {rec.get('title', '')}  ({rec.get('ts', '')})")
+            item.setData(Qt.ItemDataRole.UserRole, dict(rec))
+            self.hist_list.insertItem(0, item)
+            self._render_result_card(rec, fetch_cover=True)
+            self.status_lbl.setText(f"Найдено: {rec.get('artist')} — {rec.get('title')}")
+            self._open_recognized_track(rec)
+        except Exception as exc:
+            self.status_lbl.setText(f"Ошибка обработки результата: {exc}")
 
     def _open_recognized_track(self, info: dict) -> None:
-        artist = str(info.get("artist") or "").strip()
-        title = str(info.get("title") or "").strip()
-        if not artist and not title:
-            return
-        # 1) Ищем в локальной библиотеке
-        al = artist.lower()
-        tl = title.lower()
-        local_match = None
-        for t in self.host.tracks:
-            if getattr(t, "is_online", False):
-                continue
-            if tl and tl in (t.title or "").lower() and (not al or al in (t.artist or "").lower()):
-                local_match = t
-                break
-        if local_match is not None:
+        try:
+            artist = str(info.get("artist") or "").strip()
+            title = str(info.get("title") or "").strip()
+            if not artist and not title:
+                return
+            al = artist.lower()
+            tl = title.lower()
+            local_match = None
+            for t in self.host.tracks:
+                if getattr(t, "is_online", False):
+                    continue
+                if tl and tl in (t.title or "").lower() and (not al or al in (t.artist or "").lower()):
+                    local_match = t
+                    break
+            if local_match is not None:
+                self.host._switch_view("tracks")
+                self.host._play_track(local_match, source="library")
+                return
+            q = f"{artist} {title}".strip()
+            self.host.online_mode_enabled = True
+            if hasattr(self.host, "search_input"):
+                self.host.search_input.setText(q)
             self.host._switch_view("tracks")
-            self.host._play_track(local_match, source="library")
-            return
-        # 2) Иначе открываем и ищем в онлайн-режиме
-        q = f"{artist} {title}".strip()
-        self.host.online_mode_enabled = True
-        if hasattr(self.host, "search_input"):
-            self.host.search_input.setText(q)
-        self.host._switch_view("tracks")
-        self.host._start_online_search(q, force=True)
+            self.host._start_online_search(q, force=True)
+        except Exception as exc:
+            self.status_lbl.setText(f"Ошибка перехода к треку: {exc}")
 
     def _show_mra_context_menu(self, info: dict, global_pos: QPoint) -> None:
         menu = make_dark_menu(self)
@@ -16059,7 +16207,7 @@ class MraIdentifierPanel(QWidget):
             self._open_recognized_track(info)
 
     def on_activated(self) -> None:
-        pass
+        self._load_history()
 
     def on_deactivated(self) -> None:
         self.pulse_btn.stop_timer()
@@ -19928,26 +20076,51 @@ class DopamineSpekWindow(QMainWindow):
             if was_state_playing:
                 self.player.play()
 
+    def _safe_report_error(self, context: str, exc: BaseException) -> None:
+        """Безопасный вывод нештатной ошибки в статус-бар и crash.log без вылета приложения."""
+        msg = f"{context}: {exc}"
+        try:
+            log_fp = get_app_dir() / "crash.log"
+            with open(log_fp, "a", encoding="utf-8") as lf:
+                import traceback
+                lf.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+                lf.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "online_status_bar") and hasattr(self, "_set_online_status"):
+                self._set_online_status(msg[:220], show_install=False, visible=True, is_error=True)
+            elif hasattr(self, "count_label"):
+                self.count_label.setText(f"Ошибка: {str(exc)[:64]}")
+        except Exception:
+            pass
+
     def _on_row_click(self, row: int, col: int) -> None:
-        if col == 5 and self.youtube_clips_enabled:
-            it = self.table.item(row, 5)
-            yt_url = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
-            if yt_url:
-                QDesktopServices.openUrl(QUrl(str(yt_url)))
-                return
-        # Ленивая инициализация: не запускаем тяжёлый анализ спектра SPEK, пока вкладка SPEK закрыта
-        if self.active_tab == "spek":
-            meta = self._track_for_table_row(row)
-            if meta is not None:
-                self._start_spek_analysis(meta)
+        try:
+            if col == 5 and self.youtube_clips_enabled:
+                it = self.table.item(row, 5)
+                yt_url = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+                if yt_url:
+                    QDesktopServices.openUrl(QUrl(str(yt_url)))
+                    return
+            # Ленивая инициализация: не запускаем тяжёлый анализ спектра SPEK, пока вкладка SPEK закрыта
+            if self.active_tab == "spek" and getattr(self, "spek_enabled", True):
+                meta = self._track_for_table_row(row)
+                if meta is not None:
+                    self._start_spek_analysis(meta)
+        except Exception as exc:
+            self._safe_report_error("Ошибка при клике по треку", exc)
 
     def _on_row_double_click(self, row: int, _col: int) -> None:
-        t = self._track_for_table_row(row)
-        if t is None:
-            return
-        self.current_index = next((i for i, x in enumerate(self.filtered_tracks) if x.path == t.path), row)
-        self.play_source = "library"
-        self._play_track(t, "library")
+        try:
+            t = self._track_for_table_row(row)
+            if t is None:
+                return
+            self.current_index = next((i for i, x in enumerate(self.filtered_tracks) if x.path == t.path), row)
+            self.play_source = "library"
+            self._play_track(t, "library")
+        except Exception as exc:
+            self._safe_report_error("Ошибка запуска трека", exc)
 
     def _on_track_row_reordered(self, from_path: str, to_path: str) -> None:
         cur_paths = [t.path for t in self.filtered_tracks]
@@ -20316,9 +20489,22 @@ class DopamineSpekWindow(QMainWindow):
         self._online_search_results = []
         self._online_search_in_progress = False
         self._online_search_query_last = ""
+        if getattr(self, "_online_watch_timer", None) is not None and self._online_watch_timer.isActive():
+            self._online_watch_timer.stop()
         if self._online_search_thread and self._online_search_thread.isRunning():
             try:
                 self._online_search_thread.disconnect()
+            except Exception:
+                pass
+        for _th in list(getattr(self, "_online_dl_threads", set())):
+            try:
+                if hasattr(_th, "cancel"):
+                    _th.cancel()
+            except Exception:
+                pass
+        for _th in list(getattr(self, "_online_stream_threads", set())):
+            try:
+                _th.disconnect()
             except Exception:
                 pass
         if hasattr(self, "search_input") and self.search_input.text().strip():
@@ -20625,6 +20811,12 @@ class DopamineSpekWindow(QMainWindow):
         return self._album_peers_idx.get(ak, [meta.path])
 
     def _play_track(self, meta: TrackMeta, source: str = "library", resume_override_sec: Optional[int] = None) -> None:
+        try:
+            self._play_track_inner(meta, source=source, resume_override_sec=resume_override_sec)
+        except Exception as exc:
+            self._safe_report_error("Не удалось воспроизвести трек", exc)
+
+    def _play_track_inner(self, meta: TrackMeta, source: str = "library", resume_override_sec: Optional[int] = None) -> None:
         # 1) СНАЧАЛА ЗАПУСК ЗВУКА — до отрисовки обложек, меню, карусели и записи прогресса на диск
         prev_path = self.current_playing_path
         prev_pos = int(self.player.position() or 0) if (prev_path and prev_path != meta.path) else 0
@@ -20723,9 +20915,16 @@ class DopamineSpekWindow(QMainWindow):
         self._pending_seek_ms = None
         if resume_override_sec is not None and resume_override_sec >= 2:
             self._pending_seek_ms = int(resume_override_sec * 1000)
-        self.directcut_panel.stop_preview()
-        if hasattr(self, "ab_test_panel"):
-            self.ab_test_panel.on_deactivated()
+        if getattr(self, "directcut_panel", None) is not None:
+            try:
+                self.directcut_panel.stop_preview()
+            except Exception:
+                pass
+        if getattr(self, "ab_test_panel", None) is not None:
+            try:
+                self.ab_test_panel.on_deactivated()
+            except Exception:
+                pass
         self.repeat_step = 0
         if source == "queue":
             self.playing_repeat_step = 1
@@ -20906,6 +21105,13 @@ class DopamineSpekWindow(QMainWindow):
         self._refresh_table()
         if checked:
             self._schedule_youtube_scan(self.filtered_tracks[:30])
+        else:
+            if getattr(self, "_yt_thread", None) is not None and self._yt_thread.isRunning():
+                try:
+                    self._yt_thread.disconnect()
+                except Exception:
+                    pass
+                self._yt_thread = None
 
     def _schedule_youtube_scan(self, metas: List[TrackMeta]) -> None:
         if not self.youtube_clips_enabled:
@@ -21695,10 +21901,34 @@ class DopamineSpekWindow(QMainWindow):
             self.deezer_tg_enabled = bool(self.deezer_tg_checkbox.isChecked())
             if self.deezer_tg_enabled and not prev_tg:
                 self._ensure_deezer_tg_panel().on_activated()
+            elif not self.deezer_tg_enabled and getattr(self, "deezer_tg_panel", None) is not None:
+                self.deezer_tg_panel.shutdown()
         if hasattr(self, "ab_test_checkbox"):
             self.ab_test_enabled = bool(self.ab_test_checkbox.isChecked())
+            if not self.ab_test_enabled and getattr(self, "ab_test_panel", None) is not None:
+                self.ab_test_panel.shutdown()
         if hasattr(self, "mra_checkbox"):
             self.mra_enabled = bool(self.mra_checkbox.isChecked())
+            if not self.mra_enabled and getattr(self, "mra_panel", None) is not None:
+                self.mra_panel.shutdown()
+        if not getattr(self, "auto_lyrics_enabled", False) and getattr(self, "lyrics_panel", None) is not None:
+            try:
+                if hasattr(self.lyrics_panel, "_fps_timer") and self.lyrics_panel._fps_timer.isActive():
+                    self.lyrics_panel._fps_timer.stop()
+            except Exception:
+                pass
+        if not getattr(self, "directcut_enabled", True) and getattr(self, "directcut_panel", None) is not None:
+            try:
+                self.directcut_panel.stop_preview()
+            except Exception:
+                pass
+        if not getattr(self, "youtube_clips_enabled", False) and getattr(self, "_yt_thread", None) is not None:
+            try:
+                if self._yt_thread.isRunning():
+                    self._yt_thread.disconnect()
+            except Exception:
+                pass
+            self._yt_thread = None
         if hasattr(self, "lyrics_lang_combo"):
             self.lyrics_target_lang = str(self.lyrics_lang_combo.currentData() or "ru")
         if hasattr(self, "thr_mode_combo"):
@@ -21712,7 +21942,7 @@ class DopamineSpekWindow(QMainWindow):
         self._apply_output_volume()
         self._update_current_yt_button()
         self._rebuild_nav()
-        if (self.active_tab == "spek" and not self.spek_enabled) or (self.active_tab == "directcut" and not self.directcut_enabled) or (self.active_tab == "abtest" and not self.ab_test_enabled):
+        if (self.active_tab == "spek" and not self.spek_enabled) or (self.active_tab == "directcut" and not self.directcut_enabled) or (self.active_tab == "abtest" and not self.ab_test_enabled) or (self.active_tab == "deezertg" and not getattr(self, "deezer_tg_enabled", False)) or (self.active_tab == "mra" and not getattr(self, "mra_enabled", False)):
             self._switch_view("tracks")
         self._refresh_table()
         if self.youtube_clips_enabled:
@@ -24734,7 +24964,50 @@ class DopamineSpekWindow(QMainWindow):
             pass
 
 
+def _install_global_excepthook(win_ref_holder: list) -> None:
+    """Глобальный перехватчик необработанных исключений: логирует в crash.log и показывает ошибку в интерфейсе вместо закрытия."""
+    import traceback
+
+    def _log_exc(prefix: str, exc_type, exc_value, exc_tb) -> str:
+        msg = f"{exc_type.__name__}: {exc_value}"
+        try:
+            log_fp = get_app_dir() / "crash.log"
+            with open(log_fp, "a", encoding="utf-8") as lf:
+                lf.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {prefix}: {msg}\n")
+                lf.write("".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+        except Exception:
+            pass
+        return msg
+
+    def _sys_hook(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        msg = _log_exc("UNHANDLED_MAIN", exc_type, exc_value, exc_tb)
+        w = win_ref_holder[0] if win_ref_holder else None
+        if w is not None:
+            try:
+                QTimer.singleShot(0, lambda m=msg, _w=w: _w._safe_report_error("Перехвачена ошибка", RuntimeError(m)))
+            except Exception:
+                pass
+
+    def _thr_hook(args) -> None:
+        msg = _log_exc(f"UNHANDLED_THREAD({getattr(args.thread, 'name', 'bg')})", args.exc_type, args.exc_value, args.exc_traceback)
+        w = win_ref_holder[0] if win_ref_holder else None
+        if w is not None:
+            try:
+                QTimer.singleShot(0, lambda m=msg, _w=w: _w._safe_report_error("Ошибка фонового потока", RuntimeError(m)))
+            except Exception:
+                pass
+
+    sys.excepthook = _sys_hook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thr_hook
+
+
 def main() -> None:
+    _win_holder: list = []
+    _install_global_excepthook(_win_holder)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(
@@ -24762,6 +25035,7 @@ def main() -> None:
     server.listen(srv_name)
 
     win = DopamineSpekWindow()
+    _win_holder.append(win)
     win._single_instance_server = server
 
     def _on_second_instance() -> None:
