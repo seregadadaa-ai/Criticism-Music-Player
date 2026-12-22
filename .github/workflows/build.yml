@@ -23,6 +23,31 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Скачать libmpv-2.dll (x64) для звукового движка mpv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "mpv_bin" | Out-Null
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "DopamineSpekPlayer-CI" }
+            $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" -and $_.name -notmatch "v3" } | Select-Object -First 1
+            if (-not $asset) {
+              $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" } | Select-Object -First 1
+            }
+            if ($asset) {
+              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mpv_bin/mpv-dev.7z"
+              7z e "mpv_bin/mpv-dev.7z" "libmpv-2.dll" -o"mpv_bin" -y | Out-Null
+            }
+          } catch {
+            Write-Warning "libmpv-2.dll download fallback warning: $_"
+          }
+          if (Test-Path "mpv_bin/libmpv-2.dll") {
+            Copy-Item "mpv_bin/libmpv-2.dll" -Destination "." -Force
+            Write-Host "libmpv-2.dll готов к упаковке!"
+          } else {
+            Write-Warning "libmpv-2.dll не найден — плеер автоматически использует встроенный QMediaPlayer fallback."
+          }
+
       - name: Собрать портативный плеер (без установщика)
         run: |
           pyinstaller --noconfirm --clean --windowed --onedir `
@@ -48,7 +73,16 @@ jobs:
             --collect-all=shazamio `
             --hidden-import=soundcard `
             --collect-all=soundcard `
+            --hidden-import=mpv `
+            --collect-all=mpv `
             main.py
+
+      - name: Скопировать libmpv-2.dll рядом с exe
+        shell: pwsh
+        run: |
+          if (Test-Path "mpv_bin/libmpv-2.dll") {
+            Copy-Item "mpv_bin/libmpv-2.dll" -Destination "dist/DopamineSpekPlayer/libmpv-2.dll" -Force
+          }
 
       - name: Упаковать в ZIP-архив
         shell: pwsh
