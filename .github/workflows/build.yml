@@ -28,30 +28,36 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path "mpv_bin" | Out-Null
-          try {
-            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "DopamineSpekPlayer-CI" }
-            $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" -and $_.name -notmatch "v3" } | Select-Object -First 1
-            if (-not $asset) {
-              $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" } | Select-Object -First 1
-            }
-            if ($asset) {
-              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mpv_bin/mpv-dev.7z"
-              7z e "mpv_bin/mpv-dev.7z" "libmpv-2.dll" -o"mpv_bin" -y | Out-Null
-            }
-          } catch {
-            Write-Warning "libmpv-2.dll download fallback warning: $_"
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "DopamineSpekPlayer-CI" }
+          $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" -and $_.name -notmatch "v3" } | Select-Object -First 1
+          if (-not $asset) {
+            $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" } | Select-Object -First 1
           }
-          if (Test-Path "mpv_bin/libmpv-2.dll") {
-            Copy-Item "mpv_bin/libmpv-2.dll" -Destination "." -Force
-            Write-Host "libmpv-2.dll готов к упаковке!"
-          } else {
-            Write-Warning "libmpv-2.dll не найден — плеер автоматически использует встроенный QMediaPlayer fallback."
+          if (-not $asset) {
+            Write-Error "Не найден архив mpv-dev-x86_64-*.7z в последнем релизе shinchiro/mpv-winbuild-cmake."
+            exit 1
           }
+          Write-Host "Скачиваю $($asset.name)..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mpv_bin/mpv-dev.7z"
+          7z e "mpv_bin/mpv-dev.7z" -r "libmpv-2.dll" -o"mpv_bin" -y | Out-Null
+          $dll = Get-ChildItem -Path "mpv_bin" -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $dll) {
+            Write-Error "libmpv-2.dll не найден внутри скачанного архива $($asset.name)."
+            exit 1
+          }
+          Copy-Item $dll.FullName -Destination "libmpv-2.dll" -Force
+          if (-not (Test-Path "libmpv-2.dll")) {
+            Write-Error "Проверка не пройдена: libmpv-2.dll отсутствует в корне репозитория перед сборкой."
+            exit 1
+          }
+          $sz = (Get-Item "libmpv-2.dll").Length
+          Write-Host "libmpv-2.dll успешно проверен ($sz байт) и готов к упаковке!"
 
       - name: Собрать портативный плеер (без установщика)
         run: |
           pyinstaller --noconfirm --clean --windowed --onedir `
             --name DopamineSpekPlayer `
+            --add-binary "libmpv-2.dll;." `
             --collect-binaries imageio_ffmpeg `
             --collect-data imageio_ffmpeg `
             --collect-all yt_dlp `
@@ -80,9 +86,11 @@ jobs:
       - name: Скопировать libmpv-2.dll рядом с exe
         shell: pwsh
         run: |
-          if (Test-Path "mpv_bin/libmpv-2.dll") {
-            Copy-Item "mpv_bin/libmpv-2.dll" -Destination "dist/DopamineSpekPlayer/libmpv-2.dll" -Force
+          if (-not (Test-Path "libmpv-2.dll")) {
+            Write-Error "libmpv-2.dll отсутствует!"
+            exit 1
           }
+          Copy-Item "libmpv-2.dll" -Destination "dist/DopamineSpekPlayer/libmpv-2.dll" -Force
 
       - name: Упаковать в ZIP-архив
         shell: pwsh
