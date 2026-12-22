@@ -135,30 +135,13 @@ try:
 except ImportError:
     imageio_ffmpeg = None
 
-# Явные опциональные импорты верхнего уровня для гарантированного включения PyInstaller в портативный .exe
+# Ленивая инициализация (0% нагрузки при старте):
+# telethon, qrcode, PIL, yt_dlp, shazamio, soundcard НЕ импортируются на верхнем уровне
+# и загружаются строго при включении соответствующего раздела в «Настройках».
 _TELETHON_IMPORT_ERR = ""
-try:
-    import telethon  # type: ignore  # noqa: F401
-    from telethon import TelegramClient as _TG_CLIENT_REF  # type: ignore  # noqa: F401
-    import telethon.tl.functions.auth  # type: ignore  # noqa: F401
-    import telethon.errors  # type: ignore  # noqa: F401
-    import telethon.crypto  # type: ignore  # noqa: F401
-    import telethon.network  # type: ignore  # noqa: F401
-    import telethon.sessions  # type: ignore  # noqa: F401
-    _TELETHON_OK = True
-except Exception as _tg_exc:
-    _TELETHON_OK = False
-    _TELETHON_IMPORT_ERR = str(_tg_exc)
-
-try:
-    import qrcode  # type: ignore  # noqa: F401
-except Exception:
-    qrcode = None
-
-try:
-    from PIL import Image as _PIL_IMAGE_REF  # type: ignore  # noqa: F401
-except Exception:
-    _PIL_IMAGE_REF = None
+_TELETHON_OK = False
+qrcode = None
+_PIL_IMAGE_REF = None
 
 
 SUPPORTED_EXTS = {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".opus", ".wma", ".amr", ".3gp"}
@@ -2335,38 +2318,51 @@ class LyricsOverlayWidget(QFrame):
             24 if self._compact else 36,
             18 if self._compact else 18,
         )
-        outer.setSpacing(28 if self._compact else 0)
+        outer.setSpacing(28 if self._compact else 44)
 
-        # ---- Левая колонка: ТОЛЬКО в мини-плеере (в основном окне управление уже в нижней панели!) ----
+        # ---- Левая колонка: крупная обложка, название/артист/мета, прогресс и компактная капсула управления ----
         self.left_col = QWidget(self)
         self.left_col.setStyleSheet("background: transparent; border: none;")
-        cov_sz = 232 if self._compact else 280
-        self.left_col.setFixedWidth(cov_sz + 32)
+        cov_sz = 232 if self._compact else 326
+        self.left_col.setFixedWidth(cov_sz + 48)
         ll = QVBoxLayout(self.left_col)
-        ll.setContentsMargins(12, 0, 12, 0)
-        ll.setSpacing(12)
+        ll.setContentsMargins(16, 12, 16, 12)
+        ll.setSpacing(10)
         ll.addStretch(1)
 
         self.cov_lbl = QLabel(self.left_col)
         self.cov_lbl.setFixedSize(cov_sz, cov_sz)
         self.cov_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cov_lbl.setStyleSheet("background: rgba(15,23,42,0.55); border-radius: 16px; border: none;")
+        self.cov_lbl.setStyleSheet("background: rgba(15,23,42,0.55); border-radius: 16px; border: 1px solid rgba(255,255,255,0.10);")
         ll.addWidget(self.cov_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        ll.addSpacing(4)
+        ll.addSpacing(8)
         self.title_lbl = QLabel("Выберите трек", self.left_col)
         self.title_lbl.setWordWrap(False)
+        self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.title_lbl.setStyleSheet(
             f"color: #FFFFFF; font-size: {'17px' if self._compact else '20px'}; font-weight: 700; background: transparent; border: none;"
         )
         self.sub_lbl = QLabel("", self.left_col)
         self.sub_lbl.setWordWrap(False)
+        self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.sub_lbl.setStyleSheet(
-            f"color: rgba(255,255,255,0.68); font-size: {'12.5px' if self._compact else '13.5px'}; font-weight: 500; background: transparent; border: none;"
+            f"color: #FB7185; font-size: {'12.5px' if self._compact else '13.5px'}; font-weight: 600; background: transparent; border: none;"
+        )
+        self.meta_detail_lbl = QLabel("", self.left_col)
+        self.meta_detail_lbl.setWordWrap(False)
+        self.meta_detail_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.meta_detail_lbl.setStyleSheet(
+            "color: rgba(255,255,255,0.52); font-size: 11px; font-weight: 500; background: transparent; border: none;"
         )
         ll.addWidget(self.title_lbl)
         ll.addWidget(self.sub_lbl)
+        if not self._compact:
+            ll.addWidget(self.meta_detail_lbl)
+        else:
+            self.meta_detail_lbl.hide()
 
+        ll.addSpacing(6)
         self.seek_bar = _AppleMiniProgressBar()
         self.seek_bar.seekRequested.connect(self._on_seek)
         ll.addWidget(self.seek_bar)
@@ -2374,31 +2370,51 @@ class LyricsOverlayWidget(QFrame):
         t_row = QHBoxLayout()
         t_row.setContentsMargins(0, 0, 0, 0)
         self.elapsed_lbl = QLabel("0:00", self.left_col)
-        self.elapsed_lbl.setStyleSheet("color: rgba(255,255,255,0.60); font-family: Consolas, monospace; font-size: 11px; background: transparent; border: none;")
+        self.elapsed_lbl.setStyleSheet("color: rgba(255,255,255,0.62); font-family: Consolas, monospace; font-size: 11px; background: transparent; border: none;")
         self.total_lbl = QLabel("0:00", self.left_col)
-        self.total_lbl.setStyleSheet("color: rgba(255,255,255,0.60); font-family: Consolas, monospace; font-size: 11px; background: transparent; border: none;")
+        self.total_lbl.setStyleSheet("color: rgba(255,255,255,0.62); font-family: Consolas, monospace; font-size: 11px; background: transparent; border: none;")
         t_row.addWidget(self.elapsed_lbl)
         t_row.addStretch(1)
         t_row.addWidget(self.total_lbl)
         ll.addLayout(t_row)
 
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(18)
+        ll.addSpacing(4)
+        # Компактная капсула управления воспроизведением (сохраняет существующие иконки плеера)
+        ctrl_pill = QFrame(self.left_col)
+        ctrl_pill.setObjectName("LyricsTransportPill")
+        ctrl_pill.setStyleSheet(
+            "#LyricsTransportPill { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); border-radius: 23px; }"
+        )
+        ctrl_pill.setFixedHeight(46)
+        ctrl_row = QHBoxLayout(ctrl_pill)
+        ctrl_row.setContentsMargins(14, 4, 14, 4)
+        ctrl_row.setSpacing(10)
         ctrl_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.prev_btn = TransportIconButton("prev", 32, parent=self.left_col)
-        self.play_btn = TransportIconButton("play", 44, parent=self.left_col)
-        self.next_btn = TransportIconButton("next", 32, parent=self.left_col)
+        self.prev_btn = TransportIconButton("prev", 30, parent=ctrl_pill)
+        self.play_btn = TransportIconButton("play", 38, parent=ctrl_pill)
+        self.next_btn = TransportIconButton("next", 30, parent=ctrl_pill)
         self.prev_btn.clicked.connect(host._prev_track)
         self.play_btn.clicked.connect(host._toggle_play)
         self.next_btn.clicked.connect(lambda: host._next_track(False))
         ctrl_row.addWidget(self.prev_btn)
         ctrl_row.addWidget(self.play_btn)
         ctrl_row.addWidget(self.next_btn)
-        ll.addLayout(ctrl_row)
+        if not self._compact:
+            self.lyr_repeat_btn = TransportIconButton("repeat", 26, parent=ctrl_pill)
+            self.lyr_repeat_btn.setToolTip("Повтор")
+            self.lyr_repeat_btn.clicked.connect(lambda: hasattr(host, "_cycle_repeat") and host._cycle_repeat())
+            self.lyr_shuffle_btn = TransportIconButton("shuffle", 26, parent=ctrl_pill)
+            self.lyr_shuffle_btn.setToolTip("Перемешать")
+            self.lyr_shuffle_btn.clicked.connect(lambda: hasattr(host, "_toggle_shuffle") and host._toggle_shuffle())
+            self.lyr_vol_btn = TransportIconButton("volume", 26, parent=ctrl_pill)
+            self.lyr_vol_btn.setToolTip("Mute / Unmute")
+            self.lyr_vol_btn.clicked.connect(lambda: hasattr(host, "_toggle_mute") and host._toggle_mute())
+            ctrl_row.addWidget(self.lyr_repeat_btn)
+            ctrl_row.addWidget(self.lyr_shuffle_btn)
+            ctrl_row.addWidget(self.lyr_vol_btn)
+        ll.addWidget(ctrl_pill, 0, Qt.AlignmentFlag.AlignHCenter)
         ll.addStretch(1)
         outer.addWidget(self.left_col, 0)
-        if not self._compact:
-            self.left_col.hide()
 
         # ---- Колонка текста: панель режимов, ручной сдвиг -0.5с/+0.5с, синхронизированные строки ----
         right_col = QWidget(self)
@@ -2756,13 +2772,26 @@ class LyricsOverlayWidget(QFrame):
         if p != self._last_track_path:
             self.reset_for_new_track(p)
         meta = h._get_track_by_path(p) if hasattr(h, "_get_track_by_path") else next((t for t in h.tracks if t.path == p), None)
-        if self._compact:
-            raw_t = meta.title if meta else (getattr(h, "_raw_now_title", h.now_title.text()) or "Выберите трек")
-            raw_s = (f"{meta.artist} — {meta.album}" if (meta and meta.album) else meta.artist) if meta else (getattr(h, "_raw_now_artist", h.now_artist.text()) or "")
-            self.title_lbl.setText(QFontMetrics(self.title_lbl.font()).elidedText(raw_t, Qt.TextElideMode.ElideRight, max(120, self.title_lbl.width())))
-            self.sub_lbl.setText(QFontMetrics(self.sub_lbl.font()).elidedText(raw_s, Qt.TextElideMode.ElideRight, max(120, self.sub_lbl.width())))
-            playing = h.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-            self.play_btn.set_kind("pause" if playing else "play")
+        raw_t = meta.title if meta else (getattr(h, "_raw_now_title", h.now_title.text()) or "Выберите трек")
+        raw_art = meta.artist if meta else (getattr(h, "_raw_now_artist", h.now_artist.text()) or "")
+        raw_alb = (meta.album if meta else "") or ""
+        self.title_lbl.setText(QFontMetrics(self.title_lbl.font()).elidedText(raw_t, Qt.TextElideMode.ElideRight, max(180, self.title_lbl.width() or 300)))
+        self.sub_lbl.setText(QFontMetrics(self.sub_lbl.font()).elidedText(raw_art if not self._compact else (f"{raw_art} — {raw_alb}" if raw_alb else raw_art), Qt.TextElideMode.ElideRight, max(180, self.sub_lbl.width() or 300)))
+        if hasattr(self, "meta_detail_lbl") and not self._compact:
+            parts = []
+            if raw_alb:
+                parts.append(raw_alb)
+            if meta:
+                if getattr(meta, "year", ""):
+                    parts.append(str(meta.year))
+                if getattr(meta, "fmt", ""):
+                    fmt_s = str(meta.fmt).upper()
+                    if getattr(meta, "bitrate_kbps", 0):
+                        fmt_s = f"{fmt_s} · {meta.bitrate_kbps} kbps"
+                    parts.append(fmt_s)
+            self.meta_detail_lbl.setText(" · ".join(parts) if parts else "")
+        playing = h.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        self.play_btn.set_kind("pause" if playing else "play")
         self._update_backdrop(p, meta)
         self._sync_mode_buttons()
         self._sync_offset_label()
@@ -2910,7 +2939,7 @@ class LyricsOverlayWidget(QFrame):
                 dur_ms = int(meta.duration_sec * 1000)
         self._last_synced_pos_ms = pos_ms
         self._last_synced_dur_ms = dur_ms
-        if self._compact and dur_ms > 0:
+        if dur_ms > 0:
             self.seek_bar.setValue(int(min(1000, max(0, pos_ms * 1000 / dur_ms))))
             self.elapsed_lbl.setText(format_time_sec(pos_ms / 1000.0))
             self.total_lbl.setText(format_time_sec(dur_ms / 1000.0))
@@ -6824,6 +6853,10 @@ def _render_qr_pixmap(data: str, target_px: int = 232) -> Optional[QPixmap]:
     quiet = 4
     try:
         import qrcode  # type: ignore
+        global qrcode
+        if qrcode is None:
+            import qrcode as _qr_mod  # type: ignore
+            qrcode = _qr_mod
         qr = qrcode.QRCode(
             version=None,
             error_correction=qrcode.constants.ERROR_CORRECT_L,
@@ -15552,6 +15585,491 @@ class StatsPanel(QWidget):
             pm.save(out_path, "PNG")
 
 
+
+class _MraPulseButton(QWidget):
+    """Центральная кнопка MRA Identifier с живой 60 FPS пульсирующей волной во время прослушивания."""
+    clicked = pyqtSignal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(210, 210)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._listening = False
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)  # ~60 FPS
+        self._timer.timeout.connect(self._tick)
+
+    def set_listening(self, listening: bool) -> None:
+        self._listening = bool(listening)
+        if self._listening:
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+            self._phase = 0.0
+        self.update()
+
+    def stop_timer(self) -> None:
+        if self._timer.isActive():
+            self._timer.stop()
+
+    def _tick(self) -> None:
+        self._phase = (self._phase + 0.032) % 1.0
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+
+        # Пульсирующие кольца (60 FPS) при активном захвате звука
+        if self._listening:
+            for k in range(3):
+                t = (self._phase + k * 0.333) % 1.0
+                rad = 56.0 + t * 48.0
+                alpha = int(max(0.0, (1.0 - t) * 145.0))
+                p.setPen(QPen(QColor(34, 211, 238, alpha), 2.5))
+                p.setBrush(QColor(34, 211, 238, int(alpha * 0.22)))
+                p.drawEllipse(QPointF(cx, cy), rad, rad)
+        else:
+            p.setPen(QPen(QColor(255, 255, 255, 26), 1.5))
+            p.setBrush(QColor(30, 41, 59, 90))
+            p.drawEllipse(QPointF(cx, cy), 72.0, 72.0)
+
+        # Основной диск кнопки
+        grad = QLinearGradient(cx - 56, cy - 56, cx + 56, cy + 56)
+        if self._listening:
+            grad.setColorAt(0.0, QColor("#06B6D4"))
+            grad.setColorAt(1.0, QColor("#2563EB"))
+        else:
+            grad.setColorAt(0.0, QColor("#1D4ED8"))
+            grad.setColorAt(1.0, QColor("#0EA5E9"))
+        p.setPen(QPen(QColor(255, 255, 255, 55), 1.5))
+        p.setBrush(grad)
+        p.drawEllipse(QPointF(cx, cy), 56.0, 56.0)
+
+        p.setPen(QColor("#FFFFFF"))
+        p.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
+        p.drawText(QRectF(cx - 50, cy - 20, 100, 22), Qt.AlignmentFlag.AlignCenter, "СЛУШАЮ..." if self._listening else "УЗНАТЬ ТРЕК")
+        p.setPen(QColor(255, 255, 255, 195))
+        p.setFont(QFont("Segoe UI", 8))
+        p.drawText(QRectF(cx - 50, cy + 4, 100, 16), Qt.AlignmentFlag.AlignCenter, "4–5 сек" if self._listening else "MRA • Shazam")
+        p.end()
+
+
+class _MraListenThread(QThread):
+    """Фоновый захват звука устройства (WASAPI Loopback через soundcard) или микрофона
+    и распознавание 4–5 сек буфера в памяти через shazamio.
+    Все импорты (soundcard, shazamio) строго ЛЕНИВЫЕ внутри run().
+    """
+    status = pyqtSignal(str)
+    recognized = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, source_mode: str = "loopback", duration_sec: float = 4.5, parent=None) -> None:
+        super().__init__(parent)
+        self.source_mode = source_mode
+        self.duration_sec = max(3.5, min(6.0, float(duration_sec)))
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        import asyncio
+        import io
+        import wave
+
+        try:
+            import soundcard as sc  # type: ignore
+        except Exception as exc:
+            self.failed.emit(f"Модуль soundcard не установлен ({exc}). Выполните: pip install soundcard shazamio")
+            return
+        try:
+            from shazamio import Shazam  # type: ignore
+        except Exception as exc:
+            self.failed.emit(f"Модуль shazamio не установлен ({exc}). Выполните: pip install shazamio soundcard")
+            return
+
+        sr = 44100
+        num_frames = int(sr * self.duration_sec)
+        try:
+            if self.source_mode == "mic":
+                self.status.emit("Запись с микрофона (4.5 сек)...")
+                mic = sc.default_microphone()
+                if mic is None:
+                    self.failed.emit("Не найден активный микрофон.")
+                    return
+                with mic.recorder(samplerate=sr, channels=1) as rec:
+                    data = rec.record(numframes=num_frames)
+            else:
+                self.status.emit("Захват звука устройства (WASAPI Loopback, 4.5 сек)...")
+                spk = sc.default_speaker()
+                if spk is None:
+                    self.failed.emit("Не найдено устройство вывода звука.")
+                    return
+                loop_mic = sc.get_microphone(id=str(spk.name), include_loopback=True)
+                with loop_mic.recorder(samplerate=sr, channels=1) as rec:
+                    data = rec.record(numframes=num_frames)
+        except Exception as exc:
+            self.failed.emit(f"Ошибка захвата аудиопотока: {exc}")
+            return
+
+        if self._cancelled:
+            return
+
+        # Преобразуем буфер в памяти в PCM 16-bit WAV (без лишней записи на диск)
+        try:
+            import numpy as np  # type: ignore
+            arr = np.asarray(data, dtype=np.float32).reshape(-1)
+            peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+            if peak < 0.002:
+                self.failed.emit("Тишина в аудиопотоке. Включите звук (YouTube / браузер / плеер) и попробуйте снова.")
+                return
+            pcm = np.clip(arr * 32767.0, -32768.0, 32767.0).astype("<i2")
+            wav_buf = io.BytesIO()
+            with wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+            wav_bytes = wav_buf.getvalue()
+        except Exception as exc:
+            self.failed.emit(f"Ошибка подготовки буфера WAV: {exc}")
+            return
+
+        if self._cancelled:
+            return
+
+        self.status.emit("Распознавание через Shazam (shazamio)...")
+        try:
+            async def _recognize():
+                shz = Shazam()
+                return await shz.recognize(wav_bytes)
+
+            loop = asyncio.new_event_loop()
+            try:
+                res = loop.run_until_complete(_recognize())
+            finally:
+                loop.close()
+        except Exception as exc:
+            self.failed.emit(f"Ошибка shazamio: {exc}")
+            return
+
+        if self._cancelled:
+            return
+
+        track = (res or {}).get("track") if isinstance(res, dict) else None
+        if not isinstance(track, dict) or not track.get("title"):
+            self.failed.emit("Трек не распознан. Попробуйте захватить более громкий фрагмент (припев).")
+            return
+
+        title = str(track.get("title") or "").strip()
+        artist = str(track.get("subtitle") or "").strip()
+        images = track.get("images") or {}
+        cover_url = str(images.get("coverarthq") or images.get("coverart") or "").strip()
+        album = ""
+        year = ""
+        sections = track.get("sections") or []
+        for sec in sections:
+            if isinstance(sec, dict) and sec.get("type") == "SONG":
+                for md in (sec.get("metadata") or []):
+                    if isinstance(md, dict):
+                        mtitle = str(md.get("title") or "").lower()
+                        if mtitle == "album" and not album:
+                            album = str(md.get("text") or "").strip()
+                        elif mtitle == "released" and not year:
+                            year = str(md.get("text") or "").strip()
+        genre = str(((track.get("genres") or {}).get("primary")) or "").strip()
+        self.recognized.emit({
+            "artist": artist,
+            "title": title,
+            "album": album,
+            "year": year,
+            "genre": genre,
+            "cover_url": cover_url,
+            "ts": time.strftime("%H:%M"),
+        })
+
+
+class MraIdentifierPanel(QWidget):
+    """Раздел «MRA / ПОИСК ЗВУКА»: стиль MRA — Music Identifier.
+    Лениво создаётся только при включении тумблера в «Настройках» (по стандарту False).
+    """
+    def __init__(self, host: "DopamineSpekWindow", parent=None) -> None:
+        super().__init__(parent)
+        self.host = host
+        self._thread: Optional[_MraListenThread] = None
+        self._history: List[dict] = []
+        self._last_result: Optional[dict] = None
+        self._source_mode = "loopback"
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(14)
+
+        hdr = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        ttl = QLabel("MRA / ПОИСК ЗВУКА")
+        ttl.setStyleSheet("font-size: 19px; font-weight: 700; color: #F8FAFC; border: none;")
+        sub = QLabel("Распознаёт музыку с устройства (YouTube, браузер, игры — WASAPI Loopback) или с микрофона.")
+        sub.setStyleSheet("font-size: 12px; color: #94A3B8; border: none;")
+        title_box.addWidget(ttl)
+        title_box.addWidget(sub)
+        hdr.addLayout(title_box, 1)
+
+        src_css_on = (
+            "QPushButton { background: rgba(14,165,233,0.20); color: #7DD3FC; border: 1px solid rgba(56,189,248,0.45); "
+            "border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
+        )
+        src_css_off = (
+            "QPushButton { background: #162033; color: #94A3B8; border: 1px solid rgba(255,255,255,0.08); "
+            "border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { color: #F1F5F9; background: #1E293B; }"
+        )
+        self._src_css_on = src_css_on
+        self._src_css_off = src_css_off
+
+        self.src_loop_btn = QPushButton("Звук устройства")
+        self.src_loop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.src_loop_btn.clicked.connect(lambda: self._set_source("loopback"))
+        self.src_mic_btn = QPushButton("Микрофон")
+        self.src_mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.src_mic_btn.clicked.connect(lambda: self._set_source("mic"))
+        hdr.addWidget(self.src_loop_btn)
+        hdr.addWidget(self.src_mic_btn)
+        root.addLayout(hdr)
+        self._refresh_src_btns()
+
+        body = QHBoxLayout()
+        body.setSpacing(16)
+
+        # Левая/центральная часть: пульсирующая кнопка + карточка результата
+        left_card = QFrame()
+        left_card.setStyleSheet("QFrame { background: #0F172A; border: 1px solid rgba(255,255,255,0.08); border-radius: 14px; }")
+        ll = QVBoxLayout(left_card)
+        ll.setContentsMargins(18, 18, 18, 18)
+        ll.setSpacing(12)
+        ll.addStretch(1)
+
+        self.pulse_btn = _MraPulseButton(left_card)
+        self.pulse_btn.clicked.connect(self._on_listen_clicked)
+        ll.addWidget(self.pulse_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.status_lbl = QLabel("Нажмите кнопку для захвата 4–5 сек аудио")
+        self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet("font-size: 12.5px; color: #94A3B8; border: none;")
+        ll.addWidget(self.status_lbl)
+
+        # Карточка результата (с поддержкой ПКМ -> @DeezerMusicBot)
+        self.res_card = QFrame()
+        self.res_card.setStyleSheet("QFrame { background: #162033; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }")
+        self.res_card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.res_card.customContextMenuRequested.connect(self._on_res_context_menu)
+        self.res_card.setVisible(False)
+        rl = QHBoxLayout(self.res_card)
+        rl.setContentsMargins(12, 12, 12, 12)
+        rl.setSpacing(12)
+
+        self.res_cover = QLabel()
+        self.res_cover.setFixedSize(76, 76)
+        self.res_cover.setStyleSheet("background: #0F172A; border-radius: 10px; border: 1px solid rgba(255,255,255,0.08);")
+        rl.addWidget(self.res_cover)
+
+        rinfo = QVBoxLayout()
+        rinfo.setSpacing(3)
+        self.res_title = QLabel("")
+        self.res_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #F8FAFC; border: none;")
+        self.res_artist = QLabel("")
+        self.res_artist.setStyleSheet("font-size: 13px; font-weight: 600; color: #38BDF8; border: none;")
+        self.res_meta = QLabel("")
+        self.res_meta.setStyleSheet("font-size: 11.5px; color: #94A3B8; border: none;")
+        rinfo.addWidget(self.res_title)
+        rinfo.addWidget(self.res_artist)
+        rinfo.addWidget(self.res_meta)
+        rl.addLayout(rinfo, 1)
+
+        self.res_play_btn = QPushButton("Открыть")
+        self.res_play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.res_play_btn.setStyleSheet(
+            "QPushButton { background: #2563EB; color: #FFFFFF; border: none; border-radius: 8px; padding: 7px 14px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover { background: #3B82F6; }"
+        )
+        self.res_play_btn.clicked.connect(lambda: self._last_result and self._open_recognized_track(self._last_result))
+        rl.addWidget(self.res_play_btn)
+
+        ll.addWidget(self.res_card)
+        ll.addStretch(1)
+        body.addWidget(left_card, 3)
+
+        # Правая часть: история распознанных треков (ПКМ -> @DeezerMusicBot)
+        hist_card = QFrame()
+        hist_card.setStyleSheet("QFrame { background: #0F172A; border: 1px solid rgba(255,255,255,0.08); border-radius: 14px; }")
+        hl = QVBoxLayout(hist_card)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hl.setSpacing(8)
+        ht = QLabel("История распознавания")
+        ht.setStyleSheet("font-size: 13px; font-weight: 700; color: #E2E8F0; border: none;")
+        hl.addWidget(ht)
+        self.hist_list = QListWidget()
+        self.hist_list.setStyleSheet(
+            "QListWidget { background: transparent; border: none; color: #E2E8F0; font-size: 12.5px; }"
+            "QListWidget::item { padding: 8px; border-radius: 8px; margin-bottom: 2px; }"
+            "QListWidget::item:hover { background: rgba(255,255,255,0.05); }"
+            "QListWidget::item:selected { background: rgba(56,189,248,0.18); }"
+        )
+        self.hist_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.hist_list.customContextMenuRequested.connect(self._on_hist_context_menu)
+        self.hist_list.itemDoubleClicked.connect(self._on_hist_double_click)
+        hl.addWidget(self.hist_list, 1)
+        body.addWidget(hist_card, 2)
+
+        root.addLayout(body, 1)
+
+    def _refresh_src_btns(self) -> None:
+        self.src_loop_btn.setStyleSheet(self._src_css_on if self._source_mode == "loopback" else self._src_css_off)
+        self.src_mic_btn.setStyleSheet(self._src_css_on if self._source_mode == "mic" else self._src_css_off)
+
+    def _set_source(self, mode: str) -> None:
+        self._source_mode = mode
+        self._refresh_src_btns()
+
+    def _on_listen_clicked(self) -> None:
+        if self._thread is not None and self._thread.isRunning():
+            self._thread.cancel()
+            self.pulse_btn.set_listening(False)
+            self.status_lbl.setText("Остановлено.")
+            return
+        self.pulse_btn.set_listening(True)
+        self.status_lbl.setText("Подготовка захвата звука...")
+        th = _MraListenThread(source_mode=self._source_mode, duration_sec=4.5, parent=self)
+        self._thread = th
+        th.status.connect(lambda m: self.status_lbl.setText(m))
+        th.recognized.connect(self._on_recognized)
+        th.failed.connect(self._on_failed)
+        th.finished.connect(lambda: self.pulse_btn.set_listening(False))
+        th.start()
+
+    def _on_failed(self, err: str) -> None:
+        self.pulse_btn.set_listening(False)
+        self.status_lbl.setText(err)
+
+    def _on_recognized(self, info: dict) -> None:
+        self.pulse_btn.set_listening(False)
+        self._last_result = dict(info)
+        self._history.insert(0, dict(info))
+        self.res_card.setVisible(True)
+        self.res_title.setText(info.get("title") or "")
+        self.res_artist.setText(info.get("artist") or "")
+        meta_parts = [x for x in (info.get("album"), info.get("year"), info.get("genre")) if x]
+        self.res_meta.setText(" · ".join(meta_parts) if meta_parts else "Найдено через Shazam")
+        self.status_lbl.setText(f"Найдено: {info.get('artist')} — {info.get('title')}")
+        item = QListWidgetItem(f"{info.get('artist')} — {info.get('title')}  ({info.get('ts', '')})")
+        item.setData(Qt.ItemDataRole.UserRole, dict(info))
+        self.hist_list.insertItem(0, item)
+
+        cov_u = str(info.get("cover_url") or "")
+        if cov_u.startswith("http"):
+            def _load_cov():
+                try:
+                    req = urllib.request.Request(cov_u, headers={"User-Agent": USER_AGENT})
+                    with urllib.request.urlopen(req, timeout=6) as resp:
+                        data = resp.read()
+                    pm = QPixmap()
+                    if pm.loadFromData(data):
+                        QTimer.singleShot(0, lambda p=pm: self.res_cover.setPixmap(make_square_rounded_pixmap(p, 76, 10.0)))
+                except Exception:
+                    pass
+            threading.Thread(target=_load_cov, daemon=True).start()
+
+        # Автоматический переход к найденному треку (локально или онлайн)
+        self._open_recognized_track(info)
+
+    def _open_recognized_track(self, info: dict) -> None:
+        artist = str(info.get("artist") or "").strip()
+        title = str(info.get("title") or "").strip()
+        if not artist and not title:
+            return
+        # 1) Ищем в локальной библиотеке
+        al = artist.lower()
+        tl = title.lower()
+        local_match = None
+        for t in self.host.tracks:
+            if getattr(t, "is_online", False):
+                continue
+            if tl and tl in (t.title or "").lower() and (not al or al in (t.artist or "").lower()):
+                local_match = t
+                break
+        if local_match is not None:
+            self.host._switch_view("tracks")
+            self.host._play_track(local_match, source="library")
+            return
+        # 2) Иначе открываем и ищем в онлайн-режиме
+        q = f"{artist} {title}".strip()
+        self.host.online_mode_enabled = True
+        if hasattr(self.host, "search_input"):
+            self.host.search_input.setText(q)
+        self.host._switch_view("tracks")
+        self.host._start_online_search(q, force=True)
+
+    def _show_mra_context_menu(self, info: dict, global_pos: QPoint) -> None:
+        menu = make_dark_menu(self)
+        act_open = QAction("▶ Открыть и слушать трек", menu)
+        act_tg = (
+            QAction("Скачать через @DeezerMusicBot (320 kbps / FLAC)", menu)
+            if getattr(self.host, "deezer_tg_enabled", False)
+            else None
+        )
+        menu.addAction(act_open)
+        if act_tg is not None:
+            menu.addAction(act_tg)
+        chosen = menu.exec(global_pos)
+        if chosen is act_open:
+            self._open_recognized_track(info)
+        elif act_tg is not None and chosen is act_tg:
+            q = f"{info.get('artist', '')} - {info.get('title', '')}".strip(" -")
+            self.host._open_deezer_tg_search(q)
+
+    def _on_res_context_menu(self, pos: QPoint) -> None:
+        if self._last_result:
+            self._show_mra_context_menu(self._last_result, self.res_card.mapToGlobal(pos))
+
+    def _on_hist_context_menu(self, pos: QPoint) -> None:
+        it = self.hist_list.itemAt(pos)
+        if it is None:
+            return
+        info = it.data(Qt.ItemDataRole.UserRole)
+        if isinstance(info, dict):
+            self._show_mra_context_menu(info, self.hist_list.viewport().mapToGlobal(pos))
+
+    def _on_hist_double_click(self, it: QListWidgetItem) -> None:
+        info = it.data(Qt.ItemDataRole.UserRole)
+        if isinstance(info, dict):
+            self._open_recognized_track(info)
+
+    def on_activated(self) -> None:
+        pass
+
+    def on_deactivated(self) -> None:
+        self.pulse_btn.stop_timer()
+
+    def shutdown(self) -> None:
+        if self._thread is not None and self._thread.isRunning():
+            self._thread.cancel()
+        self.pulse_btn.stop_timer()
+
+
 class DopamineSpekWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -15642,6 +16160,7 @@ class DopamineSpekWindow(QMainWindow):
         self.online_mode_enabled: bool = False  # По умолчанию выключено (нулевая нагрузка)
         self.deezer_tg_enabled: bool = False    # По умолчанию выключено (нулевая нагрузка)
         self.ab_test_enabled: bool = False      # По умолчанию выключено (нулевая нагрузка)
+        self.mra_enabled: bool = False          # По умолчанию выключено (нулевая нагрузка, без soundcard/shazamio)
         self.deezer_tg_api_id: str = ""
         self.deezer_tg_api_hash: str = ""
         self.deezer_tg_phone: str = ""
@@ -16362,14 +16881,21 @@ class DopamineSpekWindow(QMainWindow):
         self.stack.addWidget(self.stats_panel)        # 8
         self.stack.addWidget(self.trash_panel)        # 9
         self.discographies_panel = self._create_discographies_panel()
-        self.lyrics_panel = LyricsOverlayWidget(self, compact=False, on_close=self._close_lyrics_overlay, parent=self)
+        # Ленивая инициализация (0% нагрузки при старте): тяжёлые панели создаются только при открытии/включении
+        self.lyrics_panel: Optional[LyricsOverlayWidget] = None
+        self.deezer_tg_panel: Optional[DeezerTgPanel] = None
+        self.ab_test_panel: Optional[ABTestPanel] = None
+        self.mra_panel: Optional[MraIdentifierPanel] = None
+        self._lyrics_slot = QWidget()
+        self._deezer_tg_slot = QWidget()
+        self._ab_test_slot = QWidget()
+        self._mra_slot = QWidget()
         self.stack.addWidget(self.artist_panel)       # 10
         self.stack.addWidget(self.discographies_panel)  # 11
-        self.stack.addWidget(self.lyrics_panel)       # 12
-        self.deezer_tg_panel = DeezerTgPanel(self, self)
-        self.stack.addWidget(self.deezer_tg_panel)    # 13
-        self.ab_test_panel = ABTestPanel(self, self)
-        self.stack.addWidget(self.ab_test_panel)      # 14
+        self.stack.addWidget(self._lyrics_slot)       # 12 (lazy LyricsOverlayWidget)
+        self.stack.addWidget(self._deezer_tg_slot)    # 13 (lazy DeezerTgPanel)
+        self.stack.addWidget(self._ab_test_slot)      # 14 (lazy ABTestPanel)
+        self.stack.addWidget(self._mra_slot)          # 15 (lazy MraIdentifierPanel)
         body_row.addWidget(self.stack, 1)
         if hasattr(self, "right_side_panel"):
             body_row.addWidget(self.right_side_panel)
@@ -16382,6 +16908,7 @@ class DopamineSpekWindow(QMainWindow):
         self._right_sc_ent.activated.connect(self._toggle_right_panel_hotkey)
 
         bottom = QFrame()
+        self.bottom_bar = bottom
         bottom.setFixedHeight(84)
         bottom.setStyleSheet("QFrame { background-color: #131C2E; border: none; border-top: 1px solid rgba(255,255,255,0.06); }")
         bl = QGridLayout(bottom)
@@ -17123,6 +17650,18 @@ class DopamineSpekWindow(QMainWindow):
         abl.addWidget(ab_hint)
         left_col.addWidget(ab_card)
 
+        mra_card, mral = make_card("Распознавание музыки (MRA Identifier)")
+        self.mra_checkbox = add_switch_row(
+            mral,
+            "Раздел распознавания музыки с устройства (MRA Identifier)",
+            self._on_mra_toggled,
+        )
+        mra_hint = QLabel("По умолчанию выключено (0% нагрузки, shazamio и soundcard не загружаются). При включении появляется вкладка «MRA / ПОИСК ЗВУКА» для захвата звука с YouTube / браузера / микрофона.")
+        mra_hint.setWordWrap(True)
+        mra_hint.setStyleSheet("font-size: 11px; color: #64748B; border: none;")
+        mral.addWidget(mra_hint)
+        left_col.addWidget(mra_card)
+
         pb_card, pbl = make_card("Аудио и воспроизведение")
         self.norm_checkbox = add_switch_row(pbl, "Нормализация громкости", self._on_normalizer_toggled)
         self.album_chain_checkbox = add_switch_row(
@@ -17491,6 +18030,8 @@ class DopamineSpekWindow(QMainWindow):
             labels["deezertg"] = "DEEZER TG"
         if getattr(self, "ab_test_enabled", False):
             labels["abtest"] = "A/B ТЕСТ"
+        if getattr(self, "mra_enabled", False):
+            labels["mra"] = "MRA / ПОИСК ЗВУКА"
         labels.update({
             "playlists": "ПЛЕЙЛИСТЫ",
             "ratings": "ОЦЕНКИ",
@@ -17785,6 +18326,50 @@ class DopamineSpekWindow(QMainWindow):
             self._set_grid_category(origin_cat)
         self._switch_view(origin_tab or "tracks")
 
+    def _replace_stack_slot(self, idx: int, new_w: QWidget) -> None:
+        old_w = self.stack.widget(idx)
+        if old_w is new_w:
+            return
+        self.stack.removeWidget(old_w)
+        self.stack.insertWidget(idx, new_w)
+        if old_w is not None:
+            old_w.deleteLater()
+
+    def _ensure_lyrics_panel(self) -> LyricsOverlayWidget:
+        if self.lyrics_panel is None:
+            self.lyrics_panel = LyricsOverlayWidget(self, compact=False, on_close=self._close_lyrics_overlay, parent=self)
+            self._replace_stack_slot(12, self.lyrics_panel)
+        return self.lyrics_panel
+
+    def _ensure_deezer_tg_panel(self) -> DeezerTgPanel:
+        if self.deezer_tg_panel is None:
+            self.deezer_tg_panel = DeezerTgPanel(self, self)
+            self._replace_stack_slot(13, self.deezer_tg_panel)
+        return self.deezer_tg_panel
+
+    def _ensure_ab_test_panel(self) -> ABTestPanel:
+        if self.ab_test_panel is None:
+            self.ab_test_panel = ABTestPanel(self, self)
+            self._replace_stack_slot(14, self.ab_test_panel)
+        return self.ab_test_panel
+
+    def _ensure_mra_panel(self) -> MraIdentifierPanel:
+        if self.mra_panel is None:
+            self.mra_panel = MraIdentifierPanel(self, self)
+            self._replace_stack_slot(15, self.mra_panel)
+        return self.mra_panel
+
+    def _open_deezer_tg_search(self, query: str) -> None:
+        """Открывает вкладку DEEZER TG, автоматически вбивает запрос и запускает поиск в @DeezerMusicBot."""
+        q = (query or "").strip()
+        if not getattr(self, "deezer_tg_enabled", False) or not q:
+            return
+        self._switch_view("deezertg")
+        panel = self._ensure_deezer_tg_panel()
+        if hasattr(panel, "search_edit"):
+            panel.search_edit.setText(q)
+            QTimer.singleShot(80, panel._on_search_clicked)
+
     def _switch_view(self, key: str) -> None:
         self._dismiss_popups()
         if key in ("album", "artist") and self.active_tab not in ("album", "artist"):
@@ -17879,36 +18464,50 @@ class DopamineSpekWindow(QMainWindow):
                 self._disco_dirty = False
                 self._disco_loaded_once = True
         elif key == "lyrics":
+            lp = self._ensure_lyrics_panel()
             self.stack.setCurrentIndex(12)
+            if hasattr(self, "bottom_bar"):
+                self.bottom_bar.setVisible(False)
             if hasattr(self, "main_lyrics_btn"):
                 self.main_lyrics_btn.blockSignals(True)
                 self.main_lyrics_btn.setChecked(True)
                 self.main_lyrics_btn.blockSignals(False)
-            if hasattr(self, "lyrics_panel"):
-                self.lyrics_panel.sync_from_host()
-                if self.auto_lyrics_enabled:
-                    self._ensure_lyrics_loaded_for_current(force_online=False)
+            lp.sync_from_host()
+            if self.auto_lyrics_enabled:
+                self._ensure_lyrics_loaded_for_current(force_online=False)
         elif key == "deezertg":
             if not getattr(self, "deezer_tg_enabled", False):
                 self._switch_view("tracks")
                 return
+            p_tg = self._ensure_deezer_tg_panel()
             self.stack.setCurrentIndex(13)
-            if hasattr(self, "deezer_tg_panel"):
-                self.deezer_tg_panel.on_activated()
+            p_tg.on_activated()
         elif key == "abtest":
             if not getattr(self, "ab_test_enabled", False):
                 self._switch_view("tracks")
                 return
+            p_ab = self._ensure_ab_test_panel()
             self.stack.setCurrentIndex(14)
-            if hasattr(self, "ab_test_panel"):
-                self.ab_test_panel.on_activated()
+            p_ab.on_activated()
+        elif key == "mra":
+            if not getattr(self, "mra_enabled", False):
+                self._switch_view("tracks")
+                return
+            p_mra = self._ensure_mra_panel()
+            self.stack.setCurrentIndex(15)
+            p_mra.on_activated()
         elif key == "settings":
             self.stack.setCurrentIndex(3)
             self._sync_settings_ui()
-        if key != "deezertg" and hasattr(self, "deezer_tg_panel"):
+        if key != "lyrics" and hasattr(self, "bottom_bar"):
+            self.bottom_bar.setVisible(True)
+        if key != "deezertg" and getattr(self, "deezer_tg_panel", None) is not None:
             self.deezer_tg_panel.on_deactivated()
-        if key != "abtest" and hasattr(self, "ab_test_panel"):
-            self.ab_test_panel.on_deactivated()
+        if key != "abtest" and getattr(self, "ab_test_panel", None) is not None:
+            if self.ab_test_panel is not None:
+                self.ab_test_panel.on_deactivated()
+        if key != "mra" and getattr(self, "mra_panel", None) is not None:
+            self.mra_panel.on_deactivated()
         if key != "lyrics" and hasattr(self, "main_lyrics_btn"):
             self.main_lyrics_btn.blockSignals(True)
             self.main_lyrics_btn.setChecked(False)
@@ -19107,6 +19706,11 @@ class DopamineSpekWindow(QMainWindow):
         act_play = QAction("▶ Слушать", menu)
         act_add_db = QAction("Добавить в раздел Треки", menu) if getattr(meta, "is_online", False) else None
         act_dl_320 = QAction("Скачать 320 kbps (YouTube → MP3 + ID3)", menu) if getattr(meta, "is_online", False) else None
+        act_dl_tg = (
+            QAction("Скачать через @DeezerMusicBot (320 kbps / FLAC)", menu)
+            if (getattr(meta, "is_online", False) and getattr(self, "deezer_tg_enabled", False))
+            else None
+        )
         act_edit = QAction("Поставить обложку / Редактор тегов...", menu)
         act_utags = QAction("Свои теги для поиска...", menu)
         act_yt = QAction("Ссылка YouTube...", menu)
@@ -19125,6 +19729,8 @@ class DopamineSpekWindow(QMainWindow):
             menu.addAction(act_add_db)
         if act_dl_320 is not None:
             menu.addAction(act_dl_320)
+        if act_dl_tg is not None:
+            menu.addAction(act_dl_tg)
         for a in (act_play, act_edit, act_utags):
             menu.addAction(a)
         if self.youtube_clips_enabled:
@@ -19147,6 +19753,8 @@ class DopamineSpekWindow(QMainWindow):
             self._save_online_track_to_library(meta)
         elif act_dl_320 is not None and chosen is act_dl_320:
             self._start_rare_download_320(meta)
+        elif act_dl_tg is not None and chosen is act_dl_tg:
+            self._open_deezer_tg_search(f"{meta.artist} - {meta.title}".strip(" -"))
         elif chosen is act_play:
             self._play_track(meta, "library")
         elif chosen is act_edit:
@@ -19771,17 +20379,33 @@ class DopamineSpekWindow(QMainWindow):
         self.deezer_tg_enabled = bool(checked)
         self._rebuild_nav()
         if self.deezer_tg_enabled:
-            if hasattr(self, "deezer_tg_panel"):
-                self.deezer_tg_panel.on_activated()
-        elif self.active_tab == "deezertg":
-            self._switch_view("tracks")
+            panel = self._ensure_deezer_tg_panel()
+            panel.on_activated()
+        else:
+            if getattr(self, "deezer_tg_panel", None) is not None:
+                self.deezer_tg_panel.shutdown()
+            if self.active_tab == "deezertg":
+                self._switch_view("tracks")
         self._save_state()
 
     def _on_ab_test_toggled(self, checked: bool) -> None:
         self.ab_test_enabled = bool(checked)
         self._rebuild_nav()
-        if not self.ab_test_enabled and self.active_tab == "abtest":
-            self._switch_view("tracks")
+        if not self.ab_test_enabled:
+            if getattr(self, "ab_test_panel", None) is not None:
+                self.ab_test_panel.shutdown()
+            if self.active_tab == "abtest":
+                self._switch_view("tracks")
+        self._save_state()
+
+    def _on_mra_toggled(self, checked: bool) -> None:
+        self.mra_enabled = bool(checked)
+        self._rebuild_nav()
+        if not self.mra_enabled:
+            if getattr(self, "mra_panel", None) is not None:
+                self.mra_panel.shutdown()
+            if self.active_tab == "mra":
+                self._switch_view("tracks")
         self._save_state()
 
     def _start_rare_download_320(self, meta: TrackMeta, btn: Optional[QPushButton] = None) -> None:
@@ -20145,9 +20769,10 @@ class DopamineSpekWindow(QMainWindow):
         if self.pip_window and self.pip_window.isVisible():
             self.pip_window.sync_from_host()
         if hasattr(self, "lyrics_panel"):
-            self.lyrics_panel.reset_for_new_track(meta.path)
-            if self.active_tab == "lyrics":
-                self.lyrics_panel.sync_from_host()
+            if self.lyrics_panel is not None:
+                self.lyrics_panel.reset_for_new_track(meta.path)
+                if self.active_tab == "lyrics":
+                    self.lyrics_panel.sync_from_host()
         pip_cur = getattr(self, "pip_window", None)
         if pip_cur is not None and hasattr(pip_cur, "lyrics_overlay_mini"):
             pip_cur.lyrics_overlay_mini.reset_for_new_track(meta.path)
@@ -20944,6 +21569,7 @@ class DopamineSpekWindow(QMainWindow):
             ("online_mode_checkbox", getattr(self, "online_mode_enabled", False)),
             ("deezer_tg_checkbox", getattr(self, "deezer_tg_enabled", False)),
             ("ab_test_checkbox", getattr(self, "ab_test_enabled", False)),
+            ("mra_checkbox", getattr(self, "mra_enabled", False)),
         ]:
             cb = getattr(self, attr, None)
             if cb is not None:
@@ -21067,10 +21693,12 @@ class DopamineSpekWindow(QMainWindow):
         if hasattr(self, "deezer_tg_checkbox"):
             prev_tg = bool(getattr(self, "deezer_tg_enabled", False))
             self.deezer_tg_enabled = bool(self.deezer_tg_checkbox.isChecked())
-            if self.deezer_tg_enabled and not prev_tg and hasattr(self, "deezer_tg_panel"):
-                self.deezer_tg_panel.on_activated()
+            if self.deezer_tg_enabled and not prev_tg:
+                self._ensure_deezer_tg_panel().on_activated()
         if hasattr(self, "ab_test_checkbox"):
             self.ab_test_enabled = bool(self.ab_test_checkbox.isChecked())
+        if hasattr(self, "mra_checkbox"):
+            self.mra_enabled = bool(self.mra_checkbox.isChecked())
         if hasattr(self, "lyrics_lang_combo"):
             self.lyrics_target_lang = str(self.lyrics_lang_combo.currentData() or "ru")
         if hasattr(self, "thr_mode_combo"):
@@ -21139,7 +21767,7 @@ class DopamineSpekWindow(QMainWindow):
         return []
 
     def _sync_other_lyrics_views(self, except_widget=None) -> None:
-        if hasattr(self, "lyrics_panel") and self.lyrics_panel is not except_widget and self.active_tab == "lyrics":
+        if getattr(self, "lyrics_panel", None) is not None and self.lyrics_panel is not except_widget and self.active_tab == "lyrics":
             self.lyrics_panel.refresh_lyrics(force=True)
         pip = getattr(self, "pip_window", None)
         if pip is not None and pip.isVisible() and getattr(pip, "_mode", "") == "lyrics":
@@ -21148,7 +21776,7 @@ class DopamineSpekWindow(QMainWindow):
                 ov.refresh_lyrics(force=True)
 
     def _set_lyrics_status_all(self, txt: str) -> None:
-        if hasattr(self, "lyrics_panel"):
+        if getattr(self, "lyrics_panel", None) is not None:
             self.lyrics_panel.set_status(txt)
         pip = getattr(self, "pip_window", None)
         if pip is not None and hasattr(pip, "lyrics_overlay_mini"):
@@ -23380,7 +24008,7 @@ class DopamineSpekWindow(QMainWindow):
         self._last_wall_tick = time.monotonic()
         self.audio_output.setVolume(0.0)
         self.player.setPosition(target_ms)
-        if hasattr(self, "lyrics_panel") and self.active_tab == "lyrics":
+        if getattr(self, "lyrics_panel", None) is not None and self.active_tab == "lyrics":
             self.lyrics_panel.update_progress(target_ms, dur, force_recalc=True, instant_jump=True)
         pip_s = getattr(self, "pip_window", None)
         if pip_s is not None and pip_s.isVisible() and hasattr(pip_s, "lyrics_overlay_mini") and pip_s.lyrics_overlay_mini.isVisible():
@@ -23462,7 +24090,7 @@ class DopamineSpekWindow(QMainWindow):
             self.time_total_lbl.setText(t_tot)
         if self.mini_player and self.mini_player.isVisible():
             self.mini_player.time_lbl.setText(txt)
-        if self.active_tab == "lyrics" and hasattr(self, "lyrics_panel"):
+        if self.active_tab == "lyrics" and getattr(self, "lyrics_panel", None) is not None:
             self.lyrics_panel.update_progress(pos, dur)
 
     def _on_dur_changed(self, dur: int) -> None:
@@ -23491,10 +24119,12 @@ class DopamineSpekWindow(QMainWindow):
                 cm = next((t for t in self.tracks if t.path == self.current_playing_path), None)
                 if cm is not None:
                     self._record_track_progress(cm, (self.player.position() or 0) / 1000.0, (self.player.duration() or 0) / 1000.0, force_save=True)
-            if hasattr(self, "deezer_tg_panel"):
+            if getattr(self, "deezer_tg_panel", None) is not None:
                 self.deezer_tg_panel.shutdown()
-            if hasattr(self, "ab_test_panel"):
+            if getattr(self, "ab_test_panel", None) is not None:
                 self.ab_test_panel.shutdown()
+            if getattr(self, "mra_panel", None) is not None:
+                self.mra_panel.shutdown()
             self._save_state(sync=True)
         except Exception:
             pass
@@ -23681,7 +24311,7 @@ class DopamineSpekWindow(QMainWindow):
             self.pip_window.play_btn.set_kind("pause" if playing else "play")
             if hasattr(self.pip_window, "lyrics_overlay_mini") and self.pip_window.lyrics_overlay_mini.isVisible():
                 self.pip_window.lyrics_overlay_mini.play_btn.set_kind("pause" if playing else "play")
-        if hasattr(self, "lyrics_panel") and self.active_tab == "lyrics":
+        if getattr(self, "lyrics_panel", None) is not None and self.active_tab == "lyrics":
             self.lyrics_panel.play_btn.set_kind("pause" if playing else "play")
         self.spectrum_widget.set_playing(playing)
         if self.active_tab == "artist":
@@ -23767,6 +24397,7 @@ class DopamineSpekWindow(QMainWindow):
             "online_mode_enabled": bool(getattr(self, "online_mode_enabled", False)),
             "deezer_tg_enabled": bool(getattr(self, "deezer_tg_enabled", False)),
             "ab_test_enabled": bool(getattr(self, "ab_test_enabled", False)),
+            "mra_enabled": bool(getattr(self, "mra_enabled", False)),
             "deezer_tg_api_id": str(getattr(self, "deezer_tg_api_id", "") or ""),
             "deezer_tg_api_hash": str(getattr(self, "deezer_tg_api_hash", "") or ""),
             "deezer_tg_phone": str(getattr(self, "deezer_tg_phone", "") or ""),
@@ -23934,6 +24565,7 @@ class DopamineSpekWindow(QMainWindow):
             self.online_mode_enabled = bool(raw.get("online_mode_enabled", False))
             self.deezer_tg_enabled = bool(raw.get("deezer_tg_enabled", False))
             self.ab_test_enabled = bool(raw.get("ab_test_enabled", False))
+            self.mra_enabled = bool(raw.get("mra_enabled", False))
             self.deezer_tg_api_id = str(raw.get("deezer_tg_api_id", "") or "")
             self.deezer_tg_api_hash = str(raw.get("deezer_tg_api_hash", "") or "")
             self.deezer_tg_phone = str(raw.get("deezer_tg_phone", "") or "")
