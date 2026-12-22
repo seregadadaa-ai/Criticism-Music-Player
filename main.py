@@ -73,15 +73,33 @@ from PyQt6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 # АУДИОДВИЖОК LIBMPV (PYTHON-MPV) С АВТОМАТИЧЕСКИМ FALLBACK НА QMEDIAPLAYER
 # =============================================================================
 def _prepare_libmpv_dll_paths() -> None:
-    """Добавляет папки с libmpv-2.dll в DLL search path (рядом с exe / _MEIPASS / mpv_bin)."""
+    """Добавляет папки с libmpv-2.dll в DLL search path (рядом с exe / _MEIPASS / script / cwd / mpv_bin)."""
     try:
-        candidates = []
-        base_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-        candidates.extend([base_dir, base_dir / "mpv_bin", base_dir / "bin", base_dir / "_internal"])
+        raw_roots = []
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
-            mp = Path(meipass)
-            candidates.extend([mp, mp / "mpv_bin", mp / "bin"])
+            raw_roots.append(Path(meipass))
+        if getattr(sys, "frozen", False):
+            raw_roots.append(Path(sys.executable).resolve().parent)
+        try:
+            raw_roots.append(Path(__file__).resolve().parent)
+        except Exception:
+            pass
+        try:
+            raw_roots.append(Path.cwd().resolve())
+        except Exception:
+            pass
+        candidates = []
+        seen_dirs = set()
+        for root in raw_roots:
+            for d in (root, root / "mpv_bin", root / "bin", root / "_internal"):
+                try:
+                    rd = str(d.resolve())
+                except Exception:
+                    rd = str(d)
+                if rd not in seen_dirs:
+                    seen_dirs.add(rd)
+                    candidates.append(d)
         cur_path = os.environ.get("PATH", "")
         parts = [p for p in cur_path.split(os.pathsep) if p]
         for d in candidates:
@@ -185,7 +203,7 @@ class MpvMediaPlayer(QObject):
         if not _MPV_AVAILABLE or _mpv_mod is None:
             return
         try:
-            kwargs = {
+            base_kwargs = {
                 "vid": "no",
                 "audio_display": "no",
                 "ytdl": False,
@@ -204,8 +222,17 @@ class MpvMediaPlayer(QObject):
                 "terminal": False,
             }
             if sys.platform == "win32":
-                kwargs["ao"] = "wasapi,winmm,auto"
-            self._mpv = _mpv_mod.MPV(**kwargs)
+                base_kwargs["ao"] = "wasapi,winmm,auto"
+            tuned_kwargs = dict(base_kwargs)
+            tuned_kwargs.update({
+                "audio_buffer": 0.15,
+                "hr_seek_framedrop": "no",
+                "demuxer_lavf_o": "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3",
+            })
+            try:
+                self._mpv = _mpv_mod.MPV(**tuned_kwargs)
+            except Exception:
+                self._mpv = _mpv_mod.MPV(**base_kwargs)
             self._mpv_ok = True
 
             @self._mpv.event_callback("end-file")
@@ -290,8 +317,10 @@ class MpvMediaPlayer(QObject):
                 if abs(new_pos - self._pos_ms) >= 20:
                     self._pos_ms = new_pos
                     self.positionChanged.emit(new_pos)
-            # Если файл уже начал играть после LoadingMedia
-            if self._status == QMediaPlayer.MediaStatus.LoadingMedia and pos_s is not None:
+            # Если файл/поток уже открыт и готов после LoadingMedia/BufferingMedia
+            if self._status in (QMediaPlayer.MediaStatus.LoadingMedia, QMediaPlayer.MediaStatus.BufferingMedia) and (
+                pos_s is not None or (dur_s is not None and dur_s > 0 and self._state == QMediaPlayer.PlaybackState.PlayingState)
+            ):
                 self._status = QMediaPlayer.MediaStatus.BufferedMedia
                 self.mediaStatusChanged.emit(self._status)
         except Exception:
@@ -5900,6 +5929,10 @@ class _OnlineCoverSignals(QObject):
     coverReady = pyqtSignal(str, str)  # (track_path, local_image_path)
 
 
+class _AlbumCardCoverSignals(QObject):
+    coverReady = pyqtSignal(str, bytes, int)  # (track_path, raw_bytes, req_gen)
+
+
 class YtDlpSearchThread(QThread):
     """Быстрый студийный поиск треков без клипов (кириллица + латиница, in-process yt_dlp -> CLI fallback)."""
     resultsReady = pyqtSignal(str, list)
@@ -6146,8 +6179,8 @@ class YtDlpStreamUrlThread(QThread):
             )
         if stream_url:
             ul = stream_url.lower()
-            # webm/opus часто молчит на 0:00 в Windows Media Foundation -> сразу запускаем фоновую буферизацию в %TEMP%
-            if any(bad in ul for bad in ("mime=audio%2fwebm", "mime=audio/webm", ".webm", ".opus")):
+            # webm/opus часто молчит на 0:00 в Windows Media Foundation -> %TEMP% только если libmpv недоступен
+            if (not _MPV_AVAILABLE) and any(bad in ul for bad in ("mime=audio%2fwebm", "mime=audio/webm", ".webm", ".opus")):
                 self.urlError.emit(self.track_path, "__BUFFER_TEMP__")
                 return
             self.urlReady.emit(self.track_path, stream_url)
@@ -10603,17 +10636,35 @@ class SpectrumWidget(QWidget):
 
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self._tick)
-        self.anim_timer.start(16)
         self._frame_cursor = 0.0
         self._last_tick = time.perf_counter()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._last_tick = time.perf_counter()
+        if not self.anim_timer.isActive() and self.mode == "spectrum":
+            self.anim_timer.start(16)
+
+    def hideEvent(self, event) -> None:
+        if self.anim_timer.isActive():
+            self.anim_timer.stop()
+        super().hideEvent(event)
+
     def set_mode(self, mode: str) -> None:
         self.mode = mode
+        if mode == "spectrum" and self.isVisible():
+            self._last_tick = time.perf_counter()
+            if not self.anim_timer.isActive():
+                self.anim_timer.start(16)
+        elif self.anim_timer.isActive():
+            self.anim_timer.stop()
         self.update()
 
     def set_playing(self, playing: bool) -> None:
         self.is_playing = playing
         self._last_tick = time.perf_counter()
+        if self.isVisible() and self.mode == "spectrum" and not self.anim_timer.isActive():
+            self.anim_timer.start(16)
 
     def set_loading(self, title: str) -> None:
         self.data = None
@@ -10638,6 +10689,10 @@ class SpectrumWidget(QWidget):
         self.update()
 
     def _tick(self) -> None:
+        if not self.isVisible():
+            if self.anim_timer.isActive():
+                self.anim_timer.stop()
+            return
         if self.mode != "spectrum" or self.data is None:
             return
         now = time.perf_counter()
@@ -15999,10 +16054,11 @@ class StatsPanel(QWidget):
             tp, art, alb, ttl, dur, ts = r[0], r[1], r[2], r[3], r[4], r[5]
             ev_genre = str(r[6] if len(r) > 6 else "") or ""
             meta = by_path.get(tp)
+            _tp_norm = os.path.normcase(os.path.abspath(tp)) if tp else ""
             if (
                 _is_soundtrack_token(ev_genre)
                 or (meta is not None and (getattr(meta, "is_soundtrack", False) or _is_soundtrack_token(meta.genre)))
-                or _check_soundtrack_tag_on_disk(tp)
+                or (_tp_norm and _SOUNDTRACK_DISK_CACHE.get(_tp_norm, False))
             ):
                 genre = "Саундтрек"
             else:
@@ -16501,10 +16557,11 @@ class StatsPanel(QWidget):
             st_groups: Dict[str, dict] = {}
             for tp, ttl, art, alb, dur, ev_genre in all_plays_st:
                 meta_st = by_path.get(tp)
+                _tp_st_norm = os.path.normcase(os.path.abspath(tp)) if tp else ""
                 is_st = (
                     _is_soundtrack_token(ev_genre or "")
                     or (meta_st is not None and (getattr(meta_st, "is_soundtrack", False) or _is_soundtrack_token(meta_st.genre)))
-                    or (bool(tp) and _check_soundtrack_tag_on_disk(tp))
+                    or (bool(_tp_st_norm) and _SOUNDTRACK_DISK_CACHE.get(_tp_st_norm, False))
                 )
                 if is_st and meta_st is not None and not getattr(meta_st, "is_soundtrack", False):
                     meta_st.is_soundtrack = True
@@ -17569,6 +17626,12 @@ class DopamineSpekWindow(QMainWindow):
         self._artists_card_refs: Dict[str, Any] = {}
         self._albums_card_refs: List[dict] = []
         self._album_card_pm_cache: Dict[str, QPixmap] = {}
+        self._album_cover_inflight: set = set()
+        self._album_cover_gen: int = 0
+        self._album_cover_pool = QThreadPool(self)
+        self._album_cover_pool.setMaxThreadCount(4)
+        self._album_cover_signals = _AlbumCardCoverSignals(self)
+        self._album_cover_signals.coverReady.connect(self._on_album_card_cover_ready)
         self._view_dirty: Dict[str, bool] = {"tracks": True, "artists": True, "albums": True}
         self._view_sigs: Dict[str, Any] = {"tracks": None, "artists": None, "albums": None}
         self._view_counts: Dict[str, str] = {"tracks": "0 Треков", "artists": "0 Исполнителей", "albums": "0 Альбомов"}
@@ -20211,14 +20274,7 @@ class DopamineSpekWindow(QMainWindow):
             pool = sorted(pool, key=lambda x: os.path.getctime(x.path) if os.path.exists(x.path) else 0, reverse=True)
             self.section_path_lbl.setText("Недавно добавленные")
         elif self.sidebar_filter == "recent_played":
-            played_ts: Dict[str, int] = {}
-            try:
-                conn = sqlite3.connect(str(self._stats_db_path))
-                for tp, ts in conn.execute("SELECT track_path, MAX(played_at) FROM play_events GROUP BY track_path"):
-                    played_ts[tp] = int(ts or 0)
-                conn.close()
-            except Exception:
-                pass
+            played_ts = self._get_last_played_ts_map()
             pool = sorted([t for t in pool if t.path in played_ts], key=lambda x: played_ts.get(x.path, 0), reverse=True)
             self.section_path_lbl.setText("Недавно прослушанные")
 
@@ -20624,10 +20680,12 @@ class DopamineSpekWindow(QMainWindow):
                 cov.setStyleSheet("background: transparent; border: none;")
                 pm = self._album_card_pm_cache.get(t0.path)
                 if pm is None:
-                    pm = extract_cover_pixmap(t0.path, 380)
-                    if pm is not None:
+                    pm = self.cover_cache.get(t0.path)
+                    if pm is not None and not pm.isNull():
                         self._album_card_pm_cache[t0.path] = pm
                 cov.setPixmap(make_square_rounded_pixmap(pm, cov_sz, 8.0))
+                if pm is None:
+                    self._schedule_album_card_cover(t0.path, [t.path for t in g_tr[1:5]])
                 cl.addWidget(cov, 0, Qt.AlignmentFlag.AlignCenter)
                 raw_title = _strip_disc_suffix(t0.album or "Без альбома") or "Без альбома"
                 rat = self.album_ratings.get(k, 0)
@@ -20650,7 +20708,7 @@ class DopamineSpekWindow(QMainWindow):
                 card.clicked.connect(lambda key=k: QTimer.singleShot(0, lambda kk=key: (self._remember_nav_origin(), setattr(self, "selected_album_key", kk), self._switch_view("album"))))
                 card.doubleClicked.connect(lambda key=k: QTimer.singleShot(0, lambda kk=key: (self._remember_nav_origin(), setattr(self, "selected_album_key", kk), self._switch_view("album"))))
                 card.contextRequested.connect(lambda gpos, key=k, gt=g_tr: self._show_album_context_menu(key, gt, gpos))
-                self._album_card_refs.append({"card": card, "cov": cov, "pm": pm, "nl": nl, "sub": sub, "raw_title": raw_title, "raw_sub": raw_sub})
+                self._album_card_refs.append({"card": card, "cov": cov, "pm": pm, "nl": nl, "sub": sub, "raw_title": raw_title, "raw_sub": raw_sub, "path": t0.path})
                 self.albums_grid.addWidget(card, idx // cols, idx % cols)
             self._view_dirty["albums"] = False
             self._view_sigs["albums"] = sig
@@ -20947,6 +21005,61 @@ class DopamineSpekWindow(QMainWindow):
 
         threading.Thread(target=_dl, daemon=True).start()
 
+    def _schedule_album_card_cover(self, t0_path: str, peer_paths: Optional[List[str]] = None) -> None:
+        if not t0_path or t0_path in self._album_card_pm_cache or t0_path in self._album_cover_inflight:
+            return
+        if t0_path.startswith("online://"):
+            return
+        gen = int(getattr(self, "_album_cover_gen", 0))
+        peers = list(peer_paths[:4]) if peer_paths else []
+        self._album_cover_inflight.add(t0_path)
+        sig = self._album_cover_signals
+
+        class _AlbumCovTask(QRunnable):
+            def run(self_task) -> None:
+                raw = b""
+                try:
+                    if os.path.isfile(t0_path) or any(os.path.isfile(p) for p in peers):
+                        got = _extract_cover_bytes_with_album_fallback(t0_path, album_peers=peers)
+                        if got:
+                            raw = got
+                except Exception:
+                    raw = b""
+                try:
+                    sig.coverReady.emit(t0_path, raw, gen)
+                except Exception:
+                    pass
+
+        try:
+            self._album_cover_pool.start(_AlbumCovTask())
+        except Exception:
+            self._album_cover_inflight.discard(t0_path)
+
+    def _on_album_card_cover_ready(self, t0_path: str, raw_bytes: bytes, req_gen: int) -> None:
+        self._album_cover_inflight.discard(t0_path)
+        if not raw_bytes:
+            return
+        pm = QPixmap()
+        if not pm.loadFromData(raw_bytes) or pm.isNull():
+            return
+        if max(pm.width(), pm.height()) > 380:
+            pm = pm.scaled(380, 380, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        self._album_card_pm_cache[t0_path] = pm
+        if req_gen != int(getattr(self, "_album_cover_gen", 0)):
+            return
+        for ref in getattr(self, "_album_card_refs", []):
+            if ref.get("path") != t0_path:
+                continue
+            cov_lbl = ref.get("cov")
+            if cov_lbl is None:
+                continue
+            try:
+                sz = int(cov_lbl.width() or 140)
+                cov_lbl.setPixmap(make_square_rounded_pixmap(pm, sz, 8.0))
+                ref["pm"] = pm
+            except RuntimeError:
+                pass
+
     def _on_online_cover_ready(self, track_path: str, local_img_path: str) -> None:
         self._online_cover_inflight.discard(track_path)
         pm = QPixmap(local_img_path)
@@ -21066,8 +21179,14 @@ class DopamineSpekWindow(QMainWindow):
                     cov = QLabel()
                     cov.setFixedSize(cov_sz, cov_sz)
                     cov.setStyleSheet("background: transparent; border: none;")
-                    pm = extract_cover_pixmap(t0.path, 380)
+                    pm = self._album_card_pm_cache.get(t0.path)
+                    if pm is None:
+                        pm = self.cover_cache.get(t0.path)
+                        if pm is not None and not pm.isNull():
+                            self._album_card_pm_cache[t0.path] = pm
                     cov.setPixmap(make_square_rounded_pixmap(pm, cov_sz, 8.0))
+                    if pm is None:
+                        self._schedule_album_card_cover(t0.path, [t.path for t in g_tr[1:5]])
                     cl.addWidget(cov, 0, Qt.AlignmentFlag.AlignCenter)
                     raw_title = t0.album or "Без альбома"
                     rat = self.album_ratings.get(k, 0)
@@ -21091,7 +21210,7 @@ class DopamineSpekWindow(QMainWindow):
                     card.clicked.connect(lambda key=k: QTimer.singleShot(0, lambda kk=key: (self._remember_nav_origin(), setattr(self, "selected_album_key", kk), self._switch_view("album"))))
                     card.doubleClicked.connect(lambda key=k: QTimer.singleShot(0, lambda kk=key: (self._remember_nav_origin(), setattr(self, "selected_album_key", kk), self._switch_view("album"))))
                     card.contextRequested.connect(lambda gpos, key=k, gt=g_tr: self._show_album_context_menu(key, gt, gpos))
-                    self._album_card_refs.append({"card": card, "cov": cov, "pm": pm, "nl": nl, "sub": sub, "raw_title": raw_title, "raw_sub": raw_sub})
+                    self._album_card_refs.append({"card": card, "cov": cov, "pm": pm, "nl": nl, "sub": sub, "raw_title": raw_title, "raw_sub": raw_sub, "path": t0.path})
                     self.cat_grid.addWidget(card, idx // cols, idx % cols)
         finally:
             self.cat_container.setUpdatesEnabled(True)
@@ -26359,7 +26478,18 @@ class DopamineSpekWindow(QMainWindow):
         pos_ms = int(self.player.position() or 0)
         st = self.player.playbackState()
         ms = self.player.mediaStatus()
-        # Если за 3 сек звук так и не сдвинулся с 0:00 (частый баг WMF с googlevideo/HTTPS) -> буферизируем в %TEMP%
+        if isinstance(self.player, MpvMediaPlayer) and getattr(self.player, "_mpv_ok", False):
+            # libmpv нативно стримит и буферизует HTTP/HTTPS/WebM/Opus — даём ему закончить старт без преждевременного %TEMP% fallback
+            if ms == QMediaPlayer.MediaStatus.LoadingMedia and st == QMediaPlayer.PlaybackState.PlayingState:
+                retries = getattr(self, "_mpv_watch_retries", {})
+                n_try = int(retries.get(cp, 0))
+                if n_try < 3:
+                    retries[cp] = n_try + 1
+                    self._mpv_watch_retries = retries
+                    self._online_watch_timer.start(3000)
+                    return
+                retries.pop(cp, None)
+        # Если звук так и не сдвинулся с 0:00 -> буферизируем в %TEMP%
         if pos_ms < 250 and (
             st != QMediaPlayer.PlaybackState.PlayingState
             or ms in (
@@ -26950,7 +27080,7 @@ def main() -> None:
         "QMenu::item { padding: 7px 14px; border-radius: 6px; color: #f8fafc; }"
         "QMenu::item:selected { background-color: rgba(37,99,235,0.34); color: #FFFFFF; }"
     )
-    QPixmapCache.setCacheLimit(64 * 1024)  # Ограничение кэша обложек в ОЗУ до 64 МБ
+    QPixmapCache.setCacheLimit(131072)  # Ограничение кэша обложек в ОЗУ до 128 МБ
     # Single-instance guard: повторный запуск exe не дублирует окно/мини-плеер, а восстанавливает основное окно
     srv_name = "DopamineSpekPlayerSingleInstanceV1"
     probe = QLocalSocket()
