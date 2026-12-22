@@ -208,9 +208,10 @@ class MpvMediaPlayer(QObject):
                 "audio_display": "no",
                 "ytdl": False,
                 "cache": "yes",
-                "demuxer_max_bytes": "32MiB",
-                "demuxer_readahead_secs": 15,
-                "network_timeout": 10,
+                "cache_secs": 1.5,
+                "demuxer_max_bytes": "16MiB",
+                "demuxer_readahead_secs": 5,
+                "network_timeout": 5,
                 "gapless_audio": "yes",
                 "hr_seek": "yes",
                 "keep_open": "no",
@@ -227,12 +228,18 @@ class MpvMediaPlayer(QObject):
             tuned_kwargs.update({
                 "audio_buffer": 0.15,
                 "hr_seek_framedrop": "no",
+                "prefetch_playlist": "yes",
                 "demuxer_lavf_o": "reconnect=1,reconnect_streamed=1,reconnect_delay_max=3",
             })
             try:
                 self._mpv = _mpv_mod.MPV(**tuned_kwargs)
             except Exception:
-                self._mpv = _mpv_mod.MPV(**base_kwargs)
+                try:
+                    self._mpv = _mpv_mod.MPV(**base_kwargs)
+                except Exception:
+                    minimal_kwargs = dict(base_kwargs)
+                    minimal_kwargs.pop("cache_secs", None)
+                    self._mpv = _mpv_mod.MPV(**minimal_kwargs)
             self._mpv_ok = True
 
             @self._mpv.event_callback("end-file")
@@ -2996,14 +3003,7 @@ class LyricsOverlayWidget(QFrame):
             "stop:0 rgba(30,41,59,0.72), stop:1 rgba(15,23,42,0.88)); "
             "border-radius: 18px; border: none;"
         )
-        try:
-            cov_shadow = QGraphicsDropShadowEffect(self.cov_lbl)
-            cov_shadow.setBlurRadius(38)
-            cov_shadow.setOffset(0, 14)
-            cov_shadow.setColor(QColor(0, 0, 0, 155))
-            self.cov_lbl.setGraphicsEffect(cov_shadow)
-        except Exception:
-            pass
+        # Без программного QGraphicsDropShadowEffect — 0% лишней нагрузки при первом открытии текста песни
         ll.addWidget(self.cov_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
         ll.addSpacing(20)
@@ -19786,10 +19786,14 @@ class DopamineSpekWindow(QMainWindow):
         if not getattr(self, "deezer_tg_enabled", False) or not q:
             return
         self._switch_view("deezertg")
-        panel = self._ensure_deezer_tg_panel()
-        if hasattr(panel, "search_edit"):
-            panel.search_edit.setText(q)
-            QTimer.singleShot(80, panel._on_search_clicked)
+        def _apply_tg_q(_q: str = q) -> None:
+            if self.active_tab != "deezertg":
+                return
+            panel = self._ensure_deezer_tg_panel()
+            if hasattr(panel, "search_edit"):
+                panel.search_edit.setText(_q)
+                QTimer.singleShot(80, panel._on_search_clicked)
+        QTimer.singleShot(20, _apply_tg_q)
 
     def _switch_view(self, key: str) -> None:
         self._dismiss_popups()
@@ -19798,14 +19802,19 @@ class DopamineSpekWindow(QMainWindow):
         self.active_tab = key
         self._selected_tab_key = key
         self.nav_bar.set_active(key)
+        tok = int(getattr(self, "_view_switch_token", 0)) + 1
+        self._view_switch_token = tok
+
+        def _still_active(expected_key: str = key, expected_tok: int = tok) -> bool:
+            return self.active_tab == expected_key and int(getattr(self, "_view_switch_token", 0)) == expected_tok
 
         if key != "directcut":
             self.directcut_panel.stop_preview()
         if hasattr(self, "recent_banner"):
             self.recent_banner.setVisible(key == "tracks" and self.sidebar_filter == "recent_added" and self.grid_category == "tracks")
 
+        # 1) Мгновенно (0 мс) переключаем страницу QStackedWidget — без построения карточек/таблиц в том же кадре!
         if key == "tracks" or self._find_custom_section(key) is not None:
-            # Мгновенное переключение готовой таблицы в QStackedWidget (0 мс, без пересборки и чтения диска!)
             self.stack.setCurrentIndex(0)
             cur_sig = (
                 self.active_tab,
@@ -19820,31 +19829,42 @@ class DopamineSpekWindow(QMainWindow):
                 self.youtube_clips_enabled,
             )
             if getattr(self, "_library_dirty", False) or getattr(self, "_table_dirty", True) or getattr(self, "_last_table_sig", None) != cur_sig:
-                self._refresh_table()
-                self._table_dirty = False
-                self._library_dirty = False
-                self._last_table_sig = cur_sig
+                def _run_tracks(_sig=cur_sig) -> None:
+                    if not _still_active():
+                        return
+                    self._refresh_table()
+                    self._table_dirty = False
+                    self._library_dirty = False
+                    self._last_table_sig = _sig
+                QTimer.singleShot(0, _run_tracks)
         elif key == "stats":
-            # 0 мс: сначала переключаем страницу, пересчёт только при реальных изменениях (_stats_dirty)
             self.stack.setCurrentIndex(8)
             if getattr(self, "_stats_dirty", True) or not getattr(self, "_stats_loaded_once", False):
-                self.stats_panel.refresh()
-                self._stats_dirty = False
-                self._stats_loaded_once = True
+                def _run_stats() -> None:
+                    if not _still_active():
+                        return
+                    self.stats_panel.refresh()
+                    self._stats_dirty = False
+                    self._stats_loaded_once = True
+                QTimer.singleShot(0, _run_stats)
         elif key == "trash":
             self.stack.setCurrentIndex(9)
-            self._refresh_trash_panel()
+            QTimer.singleShot(0, lambda: self._refresh_trash_panel() if _still_active() else None)
         elif key == "spek":
             if not getattr(self, "spek_enabled", True):
                 self._switch_view("tracks")
                 return
             self.stack.setCurrentIndex(1)
             self._spek_loaded_once = True
-            cur_meta = self._get_track_by_path(self.current_playing_path)
-            if cur_meta:
-                self._start_spek_analysis(cur_meta)
-            elif self.filtered_tracks:
-                self._start_spek_analysis(self.filtered_tracks[0])
+            def _run_spek() -> None:
+                if not _still_active():
+                    return
+                cur_meta = self._get_track_by_path(self.current_playing_path)
+                if cur_meta:
+                    self._start_spek_analysis(cur_meta)
+                elif self.filtered_tracks:
+                    self._start_spek_analysis(self.filtered_tracks[0])
+            QTimer.singleShot(0, _run_spek)
         elif key == "directcut":
             if not getattr(self, "directcut_enabled", True):
                 self._switch_view("tracks")
@@ -19852,40 +19872,60 @@ class DopamineSpekWindow(QMainWindow):
             self.stack.setCurrentIndex(4)
             self._dc_loaded_once = True
             if not self.directcut_panel.current_meta:
-                cur_meta = self._get_track_by_path(self.current_playing_path)
-                if cur_meta:
-                    self.directcut_panel.load_track(cur_meta)
-                elif self.filtered_tracks:
-                    self.directcut_panel.load_track(self.filtered_tracks[0])
+                def _run_dc() -> None:
+                    if not _still_active() or self.directcut_panel.current_meta:
+                        return
+                    cur_meta = self._get_track_by_path(self.current_playing_path)
+                    if cur_meta:
+                        self.directcut_panel.load_track(cur_meta)
+                    elif self.filtered_tracks:
+                        self.directcut_panel.load_track(self.filtered_tracks[0])
+                QTimer.singleShot(0, _run_dc)
         elif key == "playlists":
             self.stack.setCurrentIndex(2)
             if getattr(self, "_playlists_dirty", True):
-                self._refresh_saved_playlists()
-                self._playlists_dirty = False
+                def _run_pl() -> None:
+                    if not _still_active():
+                        return
+                    self._refresh_saved_playlists()
+                    self._playlists_dirty = False
+                QTimer.singleShot(0, _run_pl)
         elif key == "ratings":
             self.stack.setCurrentIndex(5)
             if getattr(self, "_ratings_dirty", True):
-                self._refresh_ratings_panel()
-                self._ratings_dirty = False
+                def _run_rat() -> None:
+                    if not _still_active():
+                        return
+                    self._refresh_ratings_panel()
+                    self._ratings_dirty = False
+                QTimer.singleShot(0, _run_rat)
         elif key == "listenlater":
             self.stack.setCurrentIndex(6)
             if getattr(self, "_listenlater_dirty", True):
-                self._refresh_listenlater_panel()
-                self._listenlater_dirty = False
+                def _run_ll() -> None:
+                    if not _still_active():
+                        return
+                    self._refresh_listenlater_panel()
+                    self._listenlater_dirty = False
+                QTimer.singleShot(0, _run_ll)
         elif key == "album":
             self.stack.setCurrentIndex(7)
-            self._refresh_album_panel()
+            QTimer.singleShot(0, lambda: self._refresh_album_panel() if _still_active() else None)
         elif key == "artist":
             self.stack.setCurrentIndex(10)
-            self._refresh_artist_panel()
+            QTimer.singleShot(0, lambda: self._refresh_artist_panel() if _still_active() else None)
         elif key == "discographies":
             self.stack.setCurrentIndex(11)
             if getattr(self, "_disco_dirty", True) or not getattr(self, "_disco_loaded_once", False):
-                self._refresh_discographies_panel()
-                self._disco_dirty = False
-                self._disco_loaded_once = True
+                def _run_disco() -> None:
+                    if not _still_active():
+                        return
+                    self._refresh_discographies_panel()
+                    self._disco_dirty = False
+                    self._disco_loaded_once = True
+                QTimer.singleShot(0, _run_disco)
         elif key == "lyrics":
-            lp = self._ensure_lyrics_panel()
+            # Сначала мгновенно показываем слот, саму панель создаём/обновляем в следующем тике
             self.stack.setCurrentIndex(12)
             if hasattr(self, "bottom_bar"):
                 self.bottom_bar.setVisible(False)
@@ -19893,33 +19933,50 @@ class DopamineSpekWindow(QMainWindow):
                 self.main_lyrics_btn.blockSignals(True)
                 self.main_lyrics_btn.setChecked(True)
                 self.main_lyrics_btn.blockSignals(False)
-            lp.sync_from_host()
-            if self.auto_lyrics_enabled:
-                self._ensure_lyrics_loaded_for_current(force_online=False)
+            def _run_lyrics() -> None:
+                if not _still_active():
+                    return
+                lp = self._ensure_lyrics_panel()
+                lp.sync_from_host()
+                if self.auto_lyrics_enabled:
+                    self._ensure_lyrics_loaded_for_current(force_online=False)
+            QTimer.singleShot(0, _run_lyrics)
         elif key == "deezertg":
             if not getattr(self, "deezer_tg_enabled", False):
                 self._switch_view("tracks")
                 return
-            p_tg = self._ensure_deezer_tg_panel()
             self.stack.setCurrentIndex(13)
-            p_tg.on_activated()
+            def _run_tg() -> None:
+                if not _still_active():
+                    return
+                p_tg = self._ensure_deezer_tg_panel()
+                p_tg.on_activated()
+            QTimer.singleShot(0, _run_tg)
         elif key == "abtest":
             if not getattr(self, "ab_test_enabled", False):
                 self._switch_view("tracks")
                 return
-            p_ab = self._ensure_ab_test_panel()
             self.stack.setCurrentIndex(14)
-            p_ab.on_activated()
+            def _run_ab() -> None:
+                if not _still_active():
+                    return
+                p_ab = self._ensure_ab_test_panel()
+                p_ab.on_activated()
+            QTimer.singleShot(0, _run_ab)
         elif key == "mra":
             if not getattr(self, "mra_enabled", False):
                 self._switch_view("tracks")
                 return
-            p_mra = self._ensure_mra_panel()
             self.stack.setCurrentIndex(15)
-            p_mra.on_activated()
+            def _run_mra() -> None:
+                if not _still_active():
+                    return
+                p_mra = self._ensure_mra_panel()
+                p_mra.on_activated()
+            QTimer.singleShot(0, _run_mra)
         elif key == "settings":
             self.stack.setCurrentIndex(3)
-            self._sync_settings_ui()
+            QTimer.singleShot(0, lambda: self._sync_settings_ui() if _still_active() else None)
         if key != "lyrics" and hasattr(self, "bottom_bar"):
             self.bottom_bar.setVisible(True)
         if key != "deezertg" and getattr(self, "deezer_tg_panel", None) is not None:
@@ -20846,7 +20903,7 @@ class DopamineSpekWindow(QMainWindow):
                 is_error=False,
             )
             self._refresh_table()
-            self._prefetch_online_stream_urls(cached_items[:8])
+            self._prefetch_online_stream_urls(cached_items[:4])
             return
         if not force and q == getattr(self, "_online_search_query_last", "") and self._online_search_results:
             return
@@ -20900,8 +20957,8 @@ class DopamineSpekWindow(QMainWindow):
             self._refresh_table()
             for it in items[:15]:
                 self._schedule_online_cover_download(it)
-            # Параллельная предзагрузка точных потоковых ссылок для первых 6 треков (старт за 0.3–1 сек)
-            self._prefetch_online_stream_urls(items[:6])
+            # Параллельная предзагрузка точных потоковых ссылок для первых 4 треков (мгновенный старт на libmpv)
+            self._prefetch_online_stream_urls(items[:4])
 
         def _on_error(err_msg: str, is_missing: bool) -> None:
             if not getattr(self, "online_mode_enabled", False):
@@ -20939,9 +20996,9 @@ class DopamineSpekWindow(QMainWindow):
         th.start()
 
     def _prefetch_online_stream_urls(self, items: List[TrackMeta]) -> None:
-        """Параллельная предзагрузка точных прямых аудиоссылок для первых 6 треков списка (старт 0.3–1 сек)."""
+        """Фоновая предзагрузка прямых аудиоссылок для первых 4 треков (мгновенный старт на libmpv)."""
         candidates = [
-            m for m in (items or [])[:6]
+            m for m in (items or [])[:4]
             if getattr(m, "is_online", False)
             and m.online_id
             and m.path not in self._online_stream_cache
@@ -20952,6 +21009,17 @@ class DopamineSpekWindow(QMainWindow):
         for m in candidates:
             self._online_preload_inflight.add(m.path)
 
+        def _warm_stream_tls(url_str: str) -> None:
+            try:
+                req = urllib.request.Request(
+                    url_str,
+                    headers={"User-Agent": "DopamineSpekPlayer/1.0", "Range": "bytes=0-32767"},
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    resp.read(16384)
+            except Exception:
+                pass
+
         def _worker_batch(batch: List[TrackMeta]) -> None:
             from concurrent.futures import ThreadPoolExecutor
 
@@ -20961,18 +21029,19 @@ class DopamineSpekWindow(QMainWindow):
                         return
                     src = getattr(meta, "online_source", "youtube") or "youtube"
                     if src == "discogs":
-                        _wu, s_url, _v, _t = _resolve_rare_release_youtube(meta.artist, meta.title, timeout_sec=6)
+                        _wu, s_url, _v, _t = _resolve_rare_release_youtube(meta.artist, meta.title, timeout_sec=5)
                     elif src in ("deezer", "itunes"):
-                        s_url = _resolve_catalog_track_stream_url(meta.artist, meta.title, float(meta.duration_sec or 0.0), timeout_sec=6)
+                        s_url = _resolve_catalog_track_stream_url(meta.artist, meta.title, float(meta.duration_sec or 0.0), timeout_sec=5)
                     else:
-                        s_url = _extract_stream_url_fast(meta.online_id, src, timeout_sec=6)
+                        s_url = _extract_stream_url_fast(meta.online_id, src, timeout_sec=5)
                     if s_url and s_url.startswith("http"):
                         self._online_stream_cache[meta.path] = s_url
+                        _warm_stream_tls(s_url)
                 finally:
                     self._online_preload_inflight.discard(meta.path)
 
             try:
-                with ThreadPoolExecutor(max_workers=min(6, max(1, len(batch)))) as pool:
+                with ThreadPoolExecutor(max_workers=min(4, max(1, len(batch)))) as pool:
                     for m in batch:
                         pool.submit(_resolve_one, m)
             except Exception:
@@ -21787,14 +21856,25 @@ class DopamineSpekWindow(QMainWindow):
 
                     def _bg_preload() -> None:
                         try:
-                            if _src in ("deezer", "itunes"):
-                                s_url = _resolve_catalog_track_stream_url(_art, _ttl, _dur, timeout_sec=3)
+                            if _src == "discogs":
+                                _wu, s_url, _v, _t = _resolve_rare_release_youtube(_art, _ttl, timeout_sec=4)
+                            elif _src in ("deezer", "itunes"):
+                                s_url = _resolve_catalog_track_stream_url(_art, _ttl, _dur, timeout_sec=4)
                             else:
-                                s_url = _extract_stream_url_fast(_sid, _src, timeout_sec=3)
-                            if s_url:
+                                s_url = _extract_stream_url_fast(_sid, _src, timeout_sec=4)
+                            if s_url and s_url.startswith("http"):
                                 self._online_stream_cache[_tp] = s_url
                                 if self._preloaded_next_path == _tp:
                                     self._preloaded_next_url = QUrl(s_url)
+                                try:
+                                    req = urllib.request.Request(
+                                        s_url,
+                                        headers={"User-Agent": "DopamineSpekPlayer/1.0", "Range": "bytes=0-32767"},
+                                    )
+                                    with urllib.request.urlopen(req, timeout=3) as resp:
+                                        resp.read(16384)
+                                except Exception:
+                                    pass
                         finally:
                             self._online_preload_inflight.discard(_tp)
 
@@ -24743,6 +24823,8 @@ class DopamineSpekWindow(QMainWindow):
         sel_idx = max(0, min(len(alb_list) - 1, getattr(self, "artist_active_album_idx", 0)))
         self.artist_active_album_idx = sel_idx
         active_key, active_tracks = alb_list[sel_idx]
+        if any(getattr(t, "is_online", False) for t in active_tracks[:4]):
+            self._prefetch_online_stream_urls(active_tracks[:4])
 
         # Загружаем реальное фото и баннер артиста (Deezer -> TheAudioDB -> Wikipedia)
         online_photo = self._artist_cached_photo(artist)
@@ -26036,6 +26118,8 @@ class DopamineSpekWindow(QMainWindow):
             self.alb_count_lbl.setText("0 треков")
             self.alb_tracks_layout.addStretch()
             return
+        if any(getattr(t, "is_online", False) for t in atr[:4]):
+            self._prefetch_online_stream_urls(atr[:4])
         first = atr[0]
         alb_title = first.album or "Без альбома"
         alb_artist = first.album_artist or first.artist
