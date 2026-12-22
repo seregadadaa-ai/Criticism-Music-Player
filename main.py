@@ -255,7 +255,9 @@ def _check_soundtrack_tag_on_disk(file_path: str) -> bool:
                         for rv in raw_vals:
                             s_rv = str(rv).strip()
                             if _is_soundtrack_token(s_rv) or (
-                                kl in ("soundtrack", "txxx:soundtrack") and s_rv.lower() in ("1", "true", "yes", "да")
+                                (kl in ("soundtrack", "txxx:soundtrack") or kl.endswith(":soundtrack"))
+                                and bool(s_rv)
+                                and s_rv.lower() not in ("0", "false", "no", "нет", "none", "null")
                             ):
                                 found = True
                                 break
@@ -277,6 +279,37 @@ def _normalize_genre(raw: str, _album: str = "") -> str:
     return g
 
 
+def _is_bonus_track_meta(tr: "TrackMeta") -> bool:
+    """Определяет бонус-трек по тегам, названию трека, альбома или папке."""
+    blob = " ".join([
+        str(getattr(tr, "title", "") or ""),
+        str(getattr(tr, "album", "") or ""),
+        str(getattr(tr, "genre", "") or ""),
+        str(getattr(tr, "comment", "") or ""),
+        os.path.basename(os.path.dirname(str(getattr(tr, "path", "") or ""))),
+        os.path.basename(str(getattr(tr, "path", "") or "")),
+    ]).lower()
+    return bool(re.search(r"\bbonus(?:\s+track|\s+edition|\s+disc)?\b|бонус(?:-трек|\s+трек)?", blob))
+
+
+def _base_album_match_name(album_name: str) -> str:
+    """Очищает название альбома для сопоставления бонус-треков с базовой (первой) версией."""
+    s = _strip_disc_suffix(album_name or "").strip().lower()
+    s = re.sub(
+        r"\s*[\(\[][^)\]]*(?:bonus|бонус|deluxe|expanded|special|anniversary|collector|edition|remaster(?:ed)?|reissue)[^)\]]*[\)\]]",
+        "",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(
+        r"\s*[-–—]\s*(?:bonus|бонус|deluxe|expanded|special|edition|remaster(?:ed)?).*$",
+        "",
+        s,
+        flags=re.I,
+    )
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _classify_release_type(
     album_name: str,
     folder_path: str = "",
@@ -284,16 +317,25 @@ def _classify_release_type(
     in_extras_folder: bool = False,
     folder_category: str = "",
 ) -> Tuple[str, str]:
-    """Определяет тип релиза ('АЛЬБОМ' | 'СИНГЛ' | 'EP' | 'LIVE' | 'ИНСТРУМЕНТАЛ')
-    и одну из 5 раздельных групп ('albums' | 'singles' | 'ep' | 'live' | 'instrumental')."""
+    """Определяет тип релиза ('АЛЬБОМ' | 'СИНГЛ' | 'EP' | 'LIVE' | 'ИНСТРУМЕНТАЛ' | 'DELUXE' | 'DEMO' | 'UNRELEASED')
+    и одну из 8 раздельных групп."""
     combined = f"{album_name or ''} {os.path.basename(folder_path or '')}".lower()
     fc = (folder_category or "").strip().lower()
     is_live = bool(re.search(r"\b(live|concert|in concert|unplugged|tour|festival)\b|лайв|концерт", combined))
     is_inst = bool(re.search(r"\b(instrumental|instrumentals|score|orchestral|karaoke)\b|инструментал|минус", combined))
     is_ep = bool(re.search(r"\(ep\)|\bep\b|мини-альбом", combined))
     is_single = bool(re.search(r"\bsingle\b|сингл", combined))
+    is_deluxe = bool(re.search(r"\b(deluxe|expanded|super deluxe|collector'?s edition)\b|делюкс", combined))
+    is_demo = bool(re.search(r"\b(demo|demos|rough mix|rehearsal)\b|демо", combined))
+    is_unrel = bool(re.search(r"\b(unreleased|vault|outtakes?|b-?sides?|rare|rarities)\b|неизданн", combined))
 
-    # 1. Приоритет явной категории папки, выбранной пользователем (5 раздельных групп)
+    # 1. Приоритет явной категории папки, выбранной пользователем (8 раздельных групп)
+    if fc == "deluxe":
+        return ("DELUXE", "deluxe")
+    if fc == "demo":
+        return ("DEMO", "demo")
+    if fc == "unreleased":
+        return ("UNRELEASED", "unreleased")
     if fc == "live":
         return ("LIVE", "live")
     if fc == "instrumental":
@@ -311,9 +353,21 @@ def _classify_release_type(
             return ("ИНСТРУМЕНТАЛ", "instrumental")
         if is_ep:
             return ("EP", "ep")
+        if is_deluxe:
+            return ("DELUXE", "deluxe")
+        if is_demo:
+            return ("DEMO", "demo")
+        if is_unrel:
+            return ("UNRELEASED", "unreleased")
         return ("АЛЬБОМ", "albums")
 
     # 2. Автоопределение по названию папки/тегам/числу треков
+    if is_unrel:
+        return ("UNRELEASED", "unreleased")
+    if is_demo:
+        return ("DEMO", "demo")
+    if is_deluxe:
+        return ("DELUXE", "deluxe")
     if is_live:
         return ("LIVE", "live")
     if is_inst:
@@ -330,6 +384,9 @@ def _release_badge_style(rel_type: str) -> Tuple[str, str]:
     return {
         "LIVE": ("#FCD34D", "rgba(245,158,11,0.16)"),
         "ИНСТРУМЕНТАЛ": ("#C4B5FD", "rgba(139,92,246,0.16)"),
+        "DELUXE": ("#F9A8D4", "rgba(236,72,153,0.18)"),
+        "DEMO": ("#FDBA74", "rgba(249,115,22,0.18)"),
+        "UNRELEASED": ("#5EEAD4", "rgba(20,184,166,0.18)"),
         "EP": ("#67E8F9", "rgba(6,182,212,0.16)"),
         "СИНГЛ": ("#93C5FD", "rgba(59,130,246,0.16)"),
         "АЛЬБОМ": ("#CBD5E1", "rgba(148,163,184,0.14)"),
@@ -438,6 +495,21 @@ class AddDiscographyDialog(QDialog):
             "Опциональная папка с инструменталами и минусами...",
             "Инструменталы",
         )
+        self.ed_deluxe = _add_dir_field(
+            "Deluxe Album (Делюкс-издания) (необязательно)",
+            "Опциональная папка с Deluxe / расширенными изданиями...",
+            "Deluxe Album (Делюкс-издания)",
+        )
+        self.ed_demo = _add_dir_field(
+            "Демо (Demo) (необязательно)",
+            "Опциональная папка с демо-записями (Demo)...",
+            "Демо (Demo)",
+        )
+        self.ed_unreleased = _add_dir_field(
+            "Неизданное (Unreleased) (необязательно)",
+            "Опциональная папка с неизданными треками (Unreleased)...",
+            "Неизданное (Unreleased)",
+        )
 
         self.err_lbl = QLabel("", self)
         self.err_lbl.setStyleSheet("color: #F87171; font-size: 11.5px; border: none;")
@@ -470,6 +542,9 @@ class AddDiscographyDialog(QDialog):
             (self.ed_ep.text().strip(), "EP"),
             (self.ed_live.text().strip(), "Лайвы"),
             (self.ed_instrumental.text().strip(), "Инструменталы"),
+            (self.ed_deluxe.text().strip(), "Deluxe Album (Делюкс-издания)"),
+            (self.ed_demo.text().strip(), "Демо (Demo)"),
+            (self.ed_unreleased.text().strip(), "Неизданное (Unreleased)"),
         ]
         if not any(p for p, _lbl in fields):
             self.err_lbl.setText("Укажите хотя бы одну папку.")
@@ -487,6 +562,9 @@ class AddDiscographyDialog(QDialog):
             "ep": os.path.normpath(self.ed_ep.text().strip()) if self.ed_ep.text().strip() else "",
             "live": os.path.normpath(self.ed_live.text().strip()) if self.ed_live.text().strip() else "",
             "instrumental": os.path.normpath(self.ed_instrumental.text().strip()) if self.ed_instrumental.text().strip() else "",
+            "deluxe": os.path.normpath(self.ed_deluxe.text().strip()) if self.ed_deluxe.text().strip() else "",
+            "demo": os.path.normpath(self.ed_demo.text().strip()) if self.ed_demo.text().strip() else "",
+            "unreleased": os.path.normpath(self.ed_unreleased.text().strip()) if self.ed_unreleased.text().strip() else "",
         }
 
     def get_folders(self) -> Tuple[str, str]:
@@ -1852,21 +1930,80 @@ def _clean_lyrics_query(artist: str, title: str) -> Tuple[str, str]:
     return a, t
 
 
-def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec: float = 0.0) -> Tuple[str, bool]:
+def _strip_leading_track_num(title: str) -> str:
+    """Убирает номер трека в начале строки ('12. 7 Days To The Wolves' -> '7 Days To The Wolves')."""
+    t = (title or "").strip()
+    t = re.sub(r"^(?:\d{1,3}\s*[-–—._)]\s*|\d{1,2}\s+)(?=[A-Za-zА-Яа-яЁё0-9])", "", t)
+    t = re.sub(r"\s+", " ", t).strip(" -–—_")
+    return t or (title or "").strip()
+
+
+def _infer_artist_and_title_from_path(file_path: str, raw_artist: str = "", raw_title: str = "") -> Tuple[str, str]:
+    """Определяет исполнителя из имени файла / структуры папок, если тег artist пуст или 'Неизвестный исполнитель'.
+    Также очищает номер трека в начале названия (например, '12. 7 Days To The Wolves')."""
+    a = (raw_artist or "").strip()
+    t = (raw_title or "").strip()
+    p = Path(file_path) if file_path else None
+    if p is not None and not t:
+        t = p.stem
+    t_clean = _strip_leading_track_num(t)
+
+    if _is_unknown_artist(a) and p is not None:
+        # 1) Имя файла вида "Artist - Title"
+        stem_clean = _strip_leading_track_num(p.stem)
+        m_file = re.match(r"^(.{2,60}?)\s*[-–—]\s*(.{2,})$", stem_clean)
+        if m_file:
+            cand_a, cand_t = m_file.group(1).strip(), m_file.group(2).strip()
+            if cand_a and not cand_a.isdigit() and not _is_unknown_artist(cand_a):
+                a = cand_a
+                if not raw_title or _strip_leading_track_num(raw_title).lower() == stem_clean.lower():
+                    t_clean = _strip_leading_track_num(cand_t)
+
+        # 2) Структура папок: Artist - Album/12. Track.mp3 или Artist/Album/12. Track.mp3
+        if _is_unknown_artist(a):
+            generic_dirs = {
+                "music", "downloads", "desktop", "users", "documents", "audio", "tracks",
+                "albums", "songs", "flac", "mp3", "wav", "lossless", "discography", "ost",
+                "музыка", "загрузки", "рабочий стол", "треки", "альбомы", "дискография",
+                "новое", "разное", "favorites", "favorite", "soundtracks", "саундтреки",
+            }
+            skip_disc = re.compile(r"^(?:cd|disc|disk|part|vol)\s*\d+$", flags=re.I)
+            parts = [x.strip() for x in p.parts[:-1] if x and ":" not in x and x not in ("/", "\\")]
+            meaningful = [d for d in parts if d.lower() not in generic_dirs and not skip_disc.match(d)]
+            if meaningful:
+                parent_dir = meaningful[-1]
+                # Формат "Artist - Album" или "Artist - (Year) Album"
+                m_dir = re.match(r"^(.{2,60}?)\s+[-–—]\s+(.+)$", parent_dir)
+                if m_dir:
+                    cand_a = m_dir.group(1).strip()
+                    if cand_a and not re.match(r"^\d{4}$", cand_a) and not _is_unknown_artist(cand_a):
+                        a = cand_a
+                elif len(meaningful) >= 2:
+                    # Формат ...\Artist\Album\Track.mp3
+                    cand_a = meaningful[-2].strip()
+                    if cand_a and not re.match(r"^\d{4}$", cand_a) and not _is_unknown_artist(cand_a):
+                        a = cand_a
+    if _is_unknown_artist(a):
+        a = ""
+    return a, (t_clean or t)
+
+
+def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec: float = 0.0, file_path: str = "") -> Tuple[str, bool]:
     """Ищет синхронизированный текст трека через LRCLIB API:
-    - не ищет, если исполнитель пуст или «Неизвестный исполнитель»;
-    - принимает результат ТОЛЬКО при строгом совпадении исполнителя и названия трека;
+    - определяет артиста из папок/имени файла, если тег пуст;
+    - очищает номер трека в начале ('12. 7 Days To The Wolves' -> '7 Days To The Wolves');
+    - при отсутствии артиста или промахе строгого поиска делает чистый фолбэк-поиск по названию трека;
     - отдаёт приоритет варианту с совпадением длительности <= 3 сек."""
-    raw_a = (artist or "").strip()
-    raw_t = (title or "").strip()
-    if _is_unknown_artist(raw_a):
-        return "", False
+    raw_a, raw_t = _infer_artist_and_title_from_path(file_path, artist or "", title or "")
+    has_artist = bool(raw_a and not _is_unknown_artist(raw_a))
     clean_a, clean_t = _clean_lyrics_query(raw_a, raw_t)
+    clean_t = _strip_leading_track_num(clean_t or raw_t)
     if _is_unknown_artist(clean_a):
-        return "", False
+        clean_a = ""
+        has_artist = False
     primary_a = re.split(r"\s*(?:,|&|;|/|×|\band\b|\bwith\b)\s*", clean_a, maxsplit=1)[0].strip() if clean_a else ""
-    t_query = clean_t or raw_t
-    if not t_query or not primary_a:
+    t_query = clean_t or _strip_leading_track_num(raw_t)
+    if not t_query:
         return "", False
     clean_alb = re.sub(r"\s*[\(\[][^)\]]*(?:remaster|deluxe|bonus|edition|disc\s*\d+|cd\s*\d+)[^)\]]*[\)\]]", "", (album or "").strip(), flags=re.I).strip()
     if not _is_valid_album_name(clean_alb):
@@ -1878,27 +2015,31 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
 
     want_artists = {k for k in (_norm_key(clean_a), _norm_key(primary_a), _norm_key(raw_a)) if k}
     want_title = _norm_key(t_query)
-    if not want_artists or not want_title:
+    if not want_title:
         return "", False
 
-    def _strict_match(item: dict) -> bool:
+    def _match_item(item: dict, require_artist: bool = True) -> bool:
         got_a_raw = str(item.get("artistName") or "").strip()
         got_t_raw = str(item.get("trackName") or "").strip()
-        if not got_a_raw or not got_t_raw:
+        if not got_t_raw:
             return False
         got_ca, got_ct = _clean_lyrics_query(got_a_raw, got_t_raw)
-        got_pa = re.split(r"\s*(?:,|&|;|/|×|\band\b|\bwith\b)\s*", got_ca, maxsplit=1)[0].strip() if got_ca else ""
-        got_a_keys = {k for k in (_norm_key(got_a_raw), _norm_key(got_ca), _norm_key(got_pa)) if k}
+        got_ct = _strip_leading_track_num(got_ct)
         got_t_keys = {k for k in (_norm_key(got_t_raw), _norm_key(got_ct)) if k}
-        if not (want_artists & got_a_keys):
-            return False
         if want_title not in got_t_keys:
             return False
+        if require_artist and want_artists:
+            if not got_a_raw:
+                return False
+            got_pa = re.split(r"\s*(?:,|&|;|/|×|\band\b|\bwith\b)\s*", got_ca, maxsplit=1)[0].strip() if got_ca else ""
+            got_a_keys = {k for k in (_norm_key(got_a_raw), _norm_key(got_ca), _norm_key(got_pa)) if k}
+            if not (want_artists & got_a_keys):
+                return False
         return True
 
     target_dur = float(duration_sec or 0.0)
     has_dur = target_dur > 5.0
-    headers = {"User-Agent": "DopamineSpekPlayer/1.3 (https://lrclib.net)"}
+    headers = {"User-Agent": "DopamineSpekPlayer/1.4 (https://lrclib.net)"}
 
     def _dur_diff(item: dict) -> float:
         if not has_dur:
@@ -1918,7 +2059,7 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
         if s_lyr:
             if not has_dur or diff <= 3.0:
                 return (0, diff)
-            if diff <= 8.0:
+            if diff <= 10.0:
                 return (1, diff)
             return (2, diff)
         if p_lyr:
@@ -1929,10 +2070,10 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
 
     candidates: List[dict] = []
 
-    def _add_candidate(obj: dict) -> bool:
+    def _add_candidate(obj: dict, require_artist: bool = True) -> bool:
         if not isinstance(obj, dict):
             return False
-        if not _strict_match(obj):
+        if not _match_item(obj, require_artist=require_artist):
             return False
         s_lyr = str(obj.get("syncedLyrics") or "").strip()
         p_lyr = str(obj.get("plainLyrics") or "").strip()
@@ -1943,55 +2084,83 @@ def _fetch_lyrics_online(artist: str, title: str, album: str = "", duration_sec:
             return True
         return False
 
-    # 1. Точный запрос /api/get
-    get_variants: List[Dict[str, str]] = []
-    for a_cand in dict.fromkeys([clean_a, primary_a, raw_a]):
-        if a_cand and not _is_unknown_artist(a_cand):
-            if has_dur:
-                p1: Dict[str, str] = {"track_name": t_query, "artist_name": a_cand, "duration": str(int(round(target_dur)))}
-                if clean_alb:
-                    p1["album_name"] = clean_alb
-                get_variants.append(p1)
-                if clean_alb:
-                    get_variants.append({"track_name": t_query, "artist_name": a_cand, "duration": str(int(round(target_dur)))})
-            get_variants.append({"track_name": t_query, "artist_name": a_cand})
+    # 1. Точный запрос /api/get (если определён исполнитель)
+    if has_artist:
+        get_variants: List[Dict[str, str]] = []
+        for a_cand in dict.fromkeys([clean_a, primary_a, raw_a]):
+            if a_cand and not _is_unknown_artist(a_cand):
+                if has_dur:
+                    p1: Dict[str, str] = {"track_name": t_query, "artist_name": a_cand, "duration": str(int(round(target_dur)))}
+                    if clean_alb:
+                        p1["album_name"] = clean_alb
+                    get_variants.append(p1)
+                    if clean_alb:
+                        get_variants.append({"track_name": t_query, "artist_name": a_cand, "duration": str(int(round(target_dur)))})
+                get_variants.append({"track_name": t_query, "artist_name": a_cand})
 
-    for params in get_variants[:4]:
+        for params in get_variants[:4]:
+            try:
+                url = "https://lrclib.net/api/get?" + urllib.parse.urlencode(params)
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=7) as resp:
+                    obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(obj, dict) and _add_candidate(obj, require_artist=True):
+                    return str(obj["syncedLyrics"]).strip(), True
+            except Exception:
+                continue
+
+        # 2. Поиск /api/search с исполнителем и очищенным названием
+        search_queries: List[str] = []
+        if clean_a and t_query:
+            search_queries.append(f"{clean_a} {t_query}")
+        if primary_a and primary_a != clean_a and t_query:
+            search_queries.append(f"{primary_a} {t_query}")
+        if raw_a and raw_t and f"{raw_a} {raw_t}" not in search_queries:
+            search_queries.append(f"{raw_a} {raw_t}")
+
+        for q in search_queries[:3]:
+            try:
+                url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q})
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=7) as resp:
+                    items = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict):
+                            _add_candidate(item, require_artist=True)
+                    if candidates:
+                        best_so_far = min(candidates, key=_rank_candidate)
+                        if _rank_candidate(best_so_far)[0] == 0:
+                            return str(best_so_far["syncedLyrics"]).strip(), True
+            except Exception:
+                continue
+
+    # 3. Фолбэк: поиск по очищенному названию трека (например, "7 Days To The Wolves"),
+    # если артист не был указан в тегах или строгий запрос не дал совпадений
+    if not candidates:
         try:
-            url = "https://lrclib.net/api/get?" + urllib.parse.urlencode(params)
+            url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"track_name": t_query})
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                obj = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if isinstance(obj, dict) and _add_candidate(obj):
-                return str(obj["syncedLyrics"]).strip(), True
-        except Exception:
-            continue
-
-    # 2. Поиск /api/search строго с именем исполнителя И названием (без поиска только по одному названию!)
-    search_queries: List[str] = []
-    if clean_a and clean_t:
-        search_queries.append(f"{clean_a} {clean_t}")
-    if primary_a and primary_a != clean_a and clean_t:
-        search_queries.append(f"{primary_a} {clean_t}")
-    if raw_a and raw_t and f"{raw_a} {raw_t}" not in search_queries:
-        search_queries.append(f"{raw_a} {raw_t}")
-
-    for q in search_queries[:3]:
-        try:
-            url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": q})
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(req, timeout=7) as resp:
                 items = json.loads(resp.read().decode("utf-8", errors="replace"))
             if isinstance(items, list):
                 for item in items:
                     if isinstance(item, dict):
-                        _add_candidate(item)
-                if candidates:
-                    best_so_far = min(candidates, key=_rank_candidate)
-                    if _rank_candidate(best_so_far)[0] == 0:
-                        return str(best_so_far["syncedLyrics"]).strip(), True
+                        _add_candidate(item, require_artist=False)
         except Exception:
-            continue
+            pass
+    if not candidates:
+        try:
+            url = "https://lrclib.net/api/search?" + urllib.parse.urlencode({"q": t_query})
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=7) as resp:
+                items = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        _add_candidate(item, require_artist=False)
+        except Exception:
+            pass
 
     if not candidates:
         return "", False
@@ -2311,84 +2480,118 @@ class LyricsOverlayWidget(QFrame):
         self.setObjectName("LyricsOverlayRoot")
         self.setStyleSheet("#LyricsOverlayRoot { background: transparent; border: none; }")
 
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(
-            24 if self._compact else 36,
-            18 if self._compact else 18,
-            24 if self._compact else 36,
-            18 if self._compact else 18,
+        root_v = QVBoxLayout(self)
+        root_v.setContentsMargins(
+            24 if self._compact else 44,
+            16 if self._compact else 20,
+            24 if self._compact else 44,
+            16 if self._compact else 22,
         )
-        outer.setSpacing(28 if self._compact else 44)
+        root_v.setSpacing(14 if self._compact else 18)
 
-        # ---- Левая колонка: крупная обложка, название/артист/мета, прогресс и компактная капсула управления ----
+        # Строго центрированная верхняя панель управления текстом (на всю ширину экрана)
+        top_center_host = QHBoxLayout()
+        top_center_host.setContentsMargins(0, 0, 0, 0)
+        self._top_center_host = top_center_host
+        root_v.addLayout(top_center_host)
+
+        outer = QHBoxLayout()
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(28 if self._compact else 56)
+        root_v.addLayout(outer, 1)
+
+        # ---- Левая колонка: симметричная карточка обложки с мягкой тенью + выровненный блок трека и капсула ----
         self.left_col = QWidget(self)
         self.left_col.setStyleSheet("background: transparent; border: none;")
-        cov_sz = 232 if self._compact else 326
-        self.left_col.setFixedWidth(cov_sz + 48)
+        cov_sz = 232 if self._compact else 340
+        self.left_col.setFixedWidth(cov_sz + 32)
         ll = QVBoxLayout(self.left_col)
-        ll.setContentsMargins(16, 12, 16, 12)
-        ll.setSpacing(10)
+        ll.setContentsMargins(16, 8, 16, 8)
+        ll.setSpacing(0)
         ll.addStretch(1)
 
         self.cov_lbl = QLabel(self.left_col)
         self.cov_lbl.setFixedSize(cov_sz, cov_sz)
         self.cov_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cov_lbl.setStyleSheet("background: rgba(15,23,42,0.55); border-radius: 16px; border: 1px solid rgba(255,255,255,0.10);")
+        self.cov_lbl.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
+            "stop:0 rgba(30,41,59,0.72), stop:1 rgba(15,23,42,0.88)); "
+            "border-radius: 18px; border: none;"
+        )
+        try:
+            cov_shadow = QGraphicsDropShadowEffect(self.cov_lbl)
+            cov_shadow.setBlurRadius(38)
+            cov_shadow.setOffset(0, 14)
+            cov_shadow.setColor(QColor(0, 0, 0, 155))
+            self.cov_lbl.setGraphicsEffect(cov_shadow)
+        except Exception:
+            pass
         ll.addWidget(self.cov_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        ll.addSpacing(8)
+        ll.addSpacing(20)
         self.title_lbl = QLabel("Выберите трек", self.left_col)
+        self.title_lbl.setFixedWidth(cov_sz)
         self.title_lbl.setWordWrap(False)
         self.title_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.title_lbl.setStyleSheet(
-            f"color: #FFFFFF; font-size: {'17px' if self._compact else '20px'}; font-weight: 700; background: transparent; border: none;"
+            f"color: #FFFFFF; font-size: {'17px' if self._compact else '21px'}; font-weight: 700; background: transparent; border: none;"
         )
         self.sub_lbl = QLabel("", self.left_col)
+        self.sub_lbl.setFixedWidth(cov_sz)
         self.sub_lbl.setWordWrap(False)
         self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.sub_lbl.setStyleSheet(
-            f"color: #FB7185; font-size: {'12.5px' if self._compact else '13.5px'}; font-weight: 600; background: transparent; border: none;"
+            f"color: #FB7185; font-size: {'12.5px' if self._compact else '14px'}; font-weight: 600; background: transparent; border: none;"
         )
         self.meta_detail_lbl = QLabel("", self.left_col)
+        self.meta_detail_lbl.setFixedWidth(cov_sz)
         self.meta_detail_lbl.setWordWrap(False)
         self.meta_detail_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.meta_detail_lbl.setStyleSheet(
             "color: rgba(255,255,255,0.52); font-size: 11px; font-weight: 500; background: transparent; border: none;"
         )
-        ll.addWidget(self.title_lbl)
-        ll.addWidget(self.sub_lbl)
+        ll.addWidget(self.title_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+        ll.addSpacing(4)
+        ll.addWidget(self.sub_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
         if not self._compact:
-            ll.addWidget(self.meta_detail_lbl)
+            ll.addSpacing(3)
+            ll.addWidget(self.meta_detail_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
         else:
             self.meta_detail_lbl.hide()
 
-        ll.addSpacing(6)
+        ll.addSpacing(14)
         self.seek_bar = _AppleMiniProgressBar()
+        self.seek_bar.setFixedWidth(cov_sz)
         self.seek_bar.seekRequested.connect(self._on_seek)
-        ll.addWidget(self.seek_bar)
+        ll.addWidget(self.seek_bar, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        t_row = QHBoxLayout()
+        ll.addSpacing(4)
+        t_wrap = QWidget(self.left_col)
+        t_wrap.setFixedWidth(cov_sz)
+        t_wrap.setStyleSheet("background: transparent; border: none;")
+        t_row = QHBoxLayout(t_wrap)
         t_row.setContentsMargins(0, 0, 0, 0)
-        self.elapsed_lbl = QLabel("0:00", self.left_col)
+        self.elapsed_lbl = QLabel("0:00", t_wrap)
         self.elapsed_lbl.setStyleSheet("color: rgba(255,255,255,0.62); font-family: Consolas, monospace; font-size: 11px; background: transparent; border: none;")
-        self.total_lbl = QLabel("0:00", self.left_col)
+        self.total_lbl = QLabel("0:00", t_wrap)
         self.total_lbl.setStyleSheet("color: rgba(255,255,255,0.62); font-family: Consolas, monospace; font-size: 11px; background: transparent; border: none;")
         t_row.addWidget(self.elapsed_lbl)
         t_row.addStretch(1)
         t_row.addWidget(self.total_lbl)
-        ll.addLayout(t_row)
+        ll.addWidget(t_wrap, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        ll.addSpacing(4)
-        # Компактная капсула управления воспроизведением (сохраняет существующие иконки плеера)
+        ll.addSpacing(14)
+        # Симметричная капсула управления воспроизведением той же ширины/баланса, что и обложка
         ctrl_pill = QFrame(self.left_col)
         ctrl_pill.setObjectName("LyricsTransportPill")
         ctrl_pill.setStyleSheet(
-            "#LyricsTransportPill { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); border-radius: 23px; }"
+            "#LyricsTransportPill { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12); border-radius: 24px; }"
         )
-        ctrl_pill.setFixedHeight(46)
+        ctrl_pill.setFixedHeight(48)
+        ctrl_pill.setFixedWidth(min(cov_sz, 260) if self._compact else min(cov_sz, 316))
         ctrl_row = QHBoxLayout(ctrl_pill)
-        ctrl_row.setContentsMargins(14, 4, 14, 4)
-        ctrl_row.setSpacing(10)
+        ctrl_row.setContentsMargins(16, 4, 16, 4)
+        ctrl_row.setSpacing(12)
         ctrl_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.prev_btn = TransportIconButton("prev", 30, parent=ctrl_pill)
         self.play_btn = TransportIconButton("play", 38, parent=ctrl_pill)
@@ -2414,17 +2617,19 @@ class LyricsOverlayWidget(QFrame):
             ctrl_row.addWidget(self.lyr_vol_btn)
         ll.addWidget(ctrl_pill, 0, Qt.AlignmentFlag.AlignHCenter)
         ll.addStretch(1)
+        if not self._compact:
+            outer.addStretch(1)
         outer.addWidget(self.left_col, 0)
 
-        # ---- Колонка текста: панель режимов, ручной сдвиг -0.5с/+0.5с, синхронизированные строки ----
+        # ---- Колонка текста: синхронизированные строки, симметрично выровненные с обложкой ----
         right_col = QWidget(self)
         right_col.setStyleSheet("background: transparent; border: none;")
         rl = QVBoxLayout(right_col)
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(10)
 
-        # Единая полупрозрачная капсула управления текстом (Apple Music / Spotify style)
-        capsule = QFrame(right_col)
+        # Единая полупрозрачная капсула управления текстом (размещается строго по центру экрана сверху)
+        capsule = QFrame(self)
         capsule.setObjectName("LyricsCapsuleBar")
         capsule.setStyleSheet(
             "#LyricsCapsuleBar { background: rgba(15,23,42,0.58); border: 1px solid rgba(255,255,255,0.14); "
@@ -2517,12 +2722,9 @@ class LyricsOverlayWidget(QFrame):
         close_btn.clicked.connect(lambda: callable(self._on_close) and self._on_close())
         top_bar.addWidget(close_btn, 0)
 
-        cap_row = QHBoxLayout()
-        cap_row.setContentsMargins(0, 0, 0, 0)
-        cap_row.addStretch(1)
-        cap_row.addWidget(capsule, 0)
-        cap_row.addStretch(1)
-        rl.addLayout(cap_row)
+        self._top_center_host.addStretch(1)
+        self._top_center_host.addWidget(capsule, 0)
+        self._top_center_host.addStretch(1)
 
         self.status_lbl = QLabel("", right_col)
         self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter if not self._compact else Qt.AlignmentFlag.AlignLeft)
@@ -2544,7 +2746,7 @@ class LyricsOverlayWidget(QFrame):
         self.lines_inner.setStyleSheet("background: transparent;")
         self.lines_lay = QVBoxLayout(self.lines_inner)
         if not self._compact:
-            self.lines_lay.setContentsMargins(64, 140, 64, 220)
+            self.lines_lay.setContentsMargins(24, 160, 24, 220)
             self.lines_lay.setSpacing(14)
         else:
             self.lines_lay.setContentsMargins(4, 90, 12, 160)
@@ -2552,7 +2754,9 @@ class LyricsOverlayWidget(QFrame):
         self.scroll.setWidget(self.lines_inner)
         rl.addWidget(self.scroll, 1)
 
-        outer.addWidget(right_col, 1)
+        outer.addWidget(right_col, 10 if not self._compact else 1)
+        if not self._compact:
+            outer.addStretch(1)
         self._sync_mode_buttons()
         self._sync_offset_label()
 
@@ -2688,15 +2892,31 @@ class LyricsOverlayWidget(QFrame):
         else:
             pm = None
         self._cover_pm = pm if (raw_cov and pm and not pm.isNull()) else None
+        _cw = max(120, self.cov_lbl.width())
         if self._cover_pm is not None:
-            if self._compact:
-                self.cov_lbl.setPixmap(make_square_rounded_pixmap(self._cover_pm, self.cov_lbl.width(), 16.0))
+            self.cov_lbl.setPixmap(make_square_rounded_pixmap(self._cover_pm, _cw, 18.0))
             self._dom_c1, self._dom_c2, _ = _extract_dominant_colors(self._cover_pm)
             tiny = self._cover_pm.scaled(28, 28, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
             self._bg_pixmap = tiny
         else:
-            if self._compact:
-                self.cov_lbl.setPixmap(make_square_rounded_pixmap(None, self.cov_lbl.width(), 16.0))
+            # Стильная заглушка с аккуратной нотой без грубой рамки
+            ph = QPixmap(_cw, _cw)
+            ph.fill(Qt.GlobalColor.transparent)
+            pp = QPainter(ph)
+            pp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            clip_p = QPainterPath()
+            clip_p.addRoundedRect(QRectF(0, 0, _cw, _cw), 18.0, 18.0)
+            pp.setClipPath(clip_p)
+            g = QLinearGradient(0, 0, _cw, _cw)
+            g.setColorAt(0.0, QColor(36, 52, 84, 215))
+            g.setColorAt(1.0, QColor(15, 23, 42, 240))
+            pp.fillRect(0, 0, _cw, _cw, g)
+            pp.setPen(QColor(226, 232, 240, 118))
+            nf = QFont("Segoe UI Symbol", max(40, int(_cw * 0.24)))
+            pp.setFont(nf)
+            pp.drawText(QRectF(0, 0, _cw, _cw), Qt.AlignmentFlag.AlignCenter, "♪")
+            pp.end()
+            self.cov_lbl.setPixmap(ph)
             self._dom_c1, self._dom_c2 = QColor(42, 68, 120), QColor(18, 28, 48)
             self._bg_pixmap = None
         self.update()
@@ -4568,8 +4788,8 @@ class _ChunkedStreamBufferThread(QThread):
             self.failed.emit(self.meta.path, f"Ошибка потоковой буферизации: {exc}")
 
 
-def _fast_ytdlp_audio_opts(timeout_sec: int = 8, mobile_clients: bool = True) -> dict:
-    """Надёжные опции yt_dlp для Windows Media Foundation (m4a/mp3 + android/ios клиенты без жёстких фильтров)."""
+def _fast_ytdlp_audio_opts(timeout_sec: int = 4, mobile_clients: bool = True) -> dict:
+    """Сверхбыстрые опции yt_dlp для мгновенного старта QMediaPlayer (без лишних ретраев и JS-тормозов)."""
     opts: dict = {
         "format": "bestaudio[ext=m4a][protocol=https]/bestaudio[ext=mp3][protocol=https]/bestaudio[acodec^=mp4a][protocol=https]/bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
         "quiet": True,
@@ -4577,14 +4797,16 @@ def _fast_ytdlp_audio_opts(timeout_sec: int = 8, mobile_clients: bool = True) ->
         "noplaylist": True,
         "skip_download": True,
         "ignoreerrors": True,
-        "socket_timeout": max(6, int(timeout_sec)),
-        "retries": 2,
-        "extractor_retries": 2,
+        "socket_timeout": max(3, min(6, int(timeout_sec))),
+        "retries": 1,
+        "extractor_retries": 1,
+        "cachedir": False,
     }
     if mobile_clients:
         opts["extractor_args"] = {
             "youtube": {
-                "player_client": ["android", "ios"],
+                "player_client": ["android", "tv", "ios"],
+                "skip": ["dash", "hls"],
             }
         }
     return opts
@@ -4825,17 +5047,26 @@ def _resolve_catalog_track_stream_url(artist: str, title: str, duration_sec: flo
             import yt_dlp  # type: ignore
         except Exception:
             return ""
-        # 1) Строгий поиск ytsearch5: по "{artist} - {title}"
-        for use_mob in (True, False):
-            try:
-                opts = _fast_ytdlp_audio_opts(timeout_sec=timeout_sec, mobile_clients=use_mob)
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(f"ytsearch5:{q_full}", download=False)
-                u = _extract_stream_url_from_info(info, target_dur=duration_sec, artist=art, title=ttl)
-                if u:
-                    return u
-            except Exception:
-                continue
+        # 1) Быстрый строгий поиск ytsearch3: с мобильными клиентами (в ~2.5 раза быстрее ytsearch5!)
+        try:
+            opts = _fast_ytdlp_audio_opts(timeout_sec=min(timeout_sec, 4), mobile_clients=True)
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"ytsearch3:{q_full}", download=False)
+            u = _extract_stream_url_from_info(info, target_dur=duration_sec, artist=art, title=ttl)
+            if u:
+                return u
+        except Exception:
+            pass
+        # Резерв ytsearch5: если первые 3 результата не прошли строгий фильтр
+        try:
+            opts = _fast_ytdlp_audio_opts(timeout_sec=min(timeout_sec, 5), mobile_clients=False)
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"ytsearch5:{q_full}", download=False)
+            u = _extract_stream_url_from_info(info, target_dur=duration_sec, artist=art, title=ttl)
+            if u:
+                return u
+        except Exception:
+            pass
         # 2) Строгий фолбэк через YouTube Music videoId (проверяем артиста, название и ±12с)
         try:
             cands = _search_ytmusic_inner_api(q_full.replace(" - ", " "), limit=8, timeout_sec=5)
@@ -4867,9 +5098,9 @@ def _resolve_catalog_track_stream_url(artist: str, title: str, duration_sec: flo
     def _try_soundcloud_strict() -> str:
         try:
             import yt_dlp  # type: ignore
-            opts = _fast_ytdlp_audio_opts(timeout_sec=timeout_sec, mobile_clients=False)
+            opts = _fast_ytdlp_audio_opts(timeout_sec=min(timeout_sec, 4), mobile_clients=False)
             with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(f"scsearch5:{q_full}", download=False)
+                info = ydl.extract_info(f"scsearch3:{q_full}", download=False)
             return _extract_stream_url_from_info(info, target_dur=duration_sec, artist=art, title=ttl)
         except Exception:
             return ""
@@ -4880,7 +5111,7 @@ def _resolve_catalog_track_stream_url(artist: str, title: str, duration_sec: flo
             pool.submit(_try_youtube_strict),
             pool.submit(_try_soundcloud_strict),
         ]
-        for fut in as_completed(futs, timeout=max(12, timeout_sec + 6)):
+        for fut in as_completed(futs, timeout=max(8, timeout_sec + 3)):
             try:
                 res = fut.result()
                 if res and res.startswith("http"):
@@ -7335,18 +7566,48 @@ class _DeezerTgBackend:
 
     async def _coro_send_code(self, api_id: int, api_hash: str, phone: str) -> None:
         try:
-            self.signals.statusChanged.emit("Отправка кода подтверждения в Telegram...", False)
+            norm_phone = re.sub(r"[\s\-\(\)]+", "", (phone or "").strip())
+            if norm_phone and not norm_phone.startswith("+"):
+                norm_phone = "+" + norm_phone
+            if len(norm_phone) < 8:
+                self.signals.statusChanged.emit("Введите корректный номер телефона с кодом страны (например: +79991234567).", True)
+                return
+            self.signals.statusChanged.emit("Подключение к Telegram и сброс незавершённой сессии...", False)
+            # Если есть старая недоавторизованная сессия — чисто удаляем её, чтобы код гарантированно ушёл
+            if self._client is not None:
+                try:
+                    was_auth = self._client.is_connected() and await self._client.is_user_authorized()
+                except Exception:
+                    was_auth = False
+                if not was_auth:
+                    await self._hard_reset_client(delete_session=True)
+            else:
+                self._delete_session_files()
+
             client = await self._ensure_client(api_id, api_hash)
+            if not client.is_connected():
+                await client.connect()
             if await client.is_user_authorized():
                 me = await client.get_me()
                 self.signals.authStateChanged.emit(True, self._format_user_label(me))
                 self.signals.statusChanged.emit("Вы уже авторизованы!", False)
                 return
-            self._phone = phone.strip()
-            sent = await client.send_code_request(self._phone)
+            self._phone = norm_phone
+            self.signals.statusChanged.emit(f"Отправка кода подтверждения на {self._phone}...", False)
+            try:
+                sent = await client.send_code_request(self._phone)
+            except Exception:
+                # Одноразовый чистый повтор с пересозданной сессией
+                await self._hard_reset_client(delete_session=True)
+                client = await self._ensure_client(api_id, api_hash)
+                if not client.is_connected():
+                    await client.connect()
+                sent = await client.send_code_request(self._phone)
             self._phone_code_hash = sent.phone_code_hash
-            self.signals.codeSent.emit("Код отправлен в приложение Telegram (или SMS). Введите его ниже и нажмите «Войти».")
-            self.signals.statusChanged.emit("Код отправлен в Telegram.", False)
+            self.signals.codeSent.emit(
+                f"Код отправлен в приложение Telegram для {self._phone}. Введите его ниже и нажмите «Войти»."
+            )
+            self.signals.statusChanged.emit("Код отправлен в Telegram (проверьте сервисный чат Telegram).", False)
         except Exception as exc:
             self.signals.statusChanged.emit(f"Не удалось отправить код: {exc}", True)
 
@@ -7355,18 +7616,28 @@ class _DeezerTgBackend:
 
     async def _coro_sign_in(self, code: str, password: str) -> None:
         try:
-            from telethon.errors import SessionPasswordNeededError  # type: ignore
-            if self._client is None:
-                self.signals.statusChanged.emit("Сначала нажмите «Отправить код».", True)
+            from telethon.errors import PhoneCodeExpiredError, PhoneCodeInvalidError, SessionPasswordNeededError  # type: ignore
+            if self._client is None or not self._phone or not self._phone_code_hash:
+                self.signals.statusChanged.emit("Сначала введите номер и нажмите «Отправить код».", True)
                 return
-            self.signals.statusChanged.emit("Вход в аккаунт Telegram...", False)
+            if not self._client.is_connected():
+                await self._client.connect()
+            clean_code = re.sub(r"\s+", "", (code or "").strip())
+            self.signals.statusChanged.emit("Проверка кода и вход в аккаунт Telegram...", False)
             try:
-                await self._client.sign_in(phone=self._phone, code=code.strip(), phone_code_hash=self._phone_code_hash)
+                await self._client.sign_in(phone=self._phone, code=clean_code, phone_code_hash=self._phone_code_hash)
+            except PhoneCodeInvalidError:
+                self.signals.statusChanged.emit("Неверный код подтверждения. Проверьте цифры из Telegram.", True)
+                return
+            except PhoneCodeExpiredError:
+                self._phone_code_hash = ""
+                self.signals.statusChanged.emit("Срок действия кода истёк. Нажмите «Отправить код» ещё раз.", True)
+                return
             except SessionPasswordNeededError:
-                if not password.strip():
-                    self.signals.statusChanged.emit("Включена двухфакторная аутентификация (2FA). Введите облачный пароль и нажмите «Войти».", True)
-                    return
-                await self._client.sign_in(password=password.strip())
+                self.signals.statusChanged.emit(
+                    "На этом аккаунте включён облачный пароль 2FA — используйте вход по QR-коду.", True
+                )
+                return
             me = await self._client.get_me()
             label = self._format_user_label(me)
             self.signals.authStateChanged.emit(True, label)
@@ -7788,18 +8059,14 @@ class DeezerTgPanel(QWidget):
         prow2 = QHBoxLayout()
         prow2.setSpacing(8)
         self.code_edit = QLineEdit()
-        self.code_edit.setPlaceholderText("Код из Telegram")
+        self.code_edit.setPlaceholderText("Код из Telegram (например: 12345)")
         self.code_edit.setStyleSheet(inp_css)
-        self.pass2fa_edit = QLineEdit()
-        self.pass2fa_edit.setPlaceholderText("Пароль 2FA (если включён)")
-        self.pass2fa_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.pass2fa_edit.setStyleSheet(inp_css)
+        self.code_edit.returnPressed.connect(self._on_sign_in)
         self.signin_btn = QPushButton("Войти")
         self.signin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.signin_btn.setStyleSheet(btn_pri_css)
         self.signin_btn.clicked.connect(self._on_sign_in)
         prow2.addWidget(self.code_edit, 1)
-        prow2.addWidget(self.pass2fa_edit, 1)
         prow2.addWidget(self.signin_btn, 0)
         pl.addLayout(prow2)
         pl.addStretch(1)
@@ -8033,11 +8300,11 @@ class DeezerTgPanel(QWidget):
         self._backend.send_code(_TG_DESKTOP_API_ID, _TG_DESKTOP_API_HASH, phone)
 
     def _on_sign_in(self) -> None:
-        code = self.code_edit.text().strip()
+        code = re.sub(r"\s+", "", self.code_edit.text().strip())
         if not code:
             self._on_status("Введите код подтверждения из Telegram.", True)
             return
-        self._backend.sign_in(code, self.pass2fa_edit.text())
+        self._backend.sign_in(code, "")
 
     def _on_logout_clicked(self) -> None:
         self._qr_timer.stop()
@@ -8542,7 +8809,11 @@ def read_track_meta(file_path: str) -> TrackMeta:
                                 if not genre:
                                     genre = "Саундтрек"
                                 break
-                            elif kl == "txxx:soundtrack" and s_rv.lower() in ("1", "true", "yes", "да"):
+                            elif (
+                                (kl in ("soundtrack", "txxx:soundtrack") or kl.endswith(":soundtrack"))
+                                and bool(s_rv)
+                                and s_rv.lower() not in ("0", "false", "no", "нет", "none", "null")
+                            ):
                                 is_soundtrack = True
                                 if not genre:
                                     genre = "Саундтрек"
@@ -15474,8 +15745,10 @@ class StatsPanel(QWidget):
                 is_st = (
                     _is_soundtrack_token(ev_genre or "")
                     or (meta_st is not None and (getattr(meta_st, "is_soundtrack", False) or _is_soundtrack_token(meta_st.genre)))
-                    or _check_soundtrack_tag_on_disk(tp)
+                    or (bool(tp) and _check_soundtrack_tag_on_disk(tp))
                 )
+                if is_st and meta_st is not None and not getattr(meta_st, "is_soundtrack", False):
+                    meta_st.is_soundtrack = True
                 if not is_st:
                     continue
                 d_val = float(dur or (meta_st.duration_sec if meta_st else 0.0) or 0.0)
@@ -15492,7 +15765,7 @@ class StatsPanel(QWidget):
                 g_entry["dur"] += d_val
             st_rows = sorted(st_groups.values(), key=lambda x: x["dur"], reverse=True)
             mins_st = int(round(st_total_sec / 60.0))
-            st_hdr = QLabel(f"Саундтреки (строго по тегу genre): {len(st_rows)} трек. · общее время: {mins_st // 60} ч {mins_st % 60} мин" if mins_st >= 60 else f"Саундтреки (строго по тегу genre): {len(st_rows)} трек. · общее время: {mins_st} мин")
+            st_hdr = QLabel(f"Саундтреки (теги SOUNDTRACK / genre): {len(st_rows)} трек. · общее время: {mins_st // 60} ч {mins_st % 60} мин" if mins_st >= 60 else f"Саундтреки (теги SOUNDTRACK / genre): {len(st_rows)} трек. · общее время: {mins_st} мин")
             st_hdr.setStyleSheet("color: #F8FAFC; font-size: 12px; font-weight: 600; border: none; padding: 2px 0;")
             self.day_detail_lay.addWidget(st_hdr)
             for sr in st_rows[:30]:
@@ -15723,24 +15996,25 @@ class _MraListenThread(QThread):
                 pass
 
     @staticmethod
-    def _encode_wav_bytes(samples_f32, sr: int) -> bytes:
+    def _encode_wav_bytes(samples_f32, sr: int, normalize_quiet: bool = False) -> bytes:
         import io
         import wave
         import numpy as np  # type: ignore
         arr = np.asarray(samples_f32, dtype=np.float32)
         if arr.ndim == 2 and arr.shape[1] >= 2:
-            # Чистое суммирование стерео -> моно без искажений
             arr = np.mean(arr, axis=1, dtype=np.float32)
         else:
             arr = arr.reshape(-1)
-        # Удаляем DC-offset для чистоты отпечатка
         if arr.size > 0:
             arr = arr - float(np.mean(arr))
         peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-        if peak < 0.001:
+        if peak < 0.0004:
             return b""
-        # Не искажаем нормальный уровень; мягко ограничиваем только если сигнал перегружен (>0.98)
-        if peak > 0.98:
+        if normalize_quiet and peak < 0.65:
+            # Мягкая нормализация для тихих OST / редких / фоновых записей
+            gain = min(12.0, 0.78 / peak)
+            arr = arr * gain
+        elif peak > 0.98:
             arr = arr * (0.95 / peak)
         pcm = np.clip(arr * 32767.0, -32768.0, 32767.0).astype("<i2")
         buf = io.BytesIO()
@@ -15750,6 +16024,25 @@ class _MraListenThread(QThread):
             wf.setframerate(sr)
             wf.writeframes(pcm.tobytes())
         return buf.getvalue()
+
+    @staticmethod
+    def _best_energy_slice(samples_f32, sr: int, win_sec: float = 5.0):
+        import numpy as np  # type: ignore
+        arr = np.asarray(samples_f32, dtype=np.float32)
+        mono = np.mean(arr, axis=1, dtype=np.float32) if (arr.ndim == 2 and arr.shape[1] >= 2) else arr.reshape(-1)
+        win = int(sr * win_sec)
+        if mono.size <= win:
+            return mono
+        step = max(1, int(sr * 0.5))
+        best_pos = 0
+        best_rms = -1.0
+        for s in range(0, mono.size - win + 1, step):
+            seg = mono[s:s + win]
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            if rms > best_rms:
+                best_rms = rms
+                best_pos = s
+        return mono[best_pos:best_pos + win]
 
     def _capture_pcm(self, sr: int, sec: float):
         import soundcard as sc  # type: ignore
@@ -15813,55 +16106,61 @@ class _MraListenThread(QThread):
                 self.failed.emit(f"Не найден numpy ({exc}).")
                 return
 
-            # Попытка 1: чистый 6-секундный буфер 44100 Hz
-            raw_data = self._capture_pcm(sr, self.duration_sec)
+            # Попытка 1/3: чистый полный 7-секундный буфер 44100 Hz
+            raw_data = self._capture_pcm(sr, max(6.5, self.duration_sec))
             if self._cancelled:
                 return
-            wav1 = self._encode_wav_bytes(raw_data, sr)
+            wav1 = self._encode_wav_bytes(raw_data, sr, normalize_quiet=False)
             if not wav1:
                 self.failed.emit("Тишина в аудиопотоке. Включите звук (YouTube / браузер / плеер) и попробуйте снова.")
                 return
 
-            self.status.emit("Распознавание (попытка 1/2)...")
+            self.status.emit("Распознавание отпечатка (1/3)...")
             track = None
-            try:
-                track = self._recognize_wav(wav1)
-            except Exception:
-                track = None
+            for _net_try in range(2):
+                try:
+                    track = self._recognize_wav(wav1)
+                    if track is not None:
+                        break
+                except Exception:
+                    track = None
+                if self._cancelled:
+                    return
 
             if self._cancelled:
                 return
 
-            # Попытка 2 (контрольная): обрезанный самый громкий/чистый 5с фрагмент или свежая 6с запись
+            # Попытка 2/3: самый выразительный по RMS 5-секундный срез с мягкой нормализацией громкости (для OST / тихих / редких треков)
             if track is None:
-                self.status.emit("Контрольная попытка распознавания (2/2)...")
+                self.status.emit("Уточнение по самому яркому фрагменту (2/3)...")
                 try:
-                    arr = np.asarray(raw_data, dtype=np.float32)
-                    mono_len = arr.shape[0]
-                    sub_len = min(mono_len, int(sr * 5.0))
-                    # Пробуем вторую половину/конец, где часто звучит более яркая часть трека
-                    sub_slice = arr[max(0, mono_len - sub_len):] if mono_len > sub_len else arr
-                    wav_sub = self._encode_wav_bytes(sub_slice, sr)
-                    if wav_sub:
-                        track = self._recognize_wav(wav_sub)
+                    best_seg = self._best_energy_slice(raw_data, sr, win_sec=5.0)
+                    wav_norm = self._encode_wav_bytes(best_seg, sr, normalize_quiet=True)
+                    if wav_norm:
+                        track = self._recognize_wav(wav_norm)
                 except Exception:
                     track = None
 
-                if track is None and not self._cancelled:
-                    try:
-                        raw_data2 = self._capture_pcm(sr, self.duration_sec)
-                        if not self._cancelled:
-                            wav2 = self._encode_wav_bytes(raw_data2, sr)
-                            if wav2:
-                                track = self._recognize_wav(wav2)
-                    except Exception:
-                        track = None
+            if self._cancelled:
+                return
+
+            # Попытка 3/3: свежий повторный захват (полезно, если попали на вступление / паузу / диалог)
+            if track is None and not self._cancelled:
+                self.status.emit("Контрольный повторный захват (3/3)...")
+                try:
+                    raw_data2 = self._capture_pcm(sr, 6.5)
+                    if not self._cancelled:
+                        wav2 = self._encode_wav_bytes(raw_data2, sr, normalize_quiet=True)
+                        if wav2:
+                            track = self._recognize_wav(wav2)
+                except Exception:
+                    track = None
 
             if self._cancelled:
                 return
 
             if track is None:
-                self.failed.emit("Трек не распознан после 2 попыток. Попробуйте захватить более громкий фрагмент (припев).")
+                self.failed.emit("Трек не распознан после 3 проходов. Попробуйте чуть громче на припеве или через микрофон.")
                 return
 
             title = str(track.get("title") or "").strip()
@@ -15897,23 +16196,140 @@ class _MraListenThread(QThread):
 
 class MraIdentifierPanel(QWidget):
     """Раздел «MRA / ПОИСК ЗВУКА»: стиль MRA — Music Identifier.
-    - Сохраняет историю в mra_history.json рядом с программой и загружает её при открытии.
+    - Сохраняет историю и локально кэшированные обложки (mra_covers/) в mra_history.json.
+    - В списке «История распознавания» каждая строка имеет квадратную мини-обложку 40×40 px.
     - Все обновления UI строго через Qt-сигналы (включая загрузку обложки).
-    - ПКМ -> «Скачать через @DeezerMusicBot (320 kbps / FLAC)».
+    - ПКМ -> «Скачать трек через @DeezerMusicBot (320 kbps / FLAC)».
     """
     _coverBytesReady = pyqtSignal(bytes)
+    _histCoverReady = pyqtSignal(str, bytes, str)  # (cache_key, raw_bytes, local_path)
 
     def __init__(self, host: "DopamineSpekWindow", parent=None) -> None:
         super().__init__(parent)
         self.host = host
         self._thread: Optional[_MraListenThread] = None
         self._history_file: Path = get_app_dir() / "mra_history.json"
+        self._covers_dir: Path = get_app_dir() / "mra_covers"
+        self._hist_cover_labels: Dict[str, List[QLabel]] = {}
+        self._hist_cover_inflight: set = set()
         self._history: List[dict] = []
         self._last_result: Optional[dict] = None
         self._source_mode = "loopback"
         self._coverBytesReady.connect(self._on_cover_bytes_ready)
+        self._histCoverReady.connect(self._on_hist_cover_ready)
         self._build_ui()
         self._load_history()
+
+    def _mra_cover_key(self, info: dict) -> str:
+        raw = f"{info.get('artist', '')}|{info.get('title', '')}|{info.get('cover_url', '')}".lower()
+        return hashlib.md5(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+    def _build_hist_row_widget(self, info: dict) -> QWidget:
+        row = QWidget()
+        row.setStyleSheet("background: transparent; border: none;")
+        hl = QHBoxLayout(row)
+        hl.setContentsMargins(6, 5, 6, 5)
+        hl.setSpacing(10)
+
+        cov_lbl = QLabel(row)
+        cov_lbl.setFixedSize(40, 40)
+        cov_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cov_lbl.setStyleSheet("background: #162033; border-radius: 7px; color: #64748B; font-size: 15px; border: none;")
+        cov_lbl.setText("♪")
+        hl.addWidget(cov_lbl, 0)
+
+        txt_col = QVBoxLayout()
+        txt_col.setContentsMargins(0, 0, 0, 0)
+        txt_col.setSpacing(2)
+        ttl_s = f"{info.get('artist', '')} — {info.get('title', '')}".strip(" —")
+        ttl_lbl = QLabel(ttl_s, row)
+        ttl_lbl.setStyleSheet("color: #F1F5F9; font-size: 12.5px; font-weight: 600; background: transparent; border: none;")
+        sub_parts = [x for x in (info.get("album", ""), info.get("ts", "")) if x]
+        sub_lbl = QLabel(" · ".join(sub_parts) if sub_parts else "Найдено через MRA", row)
+        sub_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent; border: none;")
+        txt_col.addWidget(ttl_lbl)
+        txt_col.addWidget(sub_lbl)
+        hl.addLayout(txt_col, 1)
+
+        self._attach_hist_cover(info, cov_lbl)
+        return row
+
+    def _attach_hist_cover(self, info: dict, lbl: QLabel) -> None:
+        cp = str(info.get("cover_path") or "").strip()
+        if cp and os.path.isfile(cp):
+            pm = QPixmap(cp)
+            if not pm.isNull():
+                lbl.setText("")
+                lbl.setPixmap(make_square_rounded_pixmap(pm, 40, 7.0))
+                return
+        ck = self._mra_cover_key(info)
+        local_fp = self._covers_dir / f"{ck}.jpg"
+        if local_fp.is_file():
+            pm = QPixmap(str(local_fp))
+            if not pm.isNull():
+                info["cover_path"] = str(local_fp)
+                lbl.setText("")
+                lbl.setPixmap(make_square_rounded_pixmap(pm, 40, 7.0))
+                return
+        url = str(info.get("cover_url") or "").strip()
+        if not url.startswith("http"):
+            return
+        self._hist_cover_labels.setdefault(ck, []).append(lbl)
+        if ck in self._hist_cover_inflight:
+            return
+        self._hist_cover_inflight.add(ck)
+
+        def _fetch(u: str = url, k: str = ck, out_fp: Path = local_fp) -> None:
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=7) as resp:
+                    raw = resp.read()
+                if raw:
+                    try:
+                        self._covers_dir.mkdir(parents=True, exist_ok=True)
+                        out_fp.write_bytes(raw)
+                    except Exception:
+                        pass
+                    self._histCoverReady.emit(k, raw, str(out_fp))
+            except Exception:
+                pass
+            finally:
+                self._hist_cover_inflight.discard(k)
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _on_hist_cover_ready(self, ck: str, raw: bytes, local_path: str) -> None:
+        try:
+            pm = QPixmap()
+            if not pm.loadFromData(raw):
+                return
+            rounded = make_square_rounded_pixmap(pm, 40, 7.0)
+            for lbl in list(self._hist_cover_labels.pop(ck, [])):
+                try:
+                    lbl.setText("")
+                    lbl.setPixmap(rounded)
+                except RuntimeError:
+                    pass
+            changed = False
+            for h in self._history:
+                if self._mra_cover_key(h) == ck and h.get("cover_path") != local_path:
+                    h["cover_path"] = local_path
+                    changed = True
+            if changed:
+                self._save_history()
+        except Exception:
+            pass
+
+    def _insert_hist_item(self, info: dict, prepend: bool = False) -> None:
+        item = QListWidgetItem()
+        item.setSizeHint(QSize(260, 54))
+        item.setData(Qt.ItemDataRole.UserRole, dict(info))
+        row_w = self._build_hist_row_widget(info)
+        if prepend:
+            self.hist_list.insertItem(0, item)
+        else:
+            self.hist_list.addItem(item)
+        self.hist_list.setItemWidget(item, row_w)
 
     def _load_history(self) -> None:
         try:
@@ -15923,12 +16339,16 @@ class MraIdentifierPanel(QWidget):
             if isinstance(data, list):
                 self._history = [x for x in data if isinstance(x, dict) and (x.get("title") or x.get("artist"))][:200]
                 self.hist_list.clear()
+                self._hist_cover_labels.clear()
                 for info in self._history:
-                    item = QListWidgetItem(f"{info.get('artist', '')} — {info.get('title', '')}  ({info.get('ts', '')})")
-                    item.setData(Qt.ItemDataRole.UserRole, dict(info))
-                    self.hist_list.addItem(item)
+                    self._insert_hist_item(info, prepend=False)
                 if self._history:
                     self._render_result_card(self._history[0], fetch_cover=False)
+                    cp0 = str(self._history[0].get("cover_path") or "")
+                    if cp0 and os.path.isfile(cp0):
+                        pm0 = QPixmap(cp0)
+                        if not pm0.isNull():
+                            self.res_cover.setPixmap(make_square_rounded_pixmap(pm0, 76, 10.0))
         except Exception:
             pass
 
@@ -16110,8 +16530,8 @@ class MraIdentifierPanel(QWidget):
                 self.status_lbl.setText("Остановлено.")
                 return
             self.pulse_btn.set_listening(True)
-            self.status_lbl.setText("Подготовка захвата звука (6 сек)...")
-            th = _MraListenThread(source_mode=self._source_mode, duration_sec=6.0, parent=self)
+            self.status_lbl.setText("Подготовка захвата звука (7 сек · 3 прохода)...")
+            th = _MraListenThread(source_mode=self._source_mode, duration_sec=7.0, parent=self)
             self._thread = th
             th.status.connect(lambda m: self.status_lbl.setText(m))
             th.recognized.connect(self._on_recognized)
@@ -16134,9 +16554,7 @@ class MraIdentifierPanel(QWidget):
             self._history.insert(0, rec)
             self._history = self._history[:200]
             self._save_history()
-            item = QListWidgetItem(f"{rec.get('artist', '')} — {rec.get('title', '')}  ({rec.get('ts', '')})")
-            item.setData(Qt.ItemDataRole.UserRole, dict(rec))
-            self.hist_list.insertItem(0, item)
+            self._insert_hist_item(rec, prepend=True)
             self._render_result_card(rec, fetch_cover=True)
             self.status_lbl.setText(f"Найдено: {rec.get('artist')} — {rec.get('title')}")
             self._open_recognized_track(rec)
@@ -16175,7 +16593,7 @@ class MraIdentifierPanel(QWidget):
         menu = make_dark_menu(self)
         act_open = QAction("▶ Открыть и слушать трек", menu)
         act_tg = (
-            QAction("Скачать через @DeezerMusicBot (320 kbps / FLAC)", menu)
+            QAction("Скачать трек через @DeezerMusicBot (320 kbps / FLAC)", menu)
             if getattr(self.host, "deezer_tg_enabled", False)
             else None
         )
@@ -16303,7 +16721,11 @@ class DopamineSpekWindow(QMainWindow):
         self.discography_ep_folders: List[str] = []
         self.discography_live_folders: List[str] = []
         self.discography_instrumental_folders: List[str] = []
+        self.discography_deluxe_folders: List[str] = []
+        self.discography_demo_folders: List[str] = []
+        self.discography_unreleased_folders: List[str] = []
         self.discography_extras_folders: List[str] = []  # legacy migration holder
+        self.custom_album_covers: Dict[str, str] = {}
         self.local_music_folder: str = ""
         self.online_mode_enabled: bool = False  # По умолчанию выключено (нулевая нагрузка)
         self.deezer_tg_enabled: bool = False    # По умолчанию выключено (нулевая нагрузка)
@@ -20933,15 +21355,18 @@ class DopamineSpekWindow(QMainWindow):
         QTimer.singleShot(220, self._preload_next_track_url)
         if self._online_buffering_path != meta.path:
             self._set_now_labels(meta.title, meta.artist)
-        _peers_cur = self._get_album_peers_fast(meta)
-        _raw_cur = _extract_cover_bytes_with_album_fallback(meta.path, album_peers=_peers_cur, expected_album=meta.album)
-        pix = make_cover_pixmap(_raw_cur, 96)
-        self.cover_cache[meta.path] = pix
-        self.now_cover.setPixmap(
-            make_square_rounded_pixmap(pix, 48, 8.0)
-        )
+        _cached_pm = self.cover_cache.get(meta.path)
+        if _cached_pm is not None and not _cached_pm.isNull():
+            pix = _cached_pm
+            _raw_cur = None
+        else:
+            _peers_cur = self._get_album_peers_fast(meta)
+            _raw_cur = _extract_cover_bytes_with_album_fallback(meta.path, album_peers=_peers_cur, expected_album=meta.album)
+            pix = make_cover_pixmap(_raw_cur, 96)
+            self.cover_cache[meta.path] = pix
+        self.now_cover.setPixmap(make_square_rounded_pixmap(pix, 48, 8.0))
         if hasattr(self, "rp_cover"):
-            big_pm = make_cover_pixmap(_raw_cur, 240)
+            big_pm = make_cover_pixmap(_raw_cur, 240) if _raw_cur is not None else pix
             self.rp_cover.setPixmap(big_pm.scaled(168, 168, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
             self.rp_info_lbl.setText(
                 f"<b>{meta.title}</b><br>{meta.artist}<br>{meta.album or '—'}<br><br>"
@@ -22041,18 +22466,17 @@ class DopamineSpekWindow(QMainWindow):
         # Строгое правило нулевой нагрузки: без force_online и при выключенном тумблере — НИКАКИХ сетевых запросов
         if not force_online and not getattr(self, "auto_lyrics_enabled", False):
             return
-        artist = meta.artist if meta else ""
-        # Запрещаем сетевой поиск, если исполнитель отсутствует / «Неизвестный исполнитель»
-        if _is_unknown_artist(artist):
-            if force_online:
-                self._set_lyrics_status_all("Укажите исполнителя в тегах файла для поиска точного текста.")
+        raw_artist = meta.artist if meta else ""
+        raw_title = meta.title if meta else Path(p).stem
+        inferred_artist, cleaned_title = _infer_artist_and_title_from_path(p, raw_artist, raw_title)
+        # В автопоиске ищем только при наличии артиста (из тега или пути), а по кнопке «Найти» — всегда (включая фолбэк по названию!)
+        if not force_online and _is_unknown_artist(inferred_artist):
             return
         if p in self._lyrics_inflight:
             return
         self._lyrics_inflight.add(p)
-        self._set_lyrics_status_all("Поиск синхронизированного текста...")
+        self._set_lyrics_status_all(f"Поиск текста: {cleaned_title}...")
         self._sync_other_lyrics_views()
-        title = meta.title if meta else Path(p).stem
         album = meta.album if meta else ""
         dur_s = float(meta.duration_sec if meta else 0.0)
         if dur_s <= 5.0:
@@ -22064,7 +22488,7 @@ class DopamineSpekWindow(QMainWindow):
                 pass
 
         def _worker() -> None:
-            found_raw, found_sync = _fetch_lyrics_online(artist, title, album, dur_s)
+            found_raw, found_sync = _fetch_lyrics_online(inferred_artist, cleaned_title, album, dur_s, file_path=p)
             self._lyrics_signals.lyricsReady.emit(p, found_raw, bool(found_sync))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -22835,6 +23259,13 @@ class DopamineSpekWindow(QMainWindow):
                 is_playing_this = (p == cur_path)
                 is_cur = is_playing_this or ((not alb_has_playing) and bool(remembered) and p == remembered)
                 is_skip = self._is_track_skipped(p)
+                show_eq = is_playing_this and is_playing
+                # Пропускаем дорогой unpolish/polish/setStyleSheet у строк, состояние которых не изменилось!
+                prev_sig = ref.get("_hl_sig")
+                cur_sig = (is_cur, is_skip, show_eq)
+                if prev_sig == cur_sig:
+                    continue
+                ref["_hl_sig"] = cur_sig
                 ref["is_skip"] = is_skip
                 row_w = ref["row"]
                 row_w.setProperty("playing", is_cur)
@@ -22842,11 +23273,8 @@ class DopamineSpekWindow(QMainWindow):
                     f"QFrame {{ background: {'rgba(59,130,246,0.16)' if is_cur else ('rgba(220,38,38,0.08)' if is_skip else 'transparent')}; border: none; border-radius: 8px; }}"
                     "QFrame:hover { background: rgba(255,255,255,0.06); }"
                 )
-                row_w.style().unpolish(row_w)
-                row_w.style().polish(row_w)
                 num_lbl = ref["num_lbl"]
                 eq_w = ref["eq_w"]
-                show_eq = is_playing_this and is_playing
                 eq_w.setVisible(show_eq)
                 eq_w.set_active(show_eq)
                 num_lbl.setVisible(not show_eq)
@@ -23094,6 +23522,13 @@ class DopamineSpekWindow(QMainWindow):
         self._fill_artist_track_rows(active_tracks)
 
     def _refresh_artist_panel(self, animate_coverflow: bool = False) -> None:
+        self.artist_body.setUpdatesEnabled(False)
+        try:
+            self._refresh_artist_panel_inner(animate_coverflow=animate_coverflow)
+        finally:
+            self.artist_body.setUpdatesEnabled(True)
+
+    def _refresh_artist_panel_inner(self, animate_coverflow: bool = False) -> None:
         self._clear_layout(self.artist_body_lay)
         artist = getattr(self, "selected_artist_name", "") or ""
         atr = self._strict_artist_tracks(artist)
@@ -23259,9 +23694,26 @@ class DopamineSpekWindow(QMainWindow):
         self._artist_album_cards = []
         alb_font = QFont("Segoe UI", 9)
         alb_font.setBold(True)
+        # Извлекаем обложку КАЖДОГО альбома РОВНО ОДИН РАЗ (вместо 2×31 = 62 синхронных декодов с диска!)
+        _alb_pm_cache: Dict[int, Optional[QPixmap]] = {}
+        _fast_cache = getattr(self, "_artist_alb_cov_mem", None)
+        if not isinstance(_fast_cache, dict):
+            _fast_cache = {}
+            self._artist_alb_cov_mem = _fast_cache
+        for _ci, (_cak, _cal_tr) in enumerate(alb_list):
+            _cpath = _cal_tr[0].path
+            _cpm = _fast_cache.get(_cpath)
+            if _cpm is None or _cpm.isNull():
+                _cpm = self.cover_cache.get(_cpath) or extract_cover_pixmap(_cpath, 256)
+                if _cpm is not None and not _cpm.isNull():
+                    if len(_fast_cache) > 400:
+                        _fast_cache.clear()
+                    _fast_cache[_cpath] = _cpm
+            _alb_pm_cache[_ci] = _cpm
+
         for i, (ak, al_tr) in enumerate(alb_list):
             is_act = (i == sel_idx)
-            tpm = extract_cover_pixmap(al_tr[0].path, 128)
+            tpm = _alb_pm_cache.get(i)
             ac = _BlurredAlbumCard(tpm, is_act, [t.path for t in al_tr], parent=left_wrap)
             ac.setFrameShape(QFrame.Shape.NoFrame)
             ac.setFixedHeight(64)
@@ -23318,7 +23770,7 @@ class DopamineSpekWindow(QMainWindow):
         carousel = CoverCarouselWidget(mid_card)
         if _is_single_album:
             carousel.setFixedHeight(160)
-        raw_covers = [extract_cover_pixmap(al_tr[0].path, 420) for _ak, al_tr in alb_list]
+        raw_covers = [_alb_pm_cache.get(ci) for ci in range(len(alb_list))]
         carousel.set_covers(raw_covers, sel_idx, start_idx=prev_idx if animate_coverflow else None)
         carousel.indexSelected.connect(lambda new_i: self._select_artist_album(new_i, animate=True))
         mcl.addWidget(carousel)
@@ -23492,6 +23944,9 @@ class DopamineSpekWindow(QMainWindow):
             ("ep", self.discography_ep_folders),
             ("live", self.discography_live_folders),
             ("instrumental", self.discography_instrumental_folders),
+            ("deluxe", self.discography_deluxe_folders),
+            ("demo", self.discography_demo_folders),
+            ("unreleased", self.discography_unreleased_folders),
         ]
         added_any = False
         for c_key, target_list in cat_lists:
@@ -23521,6 +23976,9 @@ class DopamineSpekWindow(QMainWindow):
         self.discography_ep_folders = [f for f in self.discography_ep_folders if os.path.normcase(os.path.abspath(f)) != target]
         self.discography_live_folders = [f for f in self.discography_live_folders if os.path.normcase(os.path.abspath(f)) != target]
         self.discography_instrumental_folders = [f for f in self.discography_instrumental_folders if os.path.normcase(os.path.abspath(f)) != target]
+        self.discography_deluxe_folders = [f for f in self.discography_deluxe_folders if os.path.normcase(os.path.abspath(f)) != target]
+        self.discography_demo_folders = [f for f in self.discography_demo_folders if os.path.normcase(os.path.abspath(f)) != target]
+        self.discography_unreleased_folders = [f for f in self.discography_unreleased_folders if os.path.normcase(os.path.abspath(f)) != target]
         self.discography_extras_folders = [f for f in self.discography_extras_folders if os.path.normcase(os.path.abspath(f)) != target]
         self._disco_dirty = True
         self._stats_dirty = True
@@ -23536,6 +23994,9 @@ class DopamineSpekWindow(QMainWindow):
             + list(getattr(self, "discography_ep_folders", []))
             + list(getattr(self, "discography_live_folders", []))
             + list(getattr(self, "discography_instrumental_folders", []))
+            + list(getattr(self, "discography_deluxe_folders", []))
+            + list(getattr(self, "discography_demo_folders", []))
+            + list(getattr(self, "discography_unreleased_folders", []))
             + list(getattr(self, "discography_extras_folders", []))
         )
         for fld in all_dirs:
@@ -23560,8 +24021,14 @@ class DopamineSpekWindow(QMainWindow):
         ep_folders = list(getattr(self, "discography_ep_folders", []))
         live_folders = list(getattr(self, "discography_live_folders", []))
         instrumental_folders = list(getattr(self, "discography_instrumental_folders", []))
+        deluxe_folders = list(getattr(self, "discography_deluxe_folders", []))
+        demo_folders = list(getattr(self, "discography_demo_folders", []))
+        unreleased_folders = list(getattr(self, "discography_unreleased_folders", []))
         extras_folders = list(getattr(self, "discography_extras_folders", []))
-        all_folders = folders + singles_folders + ep_folders + live_folders + instrumental_folders + extras_folders
+        all_folders = (
+            folders + singles_folders + ep_folders + live_folders
+            + instrumental_folders + deluxe_folders + demo_folders + unreleased_folders + extras_folders
+        )
         if not all_folders:
             self._disco_progress_cache = []
             return []
@@ -23608,7 +24075,13 @@ class DopamineSpekWindow(QMainWindow):
                 first_dir = os.path.dirname(trs[0].path) if trs else ""
                 folder_cat = ""
                 if trs:
-                    if live_folders and all(any(is_path_in_folder(t.path, f) for f in live_folders) for t in trs):
+                    if deluxe_folders and all(any(is_path_in_folder(t.path, f) for f in deluxe_folders) for t in trs):
+                        folder_cat = "deluxe"
+                    elif demo_folders and all(any(is_path_in_folder(t.path, f) for f in demo_folders) for t in trs):
+                        folder_cat = "demo"
+                    elif unreleased_folders and all(any(is_path_in_folder(t.path, f) for f in unreleased_folders) for t in trs):
+                        folder_cat = "unreleased"
+                    elif live_folders and all(any(is_path_in_folder(t.path, f) for f in live_folders) for t in trs):
                         folder_cat = "live"
                     elif instrumental_folders and all(any(is_path_in_folder(t.path, f) for f in instrumental_folders) for t in trs):
                         folder_cat = "instrumental"
@@ -23633,7 +24106,7 @@ class DopamineSpekWindow(QMainWindow):
                         next_unheard = t
                 tot_tr += len(active_trs)
                 tot_heard += a_heard
-                if rel_group in ("live", "instrumental", "extras"):
+                if rel_group in ("live", "instrumental", "extras", "demo", "unreleased"):
                     extra_tr += len(active_trs)
                     extra_heard += a_heard
                 else:
@@ -23642,12 +24115,46 @@ class DopamineSpekWindow(QMainWindow):
                 albums_out.append({
                     "album": alb_name,
                     "tracks": trs,
+                    "bonus_paths": set(),
                     "heard": a_heard,
                     "total": len(active_trs),
                     "pct": (100.0 * a_heard / len(active_trs)) if active_trs else (100.0 if trs else 0.0),
                     "rel_type": rel_type,
                     "rel_group": rel_group,
                 })
+            # Бонусные треки: перемещаем в конец именно ПЕРВОЙ (базовой) версии альбома (не к Deluxe!)
+            base_album_by_norm: Dict[str, dict] = {}
+            for _ao in albums_out:
+                if _ao.get("rel_group") == "albums":
+                    bk = _base_album_match_name(_ao.get("album", ""))
+                    if bk and bk not in base_album_by_norm:
+                        base_album_by_norm[bk] = _ao
+            for _ao in albums_out:
+                regular_trs: List[TrackMeta] = []
+                bonus_trs: List[TrackMeta] = []
+                for _t in _ao["tracks"]:
+                    if _is_bonus_track_meta(_t):
+                        bonus_trs.append(_t)
+                    else:
+                        regular_trs.append(_t)
+                if not bonus_trs:
+                    continue
+                bk = _base_album_match_name(_ao.get("album", ""))
+                target_base = base_album_by_norm.get(bk)
+                if _ao.get("rel_group") == "albums":
+                    _ao["tracks"] = regular_trs + bonus_trs
+                    _ao["bonus_paths"] = {bt.path for bt in bonus_trs}
+                elif target_base is not None and target_base is not _ao:
+                    _ao["tracks"] = regular_trs
+                    existing_paths = {x.path for x in target_base["tracks"]}
+                    for bt in bonus_trs:
+                        if bt.path not in existing_paths:
+                            target_base["tracks"].append(bt)
+                            target_base["bonus_paths"].add(bt.path)
+                            existing_paths.add(bt.path)
+                else:
+                    _ao["tracks"] = regular_trs + bonus_trs
+                    _ao["bonus_paths"] = {bt.path for bt in bonus_trs}
             results.append({
                 "artist": aname,
                 "albums": albums_out,
@@ -23750,6 +24257,102 @@ class DopamineSpekWindow(QMainWindow):
         else:
             threading.Thread(target=self._save_listening_progress_atomic, daemon=True).start()
 
+    def _replace_disco_track_file(self, old_meta: TrackMeta) -> None:
+        """Заменяет файл трека на диске с сохранением статистики прослушивания и оценки."""
+        new_path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Заменить файл трека: {old_meta.title}",
+            os.path.dirname(old_meta.path) if old_meta.path else "",
+            "Аудиофайлы (*.mp3 *.flac *.wav *.m4a *.ogg *.opus *.aac *.wma)",
+        )
+        if not new_path:
+            return
+        new_path = os.path.normpath(new_path)
+        old_path = old_meta.path
+        if os.path.normcase(os.path.abspath(new_path)) == os.path.normcase(os.path.abspath(old_path)):
+            return
+        try:
+            new_meta = read_track_meta(new_path)
+            # Сохраняем оригинальную привязку альбома, если в новом файле тег пустой
+            if not new_meta.album or new_meta.album == "Неизвестный альбом":
+                new_meta.album = old_meta.album
+            if not new_meta.artist or _is_unknown_artist(new_meta.artist):
+                new_meta.artist = old_meta.artist
+            for idx, tr in enumerate(self.tracks):
+                if tr.path == old_path:
+                    self.tracks[idx] = new_meta
+                    break
+            # Переносим оценку, пропуск, текст, смещение и историю прослушиваний SQLite
+            if old_path in self.track_ratings:
+                self.track_ratings[new_path] = self.track_ratings.pop(old_path)
+            if old_path in self.skipped_tracks:
+                self.skipped_tracks.discard(old_path)
+                self.skipped_tracks.add(new_path)
+            if old_path in self.lyrics_map:
+                self.lyrics_map[new_path] = self.lyrics_map.pop(old_path)
+            if old_path in self.lyrics_cache:
+                self.lyrics_cache[new_path] = self.lyrics_cache.pop(old_path)
+            if old_path in self.lyrics_offset_map:
+                self.lyrics_offset_map[new_path] = self.lyrics_offset_map.pop(old_path)
+            try:
+                conn = sqlite3.connect(str(self._stats_db_path))
+                conn.execute("UPDATE play_events SET track_path = ? WHERE track_path = ?", (new_path, old_path))
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
+            if self.current_playing_path == old_path:
+                self.current_playing_path = new_path
+            self._heard_cache_loaded = False
+            self._rebuild_library_indexes()
+            self._library_dirty = True
+            self._table_dirty = True
+            self._disco_dirty = True
+            self._stats_dirty = True
+            self._view_dirty = {"tracks": True, "artists": True, "albums": True}
+            self._save_state()
+            self._refresh_discographies_panel()
+            if hasattr(self, "statusBar"):
+                self.statusBar().showMessage(f"Файл трека заменён с сохранением статистики: {os.path.basename(new_path)}", 4000)
+        except Exception as exc:
+            self._safe_report_error("Не удалось заменить файл трека", exc)
+
+    def _replace_disco_album_cover(self, album_key: str, album_name: str) -> None:
+        """Заменяет обложку альбома прямо в разделе «ДИСКОГРАФИИ» с сохранением выбора."""
+        img_path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Заменить обложку альбома: {album_name}",
+            "",
+            "Изображения (*.jpg *.jpeg *.png *.webp *.bmp)",
+        )
+        if not img_path or not os.path.isfile(img_path):
+            return
+        if not isinstance(getattr(self, "custom_album_covers", None), dict):
+            self.custom_album_covers = {}
+        self.custom_album_covers[album_key] = os.path.normpath(img_path)
+        self._save_state()
+        self._refresh_discographies_panel()
+
+    def _show_disco_album_context_menu(self, album_key: str, album_name: str, global_pos: QPoint) -> None:
+        menu = make_dark_menu(self)
+        act_cov = QAction("Заменить обложку альбома...", menu)
+        menu.addAction(act_cov)
+        if menu.exec(global_pos) is act_cov:
+            self._replace_disco_album_cover(album_key, album_name)
+
+    def _show_disco_track_context_menu(self, meta: TrackMeta, global_pos: QPoint) -> None:
+        menu = make_dark_menu(self)
+        act_play = QAction("▶ Воспроизвести", menu)
+        act_replace = QAction("Заменить файл трека...", menu)
+        menu.addAction(act_play)
+        menu.addSeparator()
+        menu.addAction(act_replace)
+        chosen = menu.exec(global_pos)
+        if chosen is act_play:
+            self._play_track(meta, "library")
+        elif chosen is act_replace:
+            self._replace_disco_track_file(meta)
+
     def _toggle_disco_album_expand(self, album_key: str) -> None:
         s = getattr(self, "_expanded_disco_albums", set())
         if album_key in s:
@@ -23781,6 +24384,12 @@ class DopamineSpekWindow(QMainWindow):
             tracked_parts.append("Лайвы: " + " · ".join(self.discography_live_folders))
         if getattr(self, "discography_instrumental_folders", []):
             tracked_parts.append("Инструменталы: " + " · ".join(self.discography_instrumental_folders))
+        if getattr(self, "discography_deluxe_folders", []):
+            tracked_parts.append("Deluxe: " + " · ".join(self.discography_deluxe_folders))
+        if getattr(self, "discography_demo_folders", []):
+            tracked_parts.append("Demo: " + " · ".join(self.discography_demo_folders))
+        if getattr(self, "discography_unreleased_folders", []):
+            tracked_parts.append("Unreleased: " + " · ".join(self.discography_unreleased_folders))
         if tracked_parts:
             self.disco_folders_lbl.setText("  |  ".join(tracked_parts))
         else:
@@ -23863,8 +24472,11 @@ class DopamineSpekWindow(QMainWindow):
 
             _group_order = [
                 ("albums", "Студийные альбомы"),
+                ("deluxe", "Deluxe Album (Делюкс-издания)"),
                 ("singles", "Синглы"),
                 ("ep", "EP"),
+                ("demo", "Демо (Demo)"),
+                ("unreleased", "Неизданное (Unreleased)"),
                 ("live", "Лайвы"),
                 ("instrumental", "Инструменталы"),
             ]
@@ -23910,7 +24522,12 @@ class DopamineSpekWindow(QMainWindow):
                     mini_cov = QLabel()
                     mini_cov.setFixedSize(36, 36)
                     mini_cov.setStyleSheet("background: #162235; border-radius: 6px; border: none;")
-                    if first_t:
+                    _custom_cov_p = getattr(self, "custom_album_covers", {}).get(alb_key, "")
+                    if _custom_cov_p and os.path.isfile(_custom_cov_p):
+                        mc_pm = QPixmap(_custom_cov_p)
+                        if not mc_pm.isNull():
+                            mini_cov.setPixmap(make_square_rounded_pixmap(mc_pm, 36, 6.0))
+                    elif first_t:
                         mc_pm = extract_cover_pixmap(first_t.path, 72)
                         if mc_pm and not mc_pm.isNull():
                             mini_cov.setPixmap(make_square_rounded_pixmap(mc_pm, 36, 6.0))
@@ -23954,7 +24571,11 @@ class DopamineSpekWindow(QMainWindow):
                     apl.setStyleSheet(f"color: {'#4ADE80' if alb['pct'] >= 99.9 else '#94A3B8'}; font-family: Consolas, monospace; font-size: 11px; border: none; background: transparent;")
                     arow.addWidget(apb, 0)
                     arow.addWidget(apl, 0)
-                    alb_btn.mousePressEvent = lambda ev, _k=alb_key: self._toggle_disco_album_expand(_k) if ev.button() == Qt.MouseButton.LeftButton else None
+                    alb_btn.mousePressEvent = lambda ev, _k=alb_key, _an=alb["album"]: (
+                        self._toggle_disco_album_expand(_k)
+                        if ev.button() == Qt.MouseButton.LeftButton
+                        else (self._show_disco_album_context_menu(_k, _an, ev.globalPosition().toPoint()) if ev.button() == Qt.MouseButton.RightButton else None)
+                    )
                     cl.addWidget(alb_btn)
 
                     if is_exp:
@@ -23981,6 +24602,14 @@ class DopamineSpekWindow(QMainWindow):
                             tn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                             tn.setStyleSheet("color: #E2E8F0; font-size: 12.5px; font-weight: 500; border: none; background: transparent;")
                             tl_h.addWidget(tn, 1)
+                            if tr.path in alb.get("bonus_paths", set()):
+                                b_badge = QLabel("БОНУС")
+                                b_badge.setStyleSheet(
+                                    "QLabel { background: rgba(250,204,21,0.16); color: #FDE047; "
+                                    "border: 1px solid rgba(250,204,21,0.32); border-radius: 5px; "
+                                    "padding: 1px 6px; font-size: 9.5px; font-weight: 700; }"
+                                )
+                                tl_h.addWidget(b_badge, 0)
                             if self._is_track_skipped(tr.path):
                                 st_lbl = QLabel("Skip")
                                 st_lbl.setStyleSheet("color: #F87171; font-family: Consolas, monospace; font-size: 11.5px; font-weight: 600; border: none; background: transparent;")
@@ -24006,7 +24635,11 @@ class DopamineSpekWindow(QMainWindow):
                                 dur_lbl.setStyleSheet("color: #64748B; font-family: Consolas, monospace; font-size: 11.5px; border: none; background: transparent;")
                                 tl_h.addWidget(dur_lbl, 0)
                             t_sec_jump = int(unfin_t.get("sec", 0)) if unfin_t else 0
-                            t_row.mousePressEvent = lambda ev, _tr=tr, _s=t_sec_jump: self._play_track(_tr, "library", resume_override_sec=_s) if ev.button() == Qt.MouseButton.LeftButton else None
+                            t_row.mousePressEvent = lambda ev, _tr=tr, _s=t_sec_jump: (
+                                self._play_track(_tr, "library", resume_override_sec=_s)
+                                if ev.button() == Qt.MouseButton.LeftButton
+                                else (self._show_disco_track_context_menu(_tr, ev.globalPosition().toPoint()) if ev.button() == Qt.MouseButton.RightButton else None)
+                            )
                             cl.addWidget(t_row)
 
             self.disco_body_lay.addWidget(card)
@@ -24623,6 +25256,10 @@ class DopamineSpekWindow(QMainWindow):
             "discography_ep_folders": getattr(self, "discography_ep_folders", []),
             "discography_live_folders": getattr(self, "discography_live_folders", []),
             "discography_instrumental_folders": getattr(self, "discography_instrumental_folders", []),
+            "discography_deluxe_folders": getattr(self, "discography_deluxe_folders", []),
+            "discography_demo_folders": getattr(self, "discography_demo_folders", []),
+            "discography_unreleased_folders": getattr(self, "discography_unreleased_folders", []),
+            "custom_album_covers": getattr(self, "custom_album_covers", {}),
             "local_music_folder": getattr(self, "local_music_folder", ""),
             "online_mode_enabled": bool(getattr(self, "online_mode_enabled", False)),
             "deezer_tg_enabled": bool(getattr(self, "deezer_tg_enabled", False)),
@@ -24783,6 +25420,11 @@ class DopamineSpekWindow(QMainWindow):
             self.discography_ep_folders = [str(f) for f in raw.get("discography_ep_folders", []) if isinstance(f, str) and f]
             self.discography_live_folders = [str(f) for f in raw.get("discography_live_folders", []) if isinstance(f, str) and f]
             self.discography_instrumental_folders = [str(f) for f in raw.get("discography_instrumental_folders", []) if isinstance(f, str) and f]
+            self.discography_deluxe_folders = [str(f) for f in raw.get("discography_deluxe_folders", []) if isinstance(f, str) and f]
+            self.discography_demo_folders = [str(f) for f in raw.get("discography_demo_folders", []) if isinstance(f, str) and f]
+            self.discography_unreleased_folders = [str(f) for f in raw.get("discography_unreleased_folders", []) if isinstance(f, str) and f]
+            if isinstance(raw.get("custom_album_covers"), dict):
+                self.custom_album_covers = {str(k): str(v) for k, v in raw["custom_album_covers"].items() if isinstance(v, str) and v}
             legacy_extras = [str(f) for f in raw.get("discography_extras_folders", []) if isinstance(f, str) and f]
             if legacy_extras and not self.discography_live_folders and not self.discography_instrumental_folders:
                 for lf in legacy_extras:
@@ -24887,6 +25529,9 @@ class DopamineSpekWindow(QMainWindow):
                 | set(getattr(self, "discography_ep_folders", []))
                 | set(getattr(self, "discography_live_folders", []))
                 | set(getattr(self, "discography_instrumental_folders", []))
+                | set(getattr(self, "discography_deluxe_folders", []))
+                | set(getattr(self, "discography_demo_folders", []))
+                | set(getattr(self, "discography_unreleased_folders", []))
             )
             if self.local_music_folder and os.path.isdir(self.local_music_folder):
                 if not any(os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(self.local_music_folder)) for f in self.tracked_folders):
