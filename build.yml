@@ -1,0 +1,124 @@
+name: Build Portable Windows Player (Release)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      PYTHONOPTIMIZE: "2"
+      DOPAMINE_RELEASE: "1"
+      DOPAMINE_UNLIMITED_CACHE: "1"
+      # Опциональные секреты репозитория для авторизации Last.fm по логину и паролю
+      LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+      LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+
+    steps:
+      - name: Скачать код репозитория
+        uses: actions/checkout@v4
+
+      - name: Установить Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Установить зависимости
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Проверить синтаксис main.py (Release bytecode)
+        run: python -OO -m py_compile main.py
+
+      - name: Скачать libmpv-2.dll (x64) для звукового движка mpv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "mpv_bin" | Out-Null
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "DopamineSpekPlayer-CI" }
+          $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" -and $_.name -notmatch "v3" } | Select-Object -First 1
+          if (-not $asset) {
+            $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" } | Select-Object -First 1
+          }
+          if (-not $asset) {
+            Write-Error "Не найден архив mpv-dev-x86_64-*.7z в последнем релизе shinchiro/mpv-winbuild-cmake."
+            exit 1
+          }
+          Write-Host "Скачиваю $($asset.name)..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "mpv_bin/mpv-dev.7z"
+          7z e "mpv_bin/mpv-dev.7z" -r "libmpv-2.dll" -o"mpv_bin" -y | Out-Null
+          $dll = Get-ChildItem -Path "mpv_bin" -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $dll) {
+            Write-Error "libmpv-2.dll не найден внутри скачанного архива $($asset.name)."
+            exit 1
+          }
+          Copy-Item $dll.FullName -Destination "libmpv-2.dll" -Force
+          if (-not (Test-Path "libmpv-2.dll")) {
+            Write-Error "Проверка не пройдена: libmpv-2.dll отсутствует в корне репозитория перед сборкой."
+            exit 1
+          }
+          $sz = (Get-Item "libmpv-2.dll").Length
+          Write-Host "libmpv-2.dll успешно проверен ($sz байт) и готов к упаковке!"
+
+      - name: Собрать портативный плеер в Release-режиме (--optimize=2, --onedir)
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir --noupx `
+            --optimize=2 `
+            --name DopamineSpekPlayer `
+            --add-binary "libmpv-2.dll;." `
+            --exclude-module=pytest `
+            --exclude-module=unittest `
+            --exclude-module=pdb `
+            --exclude-module=doctest `
+            --exclude-module=tkinter `
+            --exclude-module=test `
+            --collect-binaries imageio_ffmpeg `
+            --collect-data imageio_ffmpeg `
+            --collect-all yt_dlp `
+            --hidden-import yt_dlp `
+            --collect-all ytmusicapi `
+            --hidden-import ytmusicapi `
+            --hidden-import=telethon `
+            --collect-all=telethon `
+            --collect-submodules=telethon `
+            --hidden-import=telethon.tl.functions.auth `
+            --hidden-import=telethon.crypto `
+            --hidden-import=telethon.network `
+            --hidden-import=telethon.sessions `
+            --hidden-import=qrcode `
+            --collect-all=qrcode `
+            --hidden-import=PIL `
+            --collect-all=PIL `
+            --hidden-import=shazamio `
+            --collect-all=shazamio `
+            --hidden-import=soundcard `
+            --collect-all=soundcard `
+            --hidden-import=mpv `
+            --collect-all=mpv `
+            main.py
+
+      - name: Скопировать libmpv-2.dll рядом с exe
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "libmpv-2.dll")) {
+            Write-Error "libmpv-2.dll отсутствует!"
+            exit 1
+          }
+          Copy-Item "libmpv-2.dll" -Destination "dist/DopamineSpekPlayer/libmpv-2.dll" -Force
+
+      - name: Упаковать в ZIP-архив
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/DopamineSpekPlayer/*" -DestinationPath "DopamineSpekPlayer-Windows-Portable.zip"
+
+      - name: Загрузить готовый плеер во вкладку Actions
+        uses: actions/upload-artifact@v4
+        with:
+          name: DopamineSpekPlayer-Windows-Portable
+          path: DopamineSpekPlayer-Windows-Portable.zip
+          retention-days: 30
