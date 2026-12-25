@@ -4257,23 +4257,73 @@ class TrackMeta:
     cover_url: str = ""
 
 
-def _track_meta_to_cache_dict(t: TrackMeta, mtime: float = 0.0) -> dict:
+def _norm_cache_key(path_str: str) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(str(path_str or "")))
+    except Exception:
+        return str(path_str or "").lower().replace("/", "\\")
+
+
+def _log_cache_error(context: str, exc: Exception) -> None:
+    try:
+        log_path = get_app_dir() / "crash.log"
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {context}: {type(exc).__name__}: {exc}\n")
+    except Exception:
+        pass
+
+
+def _write_json_atomic_retry(target: Path, payload_text: str) -> bool:
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        _log_cache_error(f"mkdir {target.parent}", exc)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    last_exc: Optional[Exception] = None
+    try:
+        tmp.write_text(payload_text, encoding="utf-8")
+        for attempt in range(4):
+            try:
+                os.replace(tmp, target)
+                return True
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(0.025 * (attempt + 1))
+    except Exception as exc:
+        last_exc = exc
+    try:
+        if tmp.exists():
+            tmp.unlink()
+    except Exception:
+        pass
+    try:
+        target.write_text(payload_text, encoding="utf-8")
+        return True
+    except Exception as exc:
+        last_exc = exc
+    if last_exc is not None:
+        _log_cache_error(f"write {target.name}", last_exc)
+    return False
+
+
+def _track_meta_to_cache_dict(t: TrackMeta, mtime: float = 0.0, scanned: bool = True) -> dict:
     return {
-        "path": t.path,
-        "title": t.title,
-        "artist": t.artist,
-        "album": t.album,
-        "album_artist": t.album_artist,
-        "year": t.year,
-        "genre": t.genre,
-        "track_number": t.track_number,
-        "comment": t.comment,
-        "fmt": t.fmt,
+        "path": str(t.path or ""),
+        "title": str(t.title or ""),
+        "artist": str(t.artist or ""),
+        "album": str(t.album or ""),
+        "album_artist": str(t.album_artist or ""),
+        "year": str(t.year or ""),
+        "genre": str(t.genre or ""),
+        "track_number": str(t.track_number or ""),
+        "comment": str(t.comment or ""),
+        "fmt": str(t.fmt or ""),
         "bitrate_kbps": int(t.bitrate_kbps or 0),
         "sample_rate": int(t.sample_rate or 0),
         "size_bytes": int(t.size_bytes or 0),
         "duration_sec": float(t.duration_sec or 0.0),
-        "composer": t.composer or "",
+        "composer": str(t.composer or ""),
         "added_time": float(t.added_time or 0.0),
         "is_soundtrack": bool(getattr(t, "is_soundtrack", False)),
         "is_online": bool(getattr(t, "is_online", False)),
@@ -4281,6 +4331,7 @@ def _track_meta_to_cache_dict(t: TrackMeta, mtime: float = 0.0) -> dict:
         "online_id": str(getattr(t, "online_id", "") or ""),
         "cover_url": str(getattr(t, "cover_url", "") or ""),
         "mtime": float(mtime or 0.0),
+        "scanned": bool(scanned),
     }
 
 
@@ -9507,18 +9558,23 @@ _ARTIST_PHOTO_LRU: "OrderedDict[str, QPixmap]" = OrderedDict()
 _ARTIST_CARD_SQ_LRU: "OrderedDict[Tuple[str, int], QPixmap]" = OrderedDict()
 
 
+_LRU_LOCK = threading.RLock()
+
+
 def _lru_get(cache: OrderedDict, key):
-    if key in cache:
-        cache.move_to_end(key)
-        return True, cache[key]
-    return False, None
+    with _LRU_LOCK:
+        if key in cache:
+            cache.move_to_end(key)
+            return True, cache[key]
+        return False, None
 
 
 def _lru_put(cache: OrderedDict, key, val, limit: int = _LRU_LIMIT) -> None:
-    cache[key] = val
-    cache.move_to_end(key)
-    while len(cache) > limit:
-        cache.popitem(last=False)
+    with _LRU_LOCK:
+        cache[key] = val
+        cache.move_to_end(key)
+        while len(cache) > limit:
+            cache.popitem(last=False)
 
 
 def _file_sig(file_path: str) -> Tuple[str, int, int]:
@@ -18029,6 +18085,10 @@ class DopamineSpekWindow(QMainWindow):
         self._album_cover_signals.coverReady.connect(self._on_album_card_cover_ready)
         self.cover_thumb_cache: Dict[str, QPixmap] = {}
         self._table_cover_inflight: set = set()
+        self._table_cover_miss: set = set()
+        self._library_cache_mem: Dict[str, dict] = {}
+        self._scanned_paths: set = set()
+        self._startup_uncached_count: int = 0
         self._table_cover_pool = QThreadPool(self)
         self._table_cover_pool.setMaxThreadCount(_cpu_workers)
         self._table_cover_signals = _TableThumbCoverSignals(self)
@@ -18147,8 +18207,8 @@ class DopamineSpekWindow(QMainWindow):
         self._load_state()
         self._sync_settings_ui()
         self._rebuild_nav()
-        self._switch_view(self.active_tab)
         self._refresh_table()
+        self._switch_view(self.active_tab)
         self._session_save_timer = QTimer(self)
         self._session_save_timer.setInterval(3000)
         self._session_save_timer.timeout.connect(self._save_session_if_playing)
@@ -18157,11 +18217,12 @@ class DopamineSpekWindow(QMainWindow):
         self._folder_watch_timer.setInterval(3500)
         self._folder_watch_timer.timeout.connect(self._poll_tracked_folders)
         self._folder_watch_timer.start()
-        # Сначала отдаём 100% ресурсов первому кадру и видимым обложкам «ТРЕКИ» — тяжёлый фон стартует позже
+        # Сразу подгружаем видимые обложки; если остались некэшированные треки — сканируем в фоне без задержки (0 мс)
         QTimer.singleShot(16, self._prewarm_tracks_tab)
-        QTimer.singleShot(900, self._preload_artist_photos)
-        QTimer.singleShot(1200, self._start_background_library_sync)
-        QTimer.singleShot(1500, self._prewarm_stats_background)
+        QTimer.singleShot(600, self._preload_artist_photos)
+        _sync_delay = 0 if getattr(self, "_startup_uncached_count", 0) > 0 else 350
+        QTimer.singleShot(_sync_delay, self._start_background_library_sync)
+        QTimer.singleShot(1200, self._prewarm_stats_background)
 
     def _prewarm_stats_background(self) -> None:
         """Тихо прогревает кэш SQLite и топ-обложки в фоне, чтобы вкладка «Статистика» открывалась за 0 мс."""
@@ -18205,7 +18266,15 @@ class DopamineSpekWindow(QMainWindow):
 
     def _on_table_thumb_ready(self, track_path: str, raw_bytes: bytes) -> None:
         self._table_cover_inflight.discard(track_path)
-        pm = make_cover_pixmap(raw_bytes if raw_bytes else None, 72)
+        if not raw_bytes:
+            meta_m = self._get_track_by_path(track_path)
+            alb_m = (meta_m.album or "").strip() if meta_m is not None else ""
+            if hasattr(self, "_table_cover_miss"):
+                self._table_cover_miss.add((track_path, alb_m))
+            return
+        if hasattr(self, "_table_cover_miss"):
+            self._table_cover_miss = {mk for mk in self._table_cover_miss if mk[0] != track_path}
+        pm = make_cover_pixmap(raw_bytes, 72)
         if len(self.cover_thumb_cache) >= 50000:
             try:
                 self.cover_thumb_cache.pop(next(iter(self.cover_thumb_cache)))
@@ -18213,7 +18282,7 @@ class DopamineSpekWindow(QMainWindow):
                 pass
         self.cover_thumb_cache[track_path] = pm
         # Не перезаписываем полноразмерный self.cover_cache мелкой миниатюрой!
-        if raw_bytes and track_path not in self.cover_cache:
+        if track_path not in self.cover_cache:
             hi = QPixmap()
             if hi.loadFromData(raw_bytes) and not hi.isNull():
                 if max(hi.width(), hi.height()) > 600:
@@ -18263,8 +18332,10 @@ class DopamineSpekWindow(QMainWindow):
                     self._schedule_online_cover_download(meta_c)
                     continue
                 if path not in self._table_cover_inflight:
+                    alb_nm = (meta_c.album or "").strip() if meta_c is not None else ""
+                    if (path, alb_nm) in getattr(self, "_table_cover_miss", set()):
+                        continue
                     peers = self._get_album_peers_fast(meta_c)[:4] if meta_c is not None else []
-                    alb_nm = meta_c.album if meta_c is not None else ""
                     to_load.append((path, peers, alb_nm))
                     self._table_cover_inflight.add(path)
         finally:
@@ -18289,63 +18360,116 @@ class DopamineSpekWindow(QMainWindow):
             except Exception:
                 self._table_cover_inflight.discard(p)
 
+    def _collect_library_cache_snapshot(self) -> Dict[str, dict]:
+        snapshot: Dict[str, dict] = {}
+        mem = getattr(self, "_library_cache_mem", {}) or {}
+        scanned_set = getattr(self, "_scanned_paths", set()) or set()
+        for k, v in list(mem.items()):
+            if isinstance(v, dict) and v.get("path") and v.get("title"):
+                snapshot[_norm_cache_key(k)] = v
+        for t in list(self.tracks):
+            if not t.path or getattr(t, "is_online", False):
+                continue
+            nk = _norm_cache_key(t.path)
+            is_scanned = (nk in scanned_set) or bool(t.duration_sec > 0 or t.bitrate_kbps > 0 or (t.album or "").strip())
+            if not is_scanned:
+                continue
+            try:
+                mt = float(os.path.getmtime(t.path)) if os.path.exists(t.path) else float((snapshot.get(nk) or {}).get("mtime") or 0.0)
+            except Exception:
+                mt = 0.0
+            snapshot[nk] = _track_meta_to_cache_dict(t, mt, scanned=True)
+        return snapshot
+
+    def _save_library_cache_sync(self, records: Optional[Dict[str, dict]] = None) -> bool:
+        snapshot = dict(records) if records is not None else self._collect_library_cache_snapshot()
+        if not snapshot:
+            return False
+        with self._library_cache_lock:
+            self._library_cache_mem = dict(snapshot)
+            try:
+                payload = json.dumps(snapshot, ensure_ascii=False)
+            except Exception as exc:
+                _log_cache_error("json.dumps library_cache", exc)
+                return False
+            return _write_json_atomic_retry(LIBRARY_CACHE_FILE, payload)
+
     def _save_library_cache_async(self, records: Optional[Dict[str, dict]] = None) -> None:
-        def _worker(snapshot: Dict[str, dict]) -> None:
+        snapshot = dict(records) if records is not None else self._collect_library_cache_snapshot()
+        if not snapshot:
+            return
+        self._library_cache_mem = dict(snapshot)
+        def _worker(snap: Dict[str, dict]) -> None:
             with self._library_cache_lock:
                 try:
-                    tmp = LIBRARY_CACHE_FILE.with_suffix(".json.tmp")
-                    tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
-                    os.replace(tmp, LIBRARY_CACHE_FILE)
-                except Exception:
-                    pass
-        if records is None:
-            records = {}
-            for t in list(self.tracks):
-                try:
-                    mt = os.path.getmtime(t.path) if os.path.exists(t.path) else 0.0
-                except Exception:
-                    mt = 0.0
-                records[t.path] = _track_meta_to_cache_dict(t, mt)
-        threading.Thread(target=_worker, args=(records,), daemon=True).start()
+                    payload = json.dumps(snap, ensure_ascii=False)
+                except Exception as exc:
+                    _log_cache_error("json.dumps library_cache", exc)
+                    return
+                _write_json_atomic_retry(LIBRARY_CACHE_FILE, payload)
+        threading.Thread(target=_worker, args=(snapshot,), daemon=True).start()
 
     def _start_background_library_sync(self) -> None:
-        """Проверяет новые/изменённые файлы в фоне после мгновенного открытия окна."""
-        paths = [t.path for t in self.tracks]
+        """Параллельно проверяет новые/изменённые файлы в фоне и надёжно сохраняет library_cache.json."""
+        paths = [t.path for t in list(self.tracks) if t.path and not getattr(t, "is_online", False)]
         if not paths:
             return
-        cached_map = dict(getattr(self, "_library_cache_mem", {}) or {})
+        cached_map: Dict[str, dict] = {}
+        for k, v in dict(getattr(self, "_library_cache_mem", {}) or {}).items():
+            if isinstance(v, dict):
+                cached_map[_norm_cache_key(k)] = v
 
         def _worker() -> None:
+            from concurrent.futures import ThreadPoolExecutor
             updates: List[Tuple[str, TrackMeta, float]] = []
             new_cache: Dict[str, dict] = {}
+            to_read: List[Tuple[str, str, float, float, Optional[dict]]] = []
             for p in paths:
-                if not os.path.exists(p):
-                    continue
+                nk = _norm_cache_key(p)
+                old = cached_map.get(nk) or cached_map.get(p)
                 try:
                     st = os.stat(p)
                     mtime = float(st.st_mtime)
                     ctime = float(getattr(st, "st_ctime", mtime) or mtime)
-                except Exception:
-                    mtime, ctime = 0.0, 0.0
-                old = cached_map.get(p)
-                if (
-                    isinstance(old, dict)
-                    and abs(float(old.get("mtime") or 0.0) - mtime) < 0.01
-                    and int(old.get("size_bytes") or 0) == int(st.st_size if mtime else 0)
-                    and old.get("title")
-                ):
-                    new_cache[p] = old
-                    continue
-                try:
-                    meta = read_track_meta(p)
-                    meta.added_time = ctime
-                    updates.append((p, meta, mtime))
-                    new_cache[p] = _track_meta_to_cache_dict(meta, mtime)
+                    fsize = int(st.st_size)
                 except Exception:
                     if isinstance(old, dict):
-                        new_cache[p] = old
-            if new_cache:
-                self._save_library_cache_async(new_cache)
+                        new_cache[nk] = old
+                    continue
+                if (
+                    isinstance(old, dict)
+                    and bool(old.get("scanned", True))
+                    and abs(float(old.get("mtime") or 0.0) - mtime) < 0.05
+                    and int(old.get("size_bytes") or 0) == fsize
+                    and bool(old.get("title"))
+                ):
+                    new_cache[nk] = old
+                    continue
+                to_read.append((p, nk, mtime, ctime, old))
+
+            if to_read:
+                workers = max(8, (os.cpu_count() or 4) * 2)
+                def _read_one(item):
+                    p_i, nk_i, mt_i, ct_i, old_i = item
+                    try:
+                        m = read_track_meta(p_i)
+                        m.added_time = ct_i
+                        return (p_i, nk_i, m, mt_i, old_i)
+                    except Exception:
+                        return (p_i, nk_i, None, mt_i, old_i)
+                with ThreadPoolExecutor(max_workers=min(workers, len(to_read))) as ex:
+                    for p_i, nk_i, meta_i, mt_i, old_i in ex.map(_read_one, to_read):
+                        if meta_i is not None:
+                            updates.append((p_i, meta_i, mt_i))
+                            new_cache[nk_i] = _track_meta_to_cache_dict(meta_i, mt_i, scanned=True)
+                        elif isinstance(old_i, dict):
+                            new_cache[nk_i] = old_i
+
+            if new_cache and (updates or not LIBRARY_CACHE_FILE.exists()):
+                self._save_library_cache_sync(new_cache)
+            elif new_cache:
+                self._library_cache_mem = dict(new_cache)
+            self._startup_uncached_count = 0
             if updates:
                 self._library_sync_signals.synced.emit(updates)
 
@@ -18354,17 +18478,23 @@ class DopamineSpekWindow(QMainWindow):
     def _on_background_library_synced(self, updates: list) -> None:
         if not updates:
             return
-        by_path = {t.path: i for i, t in enumerate(self.tracks)}
+        by_norm = {_norm_cache_key(t.path): i for i, t in enumerate(self.tracks)}
         changed = False
         for p, meta, _mtime in updates:
-            idx = by_path.get(p)
+            nk = _norm_cache_key(p)
+            idx = by_norm.get(nk)
             if idx is not None:
                 self.tracks[idx] = meta
                 changed = True
+            self._scanned_paths.add(nk)
+            self._table_cover_inflight.discard(meta.path)
             tk = make_track_tag_key(meta.artist, meta.album, meta.title)
             if meta.path not in self.track_ratings and tk in self.track_tag_ratings:
                 self.track_ratings[meta.path] = self.track_tag_ratings[tk]
         if changed:
+            if hasattr(self, "_table_cover_miss"):
+                self._table_cover_miss.clear()
+            self._rebuild_library_indexes()
             self._library_dirty = True
             self._table_dirty = True
             self._view_dirty = {"tracks": True, "artists": True, "albums": True}
@@ -18372,6 +18502,7 @@ class DopamineSpekWindow(QMainWindow):
             self._stats_dirty = True
             if self.active_tab == "tracks":
                 self._refresh_table()
+                self._schedule_visible_table_covers()
 
     def _apply_styles(self) -> None:
         self.setStyleSheet("""
@@ -20318,6 +20449,7 @@ class DopamineSpekWindow(QMainWindow):
                 len(self.tracks),
                 len(self.listen_later),
                 self.youtube_clips_enabled,
+                bool(getattr(self, "online_mode_enabled", False)),
             )
             if getattr(self, "_library_dirty", False) or getattr(self, "_table_dirty", True) or getattr(self, "_last_table_sig", None) != cur_sig:
                 def _run_tracks(_sig=cur_sig) -> None:
@@ -22695,6 +22827,9 @@ class DopamineSpekWindow(QMainWindow):
                 self._disco_dirty = True
                 self._stats_dirty = True
                 self._view_dirty = {"tracks": True, "artists": True, "albums": True}
+                for _am in added:
+                    self._scanned_paths.add(_norm_cache_key(_am.path))
+                self._save_library_cache_async()
                 self._refresh_table()
                 self._save_state()
                 if hasattr(self, "settings_apply_status"):
@@ -27077,6 +27212,7 @@ class DopamineSpekWindow(QMainWindow):
                 self.player.shutdown()
             if getattr(self, "directcut_panel", None) is not None and hasattr(getattr(self.directcut_panel, "preview_player", None), "shutdown"):
                 self.directcut_panel.preview_player.shutdown()
+            self._save_library_cache_sync()
             self._save_state(sync=True)
         except Exception:
             pass
@@ -27476,17 +27612,23 @@ class DopamineSpekWindow(QMainWindow):
                 try:
                     raw_cache = json.loads(LIBRARY_CACHE_FILE.read_text(encoding="utf-8"))
                     if isinstance(raw_cache, dict):
-                        cached_lib = {str(k): v for k, v in raw_cache.items() if isinstance(v, dict)}
-                except Exception:
+                        for k, v in raw_cache.items():
+                            if isinstance(v, dict):
+                                cached_lib[_norm_cache_key(str(k))] = v
+                except Exception as exc:
+                    _log_cache_error("read library_cache.json", exc)
                     cached_lib = {}
             self._library_cache_mem = cached_lib
-            # Мгновенная загрузка библиотеки из library_cache.json (без синхронного чтения тегов на старте!)
+            self._scanned_paths = set()
+            uncached_slots: List[Tuple[int, str, float]] = []
             for p in raw.get("tracks", []):
                 if not p:
                     continue
-                ce = cached_lib.get(p)
-                if isinstance(ce, dict) and ce.get("title"):
+                nk = _norm_cache_key(p)
+                ce = cached_lib.get(nk) or cached_lib.get(p)
+                if isinstance(ce, dict) and ce.get("title") and bool(ce.get("scanned", True)):
                     self.tracks.append(_track_meta_from_cache_dict(ce))
+                    self._scanned_paths.add(nk)
                 elif os.path.exists(p):
                     try:
                         st = os.stat(p)
@@ -27494,6 +27636,7 @@ class DopamineSpekWindow(QMainWindow):
                         sz = int(st.st_size)
                     except Exception:
                         ct, sz = 0.0, 0
+                    idx_slot = len(self.tracks)
                     self.tracks.append(TrackMeta(
                         path=p,
                         title=Path(p).stem,
@@ -27511,6 +27654,37 @@ class DopamineSpekWindow(QMainWindow):
                         duration_sec=0.0,
                         added_time=ct,
                     ))
+                    uncached_slots.append((idx_slot, p, ct))
+            # Если library_cache.json отсутствует/неполон — мгновенно дочитываем теги параллельно (без мигания «Неизвестный исполнитель» / 0:00!)
+            if uncached_slots:
+                from concurrent.futures import ThreadPoolExecutor
+                sync_limit = 600 if len(uncached_slots) <= 600 else 120
+                sync_batch = uncached_slots[:sync_limit]
+                self._startup_uncached_count = max(0, len(uncached_slots) - len(sync_batch))
+                def _hydrate_one(slot):
+                    i_s, fp_s, ct_s = slot
+                    try:
+                        mt_s = float(os.path.getmtime(fp_s))
+                        m_s = read_track_meta(fp_s)
+                        m_s.added_time = ct_s
+                        return (i_s, fp_s, m_s, mt_s)
+                    except Exception:
+                        return (i_s, fp_s, None, 0.0)
+                n_workers = max(8, (os.cpu_count() or 4) * 2)
+                updated_cache = dict(cached_lib)
+                hydrated_any = False
+                with ThreadPoolExecutor(max_workers=min(n_workers, len(sync_batch))) as ex:
+                    for i_s, fp_s, m_s, mt_s in ex.map(_hydrate_one, sync_batch):
+                        if m_s is not None:
+                            self.tracks[i_s] = m_s
+                            nk_s = _norm_cache_key(fp_s)
+                            self._scanned_paths.add(nk_s)
+                            updated_cache[nk_s] = _track_meta_to_cache_dict(m_s, mt_s, scanned=True)
+                            hydrated_any = True
+                if hydrated_any:
+                    self._save_library_cache_sync(updated_cache)
+            else:
+                self._startup_uncached_count = 0
             self.playlists = raw.get("playlists", {})
             self.custom_sections = raw.get("custom_sections", [])
             self.custom_orders = raw.get("custom_orders", {})
