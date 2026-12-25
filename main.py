@@ -1294,7 +1294,7 @@ class _AlbumDragCard(QFrame):
         super().mouseDoubleClickEvent(event)
 
 
-_PIXMAP_CACHE_LIMIT = 400
+_PIXMAP_CACHE_LIMIT = 10000
 _PIXMAP_CACHE: "OrderedDict[Tuple[int, int, int, float], QPixmap]" = OrderedDict()
 
 
@@ -9484,8 +9484,22 @@ def _first_str(val, default: str = "") -> str:
     return default
 
 
-# Ограниченные LRU-кэши обложек и аватаров (1000 элементов для мгновенного отклика на больших библиотеках)
-_LRU_LIMIT = 1000
+# Сняты жёсткие лимиты LRU-кэшей в Release-режиме (50 000 элементов — мгновенный отклик без выгрузки обложек)
+_LRU_LIMIT = 50000
+
+
+def _open_stats_conn(db_path) -> sqlite3.Connection:
+    """Открывает SQLite в турбо-режиме (WAL + 256 МБ mmap + 64 МБ RAM-кэш)."""
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA mmap_size=268435456")
+        conn.execute("PRAGMA cache_size=-65536")
+    except Exception:
+        pass
+    return conn
 _META_CACHE: "OrderedDict[Tuple[str, int, int], TrackMeta]" = OrderedDict()
 _COVER_BYTES_LRU: "OrderedDict[Tuple[str, int, int], Optional[bytes]]" = OrderedDict()
 _COVER_PM_LRU: "OrderedDict[Tuple[str, int, int, int], QPixmap]" = OrderedDict()
@@ -15603,6 +15617,13 @@ class StatsPanel(QWidget):
         self._collage_mode = "albums"  # "albums" | "tracks"
         self._collage_order_albums: List[str] = []
         self._collage_order_tracks: List[str] = []
+        self._last_all_rows_cache: list = []
+        self._stats_cover_inflight: set = set()
+        self._stats_cover_labels: Dict[Tuple[str, int], List[QLabel]] = {}
+        self._stats_cover_pool = QThreadPool(self)
+        self._stats_cover_pool.setMaxThreadCount(max(8, (os.cpu_count() or 4) * 2))
+        self._stats_cover_sig = _TableThumbCoverSignals(self)
+        self._stats_cover_sig.thumbReady.connect(self._on_async_stats_cover_ready)
         self.setStyleSheet("background-color: #0B111E;")
 
         outer = QVBoxLayout(self)
@@ -15916,14 +15937,18 @@ class StatsPanel(QWidget):
             btn.style().polish(btn)
         self._rebuild_collage_preview()
 
-    def _load_play_counts_map(self) -> Tuple[Dict[str, int], Dict[str, int]]:
+    def _load_play_counts_map(self, preloaded_rows: Optional[list] = None) -> Tuple[Dict[str, int], Dict[str, int]]:
         track_plays: Dict[str, int] = {}
         tag_plays: Dict[str, int] = {}
         album_plays: Dict[str, int] = {}
         try:
-            conn = sqlite3.connect(str(self.host._stats_db_path))
-            rows = conn.execute("SELECT track_path, artist, album, title FROM play_events").fetchall()
-            conn.close()
+            src_rows = preloaded_rows if preloaded_rows is not None else getattr(self, "_last_all_rows_cache", None)
+            if src_rows:
+                rows = [(r[0], r[1], r[2], r[3]) for r in src_rows]
+            else:
+                conn = _open_stats_conn(self.host._stats_db_path)
+                rows = conn.execute("SELECT track_path, artist, album, title FROM play_events").fetchall()
+                conn.close()
             by_path = {t.path: t for t in self.host.tracks}
             for tp, art, alb, ttl in rows:
                 if tp:
@@ -16015,8 +16040,73 @@ class StatsPanel(QWidget):
             if isinstance(w, _CollageTileWidget):
                 w.set_selected(w.idx == cur_sel)
 
-    def _get_hq_cover(self, path: str, size: int = 480) -> Optional[QPixmap]:
-        """Всегда грузит полноразмерную обложку (не 76px миниатюру из таблицы), чтобы коллаж был чётким."""
+    def _on_async_stats_cover_ready(self, track_path: str, raw_bytes: bytes) -> None:
+        self._stats_cover_inflight.discard(track_path)
+        if not raw_bytes:
+            return
+        tmp = QPixmap()
+        if not tmp.loadFromData(raw_bytes) or tmp.isNull():
+            return
+        cache = getattr(self, "_hq_collage_cache", None)
+        if cache is None:
+            cache = {}
+            self._hq_collage_cache = cache
+        for (p_key, sz) in list(self._stats_cover_labels.keys()):
+            if p_key != track_path:
+                continue
+            sc = tmp.scaled(sz, sz, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            sx = max(0, (sc.width() - sz) // 2)
+            sy = max(0, (sc.height() - sz) // 2)
+            cropped = sc.copy(sx, sy, sz, sz)
+            cache[(track_path, sz)] = cropped
+            lbls = self._stats_cover_labels.pop((p_key, sz), [])
+            for lbl in lbls:
+                try:
+                    if lbl is not None:
+                        if sz <= 72:
+                            lbl.setPixmap(make_square_rounded_pixmap(cropped, 36, 6.0))
+                        else:
+                            lbl.setPixmap(cropped)
+                except RuntimeError:
+                    pass
+        if track_path not in self.host.cover_cache:
+            hi = tmp.scaled(600, 600, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation) if max(tmp.width(), tmp.height()) > 600 else tmp
+            self.host.cover_cache[track_path] = hi
+        if self.isVisible() and hasattr(self, "collage_preview_grid") and self.collage_preview_grid.count() > 0:
+            if not self._stats_cover_inflight:
+                QTimer.singleShot(0, lambda: self._rebuild_collage_preview(async_only=True))
+
+    def _schedule_stats_cover(self, path: str, size: int, target_lbl: Optional[QLabel] = None) -> None:
+        if not path:
+            return
+        if target_lbl is not None:
+            self._stats_cover_labels.setdefault((path, size), []).append(target_lbl)
+        if path in self._stats_cover_inflight:
+            return
+        self._stats_cover_inflight.add(path)
+        sig = self._stats_cover_sig
+
+        class _StatsCovTask(QRunnable):
+            def run(self_t, _p=path) -> None:
+                raw = b""
+                try:
+                    got = _extract_cover_bytes_with_album_fallback(_p)
+                    if got:
+                        raw = got
+                except Exception:
+                    raw = b""
+                try:
+                    sig.thumbReady.emit(_p, raw)
+                except Exception:
+                    pass
+
+        try:
+            self._stats_cover_pool.start(_StatsCovTask())
+        except Exception:
+            self._stats_cover_inflight.discard(path)
+
+    def _get_hq_cover(self, path: str, size: int = 480, allow_disk: bool = True) -> Optional[QPixmap]:
+        """Возвращает обложку из RAM-кэша мгновенно (0 мс) или грузит с диска для экспорта PNG."""
         cache = getattr(self, "_hq_collage_cache", None)
         if cache is None:
             cache = {}
@@ -16024,6 +16114,17 @@ class StatsPanel(QWidget):
         key = (path, size)
         if key in cache:
             return cache[key]
+        mem_hi = self.host.cover_cache.get(path) if path else None
+        if mem_hi is not None and not mem_hi.isNull() and min(mem_hi.width(), mem_hi.height()) >= min(180, size // 2):
+            pm_mem = mem_hi.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            sx = max(0, (pm_mem.width() - size) // 2)
+            sy = max(0, (pm_mem.height() - size) // 2)
+            pm_mem = pm_mem.copy(sx, sy, size, size)
+            cache[key] = pm_mem
+            return pm_mem
+        if not allow_disk:
+            self._schedule_stats_cover(path, size)
+            return self.host.cover_thumb_cache.get(path)
         raw = extract_cover_bytes(path) if path else None
         pm: Optional[QPixmap] = None
         if raw:
@@ -16038,7 +16139,7 @@ class StatsPanel(QWidget):
         cache[key] = pm
         return pm
 
-    def _rebuild_collage_preview(self) -> None:
+    def _rebuild_collage_preview(self, async_only: bool = False) -> None:
         for key, btn in [("albums", self.btn_col_albums), ("tracks", self.btn_col_tracks)]:
             btn.setProperty("active", key == self._collage_mode)
             btn.style().unpolish(btn)
@@ -16057,7 +16158,7 @@ class StatsPanel(QWidget):
             if idx < len(items):
                 it = items[idx]
                 cp = str(it["cov_path"])
-                pm = self._get_hq_cover(cp, 360)
+                pm = self._get_hq_cover(cp, 360, allow_disk=False)
                 w = _CollageTileWidget(
                     idx,
                     str(it["title"]),
@@ -16096,7 +16197,7 @@ class StatsPanel(QWidget):
             if idx < len(items):
                 it = items[idx]
                 cp = str(it["cov_path"])
-                cov = self._get_hq_cover(cp, cell)
+                cov = self._get_hq_cover(cp, cell, allow_disk=True)
                 if cov and not cov.isNull():
                     sc = cov.scaled(cell, cell, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
                     p.drawPixmap(x, y, cell, cell, sc.copy(max(0, (sc.width() - cell) // 2), max(0, (sc.height() - cell) // 2), cell, cell))
@@ -16217,10 +16318,16 @@ class StatsPanel(QWidget):
         dlg.exec()
 
     def refresh(self) -> None:
-        for k, b in self.period_btns.items():
-            b.setProperty("active", k == self._period)
-            b.style().unpolish(b)
-            b.style().polish(b)
+        self.setUpdatesEnabled(False)
+        try:
+            for k, b in self.period_btns.items():
+                want = (k == self._period)
+                if b.property("active") != want:
+                    b.setProperty("active", want)
+                    b.style().unpolish(b)
+                    b.style().polish(b)
+        finally:
+            self.setUpdatesEnabled(True)
 
         now_ts = int(time.time())
         if self._period == "all":
@@ -16231,16 +16338,18 @@ class StatsPanel(QWidget):
         rows = []
         all_rows = []
         try:
-            conn = sqlite3.connect(str(self.host._stats_db_path))
+            conn = _open_stats_conn(self.host._stats_db_path)
             all_rows = conn.execute(
                 "SELECT track_path, artist, album, title, duration, played_at, COALESCE(genre, '') FROM play_events ORDER BY played_at ASC"
             ).fetchall()
             conn.close()
             all_rows = [r for r in all_rows if not self.host._is_track_skipped(r[0] or "")]
+            self._last_all_rows_cache = all_rows
             rows = [r for r in all_rows if int(r[5] or 0) >= since]
         except Exception:
             rows = []
             all_rows = []
+            self._last_all_rows_cache = []
 
         by_path = {t.path: t for t in self.host.tracks}
         total_sec = sum(float(r[4] or 0) for r in rows)
@@ -16391,6 +16500,7 @@ class StatsPanel(QWidget):
             self._selected_iso_day = today.isoformat()
         self._render_day_detail(self._selected_iso_day)
 
+        self._stats_cover_labels.clear()
         # Rebuild top tracks & albums with fixed non-clipping index & tabular play counts
         while self.top_list_lay.count():
             it = self.top_list_lay.takeAt(0)
@@ -16440,9 +16550,11 @@ class StatsPanel(QWidget):
                 cov.setFixedSize(36, 36)
                 cov.setStyleSheet("background: #182235; border-radius: 6px; border: none;")
                 if cov_path:
-                    pm = self.host.cover_thumb_cache.get(cov_path) or self.host.cover_cache.get(cov_path) or extract_cover_pixmap(cov_path, 72)
+                    pm = self.host.cover_thumb_cache.get(cov_path) or self.host.cover_cache.get(cov_path)
                     if pm and not pm.isNull():
                         cov.setPixmap(make_square_rounded_pixmap(pm, 36, 6.0))
+                    else:
+                        self._schedule_stats_cover(cov_path, 72, cov)
                 rl.addWidget(cov, 0)
 
                 tc = QVBoxLayout()
@@ -16559,7 +16671,7 @@ class StatsPanel(QWidget):
         if ans != QMessageBox.StandardButton.Yes:
             return
         try:
-            conn = sqlite3.connect(str(self.host._stats_db_path))
+            conn = _open_stats_conn(self.host._stats_db_path)
             conn.execute("DELETE FROM rating_history WHERE id = ?", (rec_id,))
             conn.commit()
             conn.close()
@@ -16588,7 +16700,7 @@ class StatsPanel(QWidget):
             dt = datetime.fromisoformat(iso_day).date()
             start_ts = int(datetime(dt.year, dt.month, dt.day, 0, 0, 0).timestamp())
             end_ts = start_ts + 86400
-            conn = sqlite3.connect(str(self.host._stats_db_path))
+            conn = _open_stats_conn(self.host._stats_db_path)
             plays = conn.execute(
                 "SELECT track_path, title, artist, album, duration FROM play_events "
                 "WHERE played_at >= ? AND played_at < ? ORDER BY played_at DESC LIMIT 40",
@@ -17900,7 +18012,7 @@ class DopamineSpekWindow(QMainWindow):
         self._artist_photo_threads: List[ArtistPhotoThread] = []
         self._artist_photo_inflight: set = set()
         self._artist_photo_pool = QThreadPool(self)
-        self._artist_photo_pool.setMaxThreadCount(10)
+        self._artist_photo_pool.setMaxThreadCount(max(12, (os.cpu_count() or 4) * 2))
         self._artist_photo_signals = _ArtistPhotoSignals(self)
         self._artist_photo_signals.photoReady.connect(self._on_artist_photo_ready)
         self._artist_photo_signals.finished.connect(lambda n: self._artist_photo_inflight.discard(_artist_photo_key(n)))
@@ -17910,14 +18022,15 @@ class DopamineSpekWindow(QMainWindow):
         self._album_card_pm_cache: Dict[str, QPixmap] = {}
         self._album_cover_inflight: set = set()
         self._album_cover_gen: int = 0
+        _cpu_workers = max(8, (os.cpu_count() or 4) * 2)
         self._album_cover_pool = QThreadPool(self)
-        self._album_cover_pool.setMaxThreadCount(4)
+        self._album_cover_pool.setMaxThreadCount(_cpu_workers)
         self._album_cover_signals = _AlbumCardCoverSignals(self)
         self._album_cover_signals.coverReady.connect(self._on_album_card_cover_ready)
         self.cover_thumb_cache: Dict[str, QPixmap] = {}
         self._table_cover_inflight: set = set()
         self._table_cover_pool = QThreadPool(self)
-        self._table_cover_pool.setMaxThreadCount(4)
+        self._table_cover_pool.setMaxThreadCount(_cpu_workers)
         self._table_cover_signals = _TableThumbCoverSignals(self)
         self._table_cover_signals.thumbReady.connect(self._on_table_thumb_ready)
         self._view_dirty: Dict[str, bool] = {"tracks": True, "artists": True, "albums": True}
@@ -18022,7 +18135,7 @@ class DopamineSpekWindow(QMainWindow):
         self.audio_output, self.player = _create_audio_backend(self)
         self.last_output_id = bytes(self.audio_output.device().id()).decode("utf-8", errors="ignore")
         self.audio_output.setVolume(0.75)
-        QPixmapCache.setCacheLimit(131072)  # 128 МБ RAM-кэш обложек для 0 мс скролла
+        QPixmapCache.setCacheLimit(1048576)  # 1 ГБ RAM-кэш обложек — без выгрузки и перезагрузки
         self.player.positionChanged.connect(self._on_pos_changed)
         self.player.durationChanged.connect(self._on_dur_changed)
         self.player.mediaStatusChanged.connect(self._on_media_status)
@@ -18044,9 +18157,29 @@ class DopamineSpekWindow(QMainWindow):
         self._folder_watch_timer.setInterval(3500)
         self._folder_watch_timer.timeout.connect(self._poll_tracked_folders)
         self._folder_watch_timer.start()
-        QTimer.singleShot(60, self._preload_artist_photos)
-        QTimer.singleShot(80, self._prewarm_tracks_tab)
-        QTimer.singleShot(250, self._start_background_library_sync)
+        # Сначала отдаём 100% ресурсов первому кадру и видимым обложкам «ТРЕКИ» — тяжёлый фон стартует позже
+        QTimer.singleShot(16, self._prewarm_tracks_tab)
+        QTimer.singleShot(900, self._preload_artist_photos)
+        QTimer.singleShot(1200, self._start_background_library_sync)
+        QTimer.singleShot(1500, self._prewarm_stats_background)
+
+    def _prewarm_stats_background(self) -> None:
+        """Тихо прогревает кэш SQLite и топ-обложки в фоне, чтобы вкладка «Статистика» открывалась за 0 мс."""
+        def _worker() -> None:
+            try:
+                if self._stats_db_path.exists():
+                    conn = _open_stats_conn(self._stats_db_path)
+                    top_p = conn.execute(
+                        "SELECT track_path FROM play_events WHERE track_path != '' "
+                        "GROUP BY track_path ORDER BY COUNT(*) DESC LIMIT 20"
+                    ).fetchall()
+                    conn.close()
+                    for (tp,) in top_p:
+                        if tp and os.path.exists(tp):
+                            extract_cover_bytes(tp)
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _prewarm_tracks_tab(self) -> None:
         """Быстро подгружает видимые мини-обложки таблицы без блокирующего чтения 80+ файлов на старте."""
@@ -18073,7 +18206,7 @@ class DopamineSpekWindow(QMainWindow):
     def _on_table_thumb_ready(self, track_path: str, raw_bytes: bytes) -> None:
         self._table_cover_inflight.discard(track_path)
         pm = make_cover_pixmap(raw_bytes if raw_bytes else None, 72)
-        if len(self.cover_thumb_cache) >= 1200:
+        if len(self.cover_thumb_cache) >= 50000:
             try:
                 self.cover_thumb_cache.pop(next(iter(self.cover_thumb_cache)))
             except Exception:
@@ -18108,8 +18241,8 @@ class DopamineSpekWindow(QMainWindow):
         last_r = self.table.rowAt(vp_h - 1)
         if last_r < 0:
             last_r = min(row_cnt - 1, first_r + 24)
-        start = max(0, first_r - 12)
-        end = min(row_cnt - 1, last_r + 16)
+        start = max(0, first_r - 24)
+        end = min(row_cnt - 1, last_r + 32)
         to_load: List[Tuple[str, List[str], str]] = []
         self.table.setUpdatesEnabled(False)
         try:
@@ -20921,7 +21054,7 @@ class DopamineSpekWindow(QMainWindow):
             return self._last_played_ts_cache
         played_ts: Dict[str, int] = {}
         try:
-            conn = sqlite3.connect(str(self._stats_db_path))
+            conn = _open_stats_conn(self._stats_db_path)
             for tp, ts in conn.execute("SELECT track_path, MAX(played_at) FROM play_events GROUP BY track_path"):
                 if tp:
                     played_ts[str(tp)] = int(ts or 0)
@@ -22624,7 +22757,7 @@ class DopamineSpekWindow(QMainWindow):
         hp: set = set()
         hk: set = set()
         try:
-            conn = sqlite3.connect(str(self._stats_db_path))
+            conn = _open_stats_conn(self._stats_db_path)
             for tp, art, alb, ttl in conn.execute("SELECT track_path, artist, album, title FROM play_events").fetchall():
                 if tp:
                     hp.add(os.path.normcase(os.path.abspath(tp)))
@@ -22657,7 +22790,7 @@ class DopamineSpekWindow(QMainWindow):
                     batch = list(self._stats_write_queue)
                     self._stats_write_queue.clear()
                 try:
-                    conn = sqlite3.connect(str(self._stats_db_path))
+                    conn = _open_stats_conn(self._stats_db_path)
                     conn.executemany(
                         "INSERT INTO play_events (track_path, artist, album, title, duration, played_at, tag_key, genre) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         batch,
@@ -23616,7 +23749,7 @@ class DopamineSpekWindow(QMainWindow):
     def _init_stats_db(self) -> None:
         try:
             self._stats_db_path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self._stats_db_path))
+            conn = _open_stats_conn(self._stats_db_path)
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS play_events (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                 "track_path TEXT, artist TEXT, album TEXT, title TEXT, duration REAL, played_at INTEGER, tag_key TEXT)"
@@ -23630,6 +23763,8 @@ class DopamineSpekWindow(QMainWindow):
                 "CREATE TABLE IF NOT EXISTS rating_history (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                 "kind TEXT, target TEXT, old_score INTEGER, new_score INTEGER, changed_at INTEGER)"
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_play_events_played_at ON play_events(played_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_rating_history_changed_at ON rating_history(changed_at)")
             conn.commit()
             conn.close()
         except Exception:
@@ -23639,7 +23774,7 @@ class DopamineSpekWindow(QMainWindow):
         if old_score == new_score:
             return
         try:
-            conn = sqlite3.connect(str(self._stats_db_path))
+            conn = _open_stats_conn(self._stats_db_path)
             conn.execute(
                 "INSERT INTO rating_history (kind, target, old_score, new_score, changed_at) VALUES (?, ?, ?, ?, ?)",
                 (kind, target, old_score, new_score, int(time.time())),
@@ -26078,7 +26213,7 @@ class DopamineSpekWindow(QMainWindow):
             if old_path in self.lyrics_offset_map:
                 self.lyrics_offset_map[new_path] = self.lyrics_offset_map.pop(old_path)
             try:
-                conn = sqlite3.connect(str(self._stats_db_path))
+                conn = _open_stats_conn(self._stats_db_path)
                 conn.execute("UPDATE play_events SET track_path = ? WHERE track_path = ?", (new_path, old_path))
                 conn.commit()
                 conn.close()
@@ -27639,10 +27774,11 @@ def main() -> None:
         "QMenu::item { padding: 7px 14px; border-radius: 6px; color: #f8fafc; }"
         "QMenu::item:selected { background-color: rgba(37,99,235,0.34); color: #FFFFFF; }"
     )
-    QPixmapCache.setCacheLimit(131072)  # Ограничение кэша обложек в ОЗУ до 128 МБ
+    QPixmapCache.setCacheLimit(1048576)  # 1 ГБ RAM-кэш обложек в Release-режиме
     if RELEASE_MODE:
         import gc
-        gc.set_threshold(2000, 20, 20)
+        # Высокий порог GC убирает микрофризы при загрузке треков и открытии статистики
+        gc.set_threshold(50000, 50, 50)
     # Single-instance guard: повторный запуск exe не дублирует окно/мини-плеер, а восстанавливает основное окно
     srv_name = "DopamineSpekPlayerSingleInstanceV1"
     probe = QLocalSocket()
