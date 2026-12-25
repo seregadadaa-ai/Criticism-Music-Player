@@ -594,10 +594,52 @@ def get_app_dir() -> Path:
     return Path(BASE_DIR)
 
 
+RELEASE_MODE = bool(getattr(sys, "frozen", False) or os.environ.get("DOPAMINE_RELEASE", "1") == "1")
 DATA_FILE = get_app_dir() / "library_data.json"
 PROGRESS_FILE = get_app_dir() / "listening_progress.json"
 LIBRARY_CACHE_FILE = get_app_dir() / "library_cache.json"
 LYRICS_CACHE_FILE = get_app_dir() / "lyrics_cache.json"
+COVER_DISK_CACHE_DIR = get_app_dir() / "cover_cache"
+try:
+    COVER_DISK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    pass
+
+
+def _disk_cover_cache_path(file_path: str) -> Path:
+    try:
+        st = os.stat(file_path)
+        sig_s = f"{os.path.normcase(os.path.abspath(file_path))}|{int(st.st_size)}|{int(st.st_mtime)}"
+    except Exception:
+        sig_s = os.path.normcase(os.path.abspath(file_path))
+    digest = hashlib.sha1(sig_s.encode("utf-8", errors="ignore")).hexdigest()
+    return COVER_DISK_CACHE_DIR / f"{digest}.bin"
+
+
+def _read_disk_cover_cache(file_path: str) -> Optional[bytes]:
+    if not file_path:
+        return None
+    try:
+        p = _disk_cover_cache_path(file_path)
+        if p.is_file() and p.stat().st_size > 256:
+            return p.read_bytes()
+    except Exception:
+        pass
+    return None
+
+
+def _write_disk_cover_cache(file_path: str, data: bytes) -> None:
+    if not file_path or not data or len(data) < 256:
+        return
+    try:
+        COVER_DISK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        p = _disk_cover_cache_path(file_path)
+        if not p.exists():
+            tmp = p.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, p)
+    except Exception:
+        pass
 
 
 def _is_soundtrack_token(raw: str) -> bool:
@@ -3813,12 +3855,9 @@ class _BlurredAlbumCard(QFrame):
         path = QPainterPath()
         path.addRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 12.0, 12.0)
         p.setClipPath(path)
-        p.fillRect(self.rect(), QColor("#131C2E"))
-        if self._blurred_sz != (w, h):
-            self._blurred_cache = make_blurred_bg_pixmap(self._src_pm, w, h)
-            self._blurred_sz = (w, h)
-        if self._blurred_cache is not None:
-            p.drawPixmap(0, 0, self._blurred_cache)
+        # Чистый строгий тёмный фон карточки без размытой обложки сзади
+        bg_col = QColor("#19243B") if self._active else QColor("#131C2E")
+        p.fillRect(self.rect(), bg_col)
         p.setClipping(False)
         bd = QColor(59, 130, 246, 190) if self._active else QColor(255, 255, 255, 20)
         p.setPen(QPen(bd, 1.4 if self._active else 1.0))
@@ -7800,7 +7839,6 @@ def _render_qr_pixmap(data: str, target_px: int = 232) -> Optional[QPixmap]:
     matrix: Optional[List[List[bool]]] = None
     quiet = 4
     try:
-        import qrcode  # type: ignore
         global qrcode
         if qrcode is None:
             import qrcode as _qr_mod  # type: ignore
@@ -8632,6 +8670,9 @@ class DeezerTgPanel(QWidget):
         self._build_ui()
 
     def _build_ui(self) -> None:
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setStyleSheet("DeezerTgPanel { background: #0B111E; }")
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 12)
         root.setSpacing(10)
@@ -9058,10 +9099,10 @@ class DeezerTgPanel(QWidget):
             return
         raw_id = self.api_id_edit.text().strip() if hasattr(self, "api_id_edit") else ""
         raw_hash = self.api_hash_edit.text().strip() if hasattr(self, "api_hash_edit") else ""
-        if hasattr(self._host, "deezer_tg_api_id"):
-            self._host.deezer_tg_api_id = raw_id
-        if hasattr(self._host, "deezer_tg_api_hash"):
-            self._host.deezer_tg_api_hash = raw_hash
+        if hasattr(self.host, "deezer_tg_api_id"):
+            self.host.deezer_tg_api_id = raw_id
+        if hasattr(self.host, "deezer_tg_api_hash"):
+            self.host.deezer_tg_api_hash = raw_hash
         use_id = _TG_DESKTOP_API_ID
         use_hash = _TG_DESKTOP_API_HASH
         if raw_id or raw_hash:
@@ -9571,7 +9612,7 @@ def read_track_meta(file_path: str) -> TrackMeta:
                 tags_map = raw_audio.tags
                 for k in list(tags_map.keys()):
                     kl = str(k).lower()
-                    if kl in ("tcon", "genre", "©gen", "©gen", "soundtrack", "txxx:soundtrack", "txxx:genre") or "soundtrack" in kl or "soundrack" in kl:
+                    if kl in ("tcon", "genre", "\xa9gen", "©gen", "soundtrack", "txxx:soundtrack", "txxx:genre") or "soundtrack" in kl or "soundrack" in kl:
                         val = tags_map[k]
                         raw_vals = getattr(val, "text", None)
                         if raw_vals is None:
@@ -9663,6 +9704,10 @@ def extract_cover_bytes(file_path: str) -> Optional[bytes]:
     hit, cached = _lru_get(_COVER_BYTES_LRU, sig)
     if hit and cached:
         return cached
+    disk_hit = _read_disk_cover_cache(file_path)
+    if disk_hit:
+        _lru_put(_COVER_BYTES_LRU, sig, disk_hit, limit=_LRU_LIMIT)
+        return disk_hit
     data: Optional[bytes] = None
     try:
         ext = Path(file_path).suffix.lower()
@@ -9686,6 +9731,11 @@ def extract_cover_bytes(file_path: str) -> Optional[bytes]:
             audio = FLAC(file_path)
             if audio.pictures:
                 data = bytes(audio.pictures[0].data)
+            elif getattr(audio, "tags", None):
+                for _tk, _tv in audio.tags.items():
+                    if "APIC" in str(_tk).upper() and getattr(_tv, "data", None):
+                        data = bytes(_tv.data)
+                        break
         elif ext in {".m4a", ".mp4", ".aac"}:
             audio = MP4(file_path)
             if audio.tags and "covr" in audio.tags and audio.tags["covr"]:
@@ -9716,6 +9766,7 @@ def extract_cover_bytes(file_path: str) -> Optional[bytes]:
         pass
     if data:
         _lru_put(_COVER_BYTES_LRU, sig, data, limit=_LRU_LIMIT)
+        _write_disk_cover_cache(file_path, data)
     return data
 
 
@@ -9762,11 +9813,20 @@ def _extract_cover_bytes_with_album_fallback(
         got_dir = _scan_dir_for_cover(pdir)
         if got_dir:
             return got_dir
-        sub_low = pdir.name.lower()
-        if any(tok in sub_low for tok in ("cd", "disc", "disk", "bonus", "instrumental", "extra", "deluxe", "edition")) and pdir.parent != pdir:
-            got_parent = _scan_dir_for_cover(pdir.parent)
-            if got_parent:
-                return got_parent
+        if pdir.parent != pdir:
+            sub_low = pdir.name.lower()
+            allow_parent = any(tok in sub_low for tok in ("cd", "disc", "disk", "bonus", "instrumental", "extra", "deluxe", "edition", "remaster", "single", "ep"))
+            if not allow_parent:
+                try:
+                    # Если в папке трека мало файлов, ищем обложку в родительской папке альбома
+                    aud_cnt = sum(1 for _e in pdir.iterdir() if _e.is_file() and _e.suffix.lower() in (".mp3", ".flac", ".m4a", ".ogg", ".opus", ".wav"))
+                    allow_parent = aud_cnt <= 25
+                except Exception:
+                    allow_parent = False
+            if allow_parent:
+                got_parent = _scan_dir_for_cover(pdir.parent)
+                if got_parent:
+                    return got_parent
 
     # 3) Другой трек этого же альбома или этой же папки (например Nightwish — The Islander (Instrumental))
     norm_exp_alb = (expected_album or "").strip().lower()
@@ -11005,7 +11065,8 @@ class MinimalSeekSlider(QSlider):
         track_w = max(1.0, self.width() - pad * 2.0)
 
         rng = max(1, self.maximum() - self.minimum())
-        ratio = max(0.0, min(1.0, (self.value() - self.minimum()) / rng))
+        cur_val = max(self.minimum(), min(self.maximum(), self.value()))
+        ratio = max(0.0, min(1.0, (cur_val - self.minimum()) / float(rng)))
         fill_w = track_w * ratio
         hx = pad + fill_w
 
@@ -19003,15 +19064,20 @@ class DopamineSpekWindow(QMainWindow):
         self.cat_grid = self.artists_grid
         ll.addWidget(self.view_stack, 1)
 
-        footer = QHBoxLayout()
-        footer.setContentsMargins(4, 2, 4, 0)
+        footer_bar = QFrame()
+        footer_bar.setFixedHeight(30)
+        footer_bar.setStyleSheet(
+            "QFrame { background: #0B111E; border: none; border-top: 1px solid rgba(255,255,255,0.07); }"
+        )
+        footer = QHBoxLayout(footer_bar)
+        footer.setContentsMargins(8, 2, 8, 2)
         self.summary_size = QLabel("0 MB • 0 min")
-        self.summary_size.setStyleSheet("color: #94A3B8; font-family: Consolas, monospace; font-size: 11.5px;")
+        self.summary_size.setStyleSheet("color: #94A3B8; font-family: Consolas, monospace; font-size: 11.5px; border: none; background: transparent;")
         self.summary_time = QLabel("")
         self.summary_time.hide()
         footer.addWidget(self.summary_size)
         footer.addStretch()
-        ll.addLayout(footer)
+        ll.addWidget(footer_bar, 0)
 
         outer.addWidget(left, 1)
 
@@ -19995,8 +20061,7 @@ class DopamineSpekWindow(QMainWindow):
         finally:
             self.cat_container.setUpdatesEnabled(True)
 
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
+    def _on_first_show_reflow(self) -> None:
         QTimer.singleShot(0, self._reflow_tracks_and_grids)
 
     def resizeEvent(self, event) -> None:
@@ -20015,18 +20080,23 @@ class DopamineSpekWindow(QMainWindow):
     def _replace_stack_slot(self, idx: int, new_w: QWidget) -> None:
         old_w = self.stack.widget(idx)
         if old_w is new_w:
+            new_w.show()
+            new_w.updateGeometry()
             return
         was_active = (old_w is not None and self.stack.currentWidget() is old_w) or (self.stack.currentIndex() == idx)
+        new_w.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         if old_w is not None:
             self.stack.removeWidget(old_w)
         self.stack.insertWidget(idx, new_w)
         if old_w is not None:
             old_w.deleteLater()
         if was_active:
-            self.stack.setCurrentIndex(idx)
+            self.stack.setCurrentWidget(new_w)
             new_w.show()
             new_w.raise_()
             new_w.updateGeometry()
+            if self.stack.layout() is not None:
+                self.stack.layout().activate()
 
     def _ensure_lyrics_panel(self) -> LyricsOverlayWidget:
         if self.lyrics_panel is None:
@@ -20036,8 +20106,21 @@ class DopamineSpekWindow(QMainWindow):
 
     def _ensure_deezer_tg_panel(self) -> DeezerTgPanel:
         if self.deezer_tg_panel is None:
-            self.deezer_tg_panel = DeezerTgPanel(self, self)
-            self._replace_stack_slot(13, self.deezer_tg_panel)
+            try:
+                panel = DeezerTgPanel(self, self.stack)
+                self.deezer_tg_panel = panel
+                self._replace_stack_slot(13, panel)
+            except Exception as exc:
+                fallback = QWidget(self.stack)
+                fl = QVBoxLayout(fallback)
+                fl.setContentsMargins(24, 24, 24, 24)
+                err_lbl = QLabel(f"Ошибка инициализации DEEZER TG: {exc}")
+                err_lbl.setWordWrap(True)
+                err_lbl.setStyleSheet("color: #FCA5A5; font-size: 13px;")
+                fl.addWidget(err_lbl)
+                fl.addStretch(1)
+                self._replace_stack_slot(13, fallback)
+                raise
         return self.deezer_tg_panel
 
     def _ensure_ab_test_panel(self) -> ABTestPanel:
@@ -20224,13 +20307,15 @@ class DopamineSpekWindow(QMainWindow):
             if not getattr(self, "deezer_tg_enabled", False):
                 self._switch_view("tracks")
                 return
-            self.stack.setCurrentIndex(13)
-            def _run_tg() -> None:
-                if not _still_active():
-                    return
+            try:
                 p_tg = self._ensure_deezer_tg_panel()
-                p_tg.on_activated()
-            QTimer.singleShot(0, _run_tg)
+                self.stack.setCurrentWidget(p_tg)
+                p_tg.show()
+                p_tg.raise_()
+                p_tg.updateGeometry()
+                QTimer.singleShot(0, lambda _p=p_tg: _p.on_activated() if _still_active() else None)
+            except Exception:
+                self.stack.setCurrentIndex(13)
         elif key == "abtest":
             if not getattr(self, "ab_test_enabled", False):
                 self._switch_view("tracks")
@@ -22701,6 +22786,25 @@ class DopamineSpekWindow(QMainWindow):
                                 self._sync_lyrics_buttons_visibility()
                         QTimer.singleShot(0, _upd_st)
                 threading.Thread(target=_bg_check_st, daemon=True).start()
+        # Мгновенный сброс прогресс-бара и таймеров на 0:00 при старте нового трека
+        self._last_ui_pos_update = 0.0
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.blockSignals(True)
+        self.seek_slider.setValue(0)
+        self.seek_slider.blockSignals(False)
+        self.seek_slider.update()
+        _meta_dur_tot = format_time_sec(float(getattr(meta, "duration_sec", 0.0) or 0.0))
+        self.time_label.setText(f"0:00 / {_meta_dur_tot}")
+        if hasattr(self, "time_elapsed_lbl"):
+            self.time_elapsed_lbl.setText("0:00")
+        if hasattr(self, "time_total_lbl"):
+            self.time_total_lbl.setText(_meta_dur_tot)
+        if self.mini_player and self.mini_player.isVisible():
+            self.mini_player.seek_slider.blockSignals(True)
+            self.mini_player.seek_slider.setValue(0)
+            self.mini_player.seek_slider.blockSignals(False)
+            self.mini_player.seek_slider.update()
+            self.mini_player.time_lbl.setText(f"0:00 / {_meta_dur_tot}")
         # Глушим щелчок (click/pop) при обрыве буфера: 0.0 -> stop -> setSource -> play -> плавный возврат через 25 мс
         self.audio_output.setVolume(0.0)
         if self.player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
@@ -22754,9 +22858,9 @@ class DopamineSpekWindow(QMainWindow):
                     raw_b = None
                 def _apply_now_cov() -> None:
                     pm_hi = make_cover_pixmap(raw_b, 380) if raw_b else make_cover_pixmap(None, 380)
-                    pm_th = pm_hi.scaled(72, 72, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-                    self.cover_thumb_cache[_m.path] = pm_th
                     if raw_b:
+                        pm_th = pm_hi.scaled(72, 72, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+                        self.cover_thumb_cache[_m.path] = pm_th
                         self.cover_cache[_m.path] = pm_hi
                     if self.current_playing_path == _m.path:
                         self.now_cover.setPixmap(make_square_rounded_pixmap(pm_hi, 48, 8.0))
@@ -23970,31 +24074,26 @@ class DopamineSpekWindow(QMainWindow):
                 QTimer.singleShot(3000, lambda: self._set_lyrics_status_all(""))
 
     def _open_lastfm_login_dialog(self) -> None:
-        """Стильное мини-окно авторизации в духе Last.fm (Логин и Пароль)."""
+        """Чистое окно входа Last.fm: только логотип, Логин, Пароль и красная кнопка «Войти»."""
         dlg = QDialog(self)
         dlg.setWindowTitle("Вход в Last.fm")
         dlg.setModal(True)
-        dlg.setFixedWidth(360)
+        dlg.setFixedWidth(340)
         dlg.setStyleSheet(
             "QDialog { background: #111216; color: #F8FAFC; }"
             "QLabel { color: #E2E8F0; border: none; }"
             "QLineEdit { background: #1A1D24; color: #FFFFFF; border: 1px solid rgba(255,255,255,0.14); "
-            "border-radius: 7px; padding: 9px 11px; font-size: 13px; }"
+            "border-radius: 7px; padding: 10px 12px; font-size: 13px; }"
             "QLineEdit:focus { border: 1px solid #D51007; }"
         )
         lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setContentsMargins(24, 24, 24, 24)
         lay.setSpacing(12)
 
         brand = QLabel("last.fm")
-        brand.setStyleSheet("color: #D51007; font-size: 24px; font-weight: 900; letter-spacing: -0.5px; border: none;")
+        brand.setStyleSheet("color: #D51007; font-size: 26px; font-weight: 900; letter-spacing: -0.5px; border: none;")
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(brand)
-
-        sub = QLabel("Войдите в аккаунт для скробблинга")
-        sub.setStyleSheet("color: #9CA3AF; font-size: 12px; border: none;")
-        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(sub)
 
         u_edit = QLineEdit(self.lastfm_username or "")
         u_edit.setPlaceholderText("Логин")
@@ -24006,63 +24105,43 @@ class DopamineSpekWindow(QMainWindow):
 
         err_lbl = QLabel("")
         err_lbl.setWordWrap(True)
+        err_lbl.setVisible(False)
         err_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         err_lbl.setStyleSheet("color: #F87171; font-size: 12px; font-weight: 600; border: none;")
         lay.addWidget(err_lbl)
 
-        api_box = QWidget()
-        api_box.setVisible(False)
-        api_lay = QVBoxLayout(api_box)
-        api_lay.setContentsMargins(0, 0, 0, 0)
-        api_lay.setSpacing(6)
-        api_k_edit = QLineEdit(self.lastfm_api_key or "")
-        api_k_edit.setPlaceholderText("API Key (last.fm/api/account/create)")
-        api_s_edit = QLineEdit(self.lastfm_api_secret or "")
-        api_s_edit.setPlaceholderText("API Secret")
-        api_s_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        api_lay.addWidget(api_k_edit)
-        api_lay.addWidget(api_s_edit)
-        lay.addWidget(api_box)
-
-        api_toggle = QPushButton("Параметры API (если ещё не указаны)")
-        api_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        api_toggle.setStyleSheet("QPushButton { background: transparent; color: #64748B; font-size: 11px; border: none; text-align: center; } QPushButton:hover { color: #CBD5E1; }")
-        api_toggle.clicked.connect(lambda: api_box.setVisible(not api_box.isVisible()))
-
         btn_login = QPushButton("Войти")
         btn_login.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_login.setFixedHeight(38)
+        btn_login.setFixedHeight(40)
         btn_login.setStyleSheet(
-            "QPushButton { background: #D51007; color: #FFFFFF; border: none; border-radius: 7px; font-size: 13px; font-weight: 700; }"
+            "QPushButton { background: #D51007; color: #FFFFFF; border: none; border-radius: 7px; font-size: 13.5px; font-weight: 700; }"
             "QPushButton:hover { background: #EF231A; }"
             "QPushButton:disabled { background: #5C1F1C; color: #CBD5E1; }"
         )
         lay.addWidget(btn_login)
-        lay.addWidget(api_toggle)
+
+        def _show_err(msg: str, color: str = "#F87171") -> None:
+            err_lbl.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600; border: none;")
+            err_lbl.setText(msg)
+            err_lbl.setVisible(bool(msg))
 
         def _do_submit() -> None:
             user = u_edit.text().strip()
             pw = p_edit.text()
             if not user or not pw:
-                err_lbl.setStyleSheet("color: #F87171; font-size: 12px; font-weight: 600; border: none;")
-                err_lbl.setText("Введите никнейм Last.fm и пароль")
+                _show_err("Введите логин и пароль")
                 return
             if "@" in user:
-                err_lbl.setStyleSheet("color: #FBBF24; font-size: 11.5px; font-weight: 600; border: none;")
-                err_lbl.setText("Введите именно никнейм (username) Last.fm, а не email!")
+                _show_err("Введите никнейм Last.fm, а не email")
                 return
-            api_key = (api_k_edit.text().strip() or getattr(self, "lastfm_api_key", "") or os.environ.get("LASTFM_API_KEY", "")).strip()
-            api_secret = (api_s_edit.text().strip() or getattr(self, "lastfm_api_secret", "") or os.environ.get("LASTFM_API_SECRET", "")).strip()
+            # Авторизация через auth.getMobileSession: ключи берутся из переменных окружения сборки или сохранённого конфига
+            api_key = (getattr(self, "lastfm_api_key", "") or os.environ.get("LASTFM_API_KEY", "")).strip()
+            api_secret = (getattr(self, "lastfm_api_secret", "") or os.environ.get("LASTFM_API_SECRET", "")).strip()
             if not (api_key and api_secret):
-                api_box.setVisible(True)
-                err_lbl.setStyleSheet("color: #FBBF24; font-size: 11.5px; font-weight: 600; border: none;")
-                err_lbl.setText("Для входа через API Last.fm укажите API Key и API Secret ниже (last.fm/api/account/create)")
+                _show_err("В сборке не заданы LASTFM_API_KEY / LASTFM_API_SECRET")
                 return
-            self.lastfm_api_key = api_key
-            self.lastfm_api_secret = api_secret
             btn_login.setEnabled(False)
-            err_lbl.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: 600; border: none;")
-            err_lbl.setText("Проверка...")
+            _show_err("Проверка...", "#93C5FD")
 
             def _worker() -> None:
                 ok, data, err = _lastfm_post(
@@ -24082,19 +24161,12 @@ class DopamineSpekWindow(QMainWindow):
                             return
                     code = int(data.get("error") or 0) if isinstance(data, dict) else 0
                     if code == 4:
-                        msg_ru = "Неверный никнейм или пароль (проверьте, что введён username, не email)"
-                    elif code in (10, 26):
-                        api_box.setVisible(True)
-                        msg_ru = "Недействительный API Key Last.fm"
-                    elif code == 13:
-                        api_box.setVisible(True)
-                        msg_ru = "Неверная подпись api_sig (проверьте API Secret)"
+                        msg_ru = "Неверный логин или пароль"
                     elif err:
                         msg_ru = f"Ошибка входа: {err}"
                     else:
                         msg_ru = "Неверный логин или пароль"
-                    err_lbl.setStyleSheet("color: #F87171; font-size: 11.5px; font-weight: 600; border: none;")
-                    err_lbl.setText(msg_ru)
+                    _show_err(msg_ru)
                 QTimer.singleShot(0, _finish)
 
             threading.Thread(target=_worker, daemon=True).start()
@@ -24290,6 +24362,7 @@ class DopamineSpekWindow(QMainWindow):
         super().showEvent(event)
         if not self.isMinimized():
             self._hide_mini_players()
+        QTimer.singleShot(0, self._reflow_tracks_and_grids)
 
     def changeEvent(self, event) -> None:
         if event.type() == QEvent.Type.WindowStateChange:
@@ -25237,13 +25310,8 @@ class DopamineSpekWindow(QMainWindow):
             "QPushButton:hover { background: rgba(255,255,255,0.16); }"
         )
         plus_all.clicked.connect(lambda: self._add_tracks_to_queue([t.path for t in atr], -1))
-        genres_uniq = sorted({t.genre for t in atr if t.genre})[:2]
-        g_tail = (" · " + " · ".join(genres_uniq)) if genres_uniq else ""
-        meta_sub = QLabel(f"{plural_albums(len(alb_list))} · {plural_tracks(len(atr))}{g_tail}")
-        meta_sub.setStyleSheet("color: #CBD5E1; font-size: 12.5px; border: none; background: transparent; padding-left: 6px;")
         hbtns.addWidget(play_all)
         hbtns.addWidget(plus_all)
-        hbtns.addWidget(meta_sub)
         hbtns.addStretch(1)
         hcol.addLayout(hbtns)
         hl.addLayout(hcol, 1)
@@ -25413,7 +25481,32 @@ class DopamineSpekWindow(QMainWindow):
             sg.addWidget(tile, 0, idx_s)
             sg.setColumnStretch(idx_s, 1)
         right_col.addLayout(sg)
-        right_col.addSpacing(10)
+
+        # Отдельный блок ЖАНРЫ в правой панели ИНФОРМАЦИЯ
+        all_genres_set: set = set()
+        for _gt in atr:
+            _raw_g = (getattr(_gt, "genre", "") or "").strip()
+            if _raw_g:
+                for _gp in re.split(r"[;/,|]+", _raw_g):
+                    _gp_c = _gp.strip()
+                    if _gp_c:
+                        all_genres_set.add(_gp_c)
+        all_genres_sorted = sorted(all_genres_set, key=lambda s: s.lower())
+        gh_lbl = QLabel("ЖАНРЫ", right_wrap)
+        gh_lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8; letter-spacing: 0.5px; padding-top: 4px; border: none;")
+        right_col.addWidget(gh_lbl)
+        genre_card = QFrame(right_wrap)
+        genre_card.setFrameShape(QFrame.Shape.NoFrame)
+        genre_card.setStyleSheet("QFrame { background: #131C2E; border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; }")
+        gcl = QVBoxLayout(genre_card)
+        gcl.setContentsMargins(12, 10, 12, 10)
+        gcl.setSpacing(4)
+        g_txt_lbl = QLabel(" · ".join(all_genres_sorted) if all_genres_sorted else "Не указан", genre_card)
+        g_txt_lbl.setWordWrap(True)
+        g_txt_lbl.setStyleSheet("color: #E2E8F0; font-size: 12px; font-weight: 500; border: none; background: transparent;")
+        gcl.addWidget(g_txt_lbl)
+        right_col.addWidget(genre_card)
+        right_col.addSpacing(6)
 
         th = QLabel("ТОП ТРЕКИ ИСПОЛНИТЕЛЯ", right_wrap)
         th.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8; letter-spacing: 0.5px; padding-top: 2px; border: none;")
@@ -25665,11 +25758,17 @@ class DopamineSpekWindow(QMainWindow):
         by_artist_key: Dict[str, Dict[str, List[TrackMeta]]] = {}
         artist_display: Dict[str, str] = {}
         seen_paths: set = set()
+        seen_real: set = set()
         for t in disco_tracks:
             np = os.path.normcase(os.path.abspath(t.path))
-            if np in seen_paths:
+            try:
+                rp = os.path.normcase(os.path.realpath(t.path))
+            except Exception:
+                rp = np
+            if np in seen_paths or rp in seen_real:
                 continue
             seen_paths.add(np)
+            seen_real.add(rp)
             raw_aname = (t.album_artist or t.artist or "Неизвестный исполнитель").strip()
             aname = _split_primary_artist(raw_aname) or "Неизвестный исполнитель"
             akey = aname.lower()
@@ -25692,7 +25791,19 @@ class DopamineSpekWindow(QMainWindow):
             extra_heard = 0
             next_unheard: Optional[TrackMeta] = None
             for alb_name, trs in sorted(alb_map.items(), key=lambda kv: kv[0].lower()):
-                trs = sorted(trs, key=_track_sort_key)
+                # Убираем дубли треков внутри альбома (копии по названию+длительности), оставляя лучшее качество
+                dedup_map: Dict[Tuple[str, int], TrackMeta] = {}
+                for _dt in sorted(trs, key=_track_sort_key):
+                    _tkey = (re.sub(r"\s+", " ", (_dt.title or Path(_dt.path).stem).strip().lower()), int(round(float(_dt.duration_sec or 0.0) / 2.0)))
+                    _prev_t = dedup_map.get(_tkey)
+                    if _prev_t is None:
+                        dedup_map[_tkey] = _dt
+                    else:
+                        _prev_score = (1 if (_prev_t.fmt or "").lower() in ("flac", "wav", "alac", "ape", "wv") else 0, int(_prev_t.bitrate_kbps or 0), int(_prev_t.size_bytes or 0))
+                        _cur_score = (1 if (_dt.fmt or "").lower() in ("flac", "wav", "alac", "ape", "wv") else 0, int(_dt.bitrate_kbps or 0), int(_dt.size_bytes or 0))
+                        if _cur_score > _prev_score:
+                            dedup_map[_tkey] = _dt
+                trs = sorted(dedup_map.values(), key=_track_sort_key)
                 active_trs = [t for t in trs if not self._is_track_skipped(t.path)]
                 first_dir = os.path.dirname(trs[0].path) if trs else ""
                 folder_cat = ""
@@ -26343,7 +26454,7 @@ class DopamineSpekWindow(QMainWindow):
                     arow.addWidget(type_badge, 0)
                     if yr_txt:
                         yrl = QLabel(yr_txt)
-                        yrl.setStyleSheet("color: #64748B; font-family: Consolas, monospace; font-size: 11px; border: none; background: transparent;")
+                        yrl.setStyleSheet("color: #94A3B8; font-family: Consolas, monospace; font-size: 11px; border: none; background: transparent;")
                         arow.addWidget(yrl, 0)
                     apb = QProgressBar()
                     apb.setRange(0, 100)
@@ -26427,7 +26538,7 @@ class DopamineSpekWindow(QMainWindow):
                                 tl_h.addWidget(pill, 0)
                             else:
                                 dur_lbl = QLabel(format_time_sec(tr.duration_sec))
-                                dur_lbl.setStyleSheet("color: #64748B; font-family: Consolas, monospace; font-size: 11.5px; border: none; background: transparent;")
+                                dur_lbl.setStyleSheet("color: #CBD5E1; font-family: Consolas, monospace; font-size: 11.5px; font-weight: 500; border: none; background: transparent;")
                                 tl_h.addWidget(dur_lbl, 0)
                             t_sec_jump = int(unfin_t.get("sec", 0)) if unfin_t else 0
                             t_row.mousePressEvent = lambda ev, _tr=tr, _s=t_sec_jump: (
@@ -26469,7 +26580,7 @@ class DopamineSpekWindow(QMainWindow):
             self.alb_cover.setPixmap(pm.scaled(172, 172, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
         self.alb_rating_btn.set_score(self.album_ratings.get(key, 0))
         in_ll = any(e.get("key") == key for e in self.listen_later)
-        self.alb_ll_btn.setText("В «Слушать позже»" if in_ll else "В «Слушать позже»")
+        self.alb_ll_btn.setText("✓ В «Слушать позже»" if in_ll else "В «Слушать позже»")
 
         alb_parent = self.alb_tracks_layout.parentWidget() or self
         list_card = QFrame(alb_parent)
@@ -26574,9 +26685,7 @@ class DopamineSpekWindow(QMainWindow):
                 self.pip_window.shuf_btn.set_kind("shuffle" if self.shuffle_enabled else "sequential")
                 self.pip_window.shuf_btn.set_active(True)
                 self.pip_window.shuf_btn.set_dimmed(False)
-            if False:
-                self.pip_window.shuf_btn.set_active(self.shuffle_enabled)
-                self.pip_window.shuf_btn.set_dimmed(not self.shuffle_enabled)
+
 
     def _disable_repeat(self) -> None:
         if self.repeat_target != 0:
@@ -26745,8 +26854,16 @@ class DopamineSpekWindow(QMainWindow):
         if now_perf - getattr(self, "_last_ui_pos_update", 0.0) < 0.25:
             return
         self._last_ui_pos_update = now_perf
-        if dur > 0 and not self.seek_slider._dragging:
-            v = int((pos / dur) * 1000)
+        pos = max(0, int(pos or 0))
+        eff_dur = max(0, int(dur or 0))
+        if eff_dur <= 0 and self.current_playing_path:
+            _m_dur = self._get_track_by_path(self.current_playing_path)
+            if _m_dur is not None and float(getattr(_m_dur, "duration_sec", 0.0) or 0.0) > 0:
+                eff_dur = int(round(float(_m_dur.duration_sec) * 1000.0))
+        if not self.seek_slider._dragging:
+            if self.seek_slider.maximum() != 1000 or self.seek_slider.minimum() != 0:
+                self.seek_slider.setRange(0, 1000)
+            v = max(0, min(1000, int(round((pos / float(eff_dur)) * 1000.0)))) if eff_dur > 0 else 0
             self.seek_slider.blockSignals(True)
             self.seek_slider.setValue(v)
             self.seek_slider.blockSignals(False)
@@ -26757,7 +26874,7 @@ class DopamineSpekWindow(QMainWindow):
                 self.mini_player.seek_slider.blockSignals(False)
                 self.mini_player.seek_slider.update()
         t_cur = format_time_sec(pos / 1000.0)
-        t_tot = format_time_sec(dur / 1000.0)
+        t_tot = format_time_sec(eff_dur / 1000.0)
         txt = f"{t_cur} / {t_tot}"
         self.time_label.setText(txt)
         if hasattr(self, "time_elapsed_lbl"):
@@ -26770,16 +26887,36 @@ class DopamineSpekWindow(QMainWindow):
             self.lyrics_panel.update_progress(pos, dur)
 
     def _on_dur_changed(self, dur: int) -> None:
-        t_cur = format_time_sec(self.player.position() / 1000.0)
-        t_tot = format_time_sec(dur / 1000.0)
+        pos = max(0, int(self.player.position() or 0))
+        eff_dur = max(0, int(dur or 0))
+        if eff_dur <= 0 and self.current_playing_path:
+            _m_dur = self._get_track_by_path(self.current_playing_path)
+            if _m_dur is not None and float(getattr(_m_dur, "duration_sec", 0.0) or 0.0) > 0:
+                eff_dur = int(round(float(_m_dur.duration_sec) * 1000.0))
+        t_cur = format_time_sec(pos / 1000.0)
+        t_tot = format_time_sec(eff_dur / 1000.0)
         txt = f"{t_cur} / {t_tot}"
         self.time_label.setText(txt)
         if hasattr(self, "time_elapsed_lbl"):
             self.time_elapsed_lbl.setText(t_cur)
         if hasattr(self, "time_total_lbl"):
             self.time_total_lbl.setText(t_tot)
+        if not self.seek_slider._dragging:
+            v = max(0, min(1000, int(round((pos / float(eff_dur)) * 1000.0)))) if eff_dur > 0 else 0
+            self.seek_slider.blockSignals(True)
+            self.seek_slider.setValue(v)
+            self.seek_slider.blockSignals(False)
+            self.seek_slider.update()
         if self.mini_player and self.mini_player.isVisible():
             self.mini_player.time_lbl.setText(txt)
+            if not self.mini_player.seek_slider._dragging:
+                v = max(0, min(1000, int(round((pos / float(eff_dur)) * 1000.0)))) if eff_dur > 0 else 0
+                self.mini_player.seek_slider.blockSignals(True)
+                self.mini_player.seek_slider.setValue(v)
+                self.mini_player.seek_slider.blockSignals(False)
+                self.mini_player.seek_slider.update()
+        if self.active_tab == "lyrics" and getattr(self, "lyrics_panel", None) is not None:
+            self.lyrics_panel.update_progress(pos, eff_dur)
 
     def _save_session_if_playing(self) -> None:
         if not self.current_playing_path and not self.queue:
@@ -27503,6 +27640,9 @@ def main() -> None:
         "QMenu::item:selected { background-color: rgba(37,99,235,0.34); color: #FFFFFF; }"
     )
     QPixmapCache.setCacheLimit(131072)  # Ограничение кэша обложек в ОЗУ до 128 МБ
+    if RELEASE_MODE:
+        import gc
+        gc.set_threshold(2000, 20, 20)
     # Single-instance guard: повторный запуск exe не дублирует окно/мини-плеер, а восстанавливает основное окно
     srv_name = "DopamineSpekPlayerSingleInstanceV1"
     probe = QLocalSocket()
@@ -27540,3 +27680,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
